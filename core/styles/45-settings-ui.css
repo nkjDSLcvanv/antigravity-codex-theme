@@ -906,6 +906,25 @@ html[data-ag-preset]:not([data-ag-theme-mode="dark"]):not(:has(> body.dark)) :is
   border-color: var(--ag-s-err);
 }
 
+#ag-settings-pane .ag-s-rate-input {
+  width: 86px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--ag-s-border);
+  background-color: var(--ag-s-bg) !important;
+  color: var(--ag-s-fg) !important;
+  font-family: var(--ag-s-mono) !important;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px !important;
+  line-height: 18px !important;
+  text-align: right;
+  outline: none;
+}
+
+#ag-settings-pane .ag-s-rate-input:focus {
+  border-color: var(--ag-s-focus);
+}
+
 #ag-settings-pane .ag-s-host-ok {
   padding: 2px 8px;
   border-radius: 6px;

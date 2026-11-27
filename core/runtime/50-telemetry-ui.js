@@ -678,24 +678,46 @@
     if (resetHysteresis) ps.rowMode = '';
     const prevMode = ps.rowMode || '';
 
-    let leftUsed = 0;
-    for (let i = 0; i < leftGroup.children.length; i++) {
-      const ch = leftGroup.children[i];
-      if (ch === pill || isMetricsPillEl(ch)) continue;
-      leftUsed += Math.ceil(ch.getBoundingClientRect().width || 0);
-    }
-    const rightUsed = Math.ceil(rightGroup.getBoundingClientRect().width || 0);
-    const freeWidth = rowWidth - leftUsed - rightUsed - 16;
+    const layoutMode =
+      boot.telemetryLayout ||
+      (boot.userConfig && boot.userConfig.telemetryLayout) ||
+      'compact';
 
-    const textEl = pill.querySelector('.ag-live-metrics-text');
-    const measuredTextWidth = textEl ? Math.ceil(textEl.scrollWidth || 0) : 0;
-    const isDetailed =
-      boot.telemetryLayout === 'detailed' ||
-      Boolean(boot.userConfig && boot.userConfig.telemetryLayout === 'detailed');
-    const neededWidth = measuredTextWidth > 24 ? measuredTextWidth + 20 : isDetailed ? 320 : 204;
-    const threshold = prevMode === 'middle' ? Math.max(168, neededWidth) : Math.max(202, neededWidth + 24);
-    const mode = rowWidth > 0 && freeWidth >= threshold ? 'middle' : 'bottom';
-    const sig = mode + ':' + Math.round(rowWidth / 8) + ':' + Math.round(neededWidth / 16);
+    let mode;
+    let sig;
+    let targetParent = row.parentElement;
+    let insertBeforeNode = row.nextSibling;
+    let expectedPrevSibling = row;
+
+    if (layoutMode === 'dock') {
+      mode = 'dock';
+      sig = 'dock:' + Math.round(rowWidth / 8);
+      const card =
+        (row.closest && row.closest('.surface-composer-card')) ||
+        (row.parentElement && row.parentElement !== inputBox ? row.parentElement : null);
+      if (card && card.parentElement === inputBox) {
+        targetParent = inputBox;
+        insertBeforeNode = card.nextSibling;
+        expectedPrevSibling = card;
+      }
+    } else {
+      let leftUsed = 0;
+      for (let i = 0; i < leftGroup.children.length; i++) {
+        const ch = leftGroup.children[i];
+        if (ch === pill || isMetricsPillEl(ch)) continue;
+        leftUsed += Math.ceil(ch.getBoundingClientRect().width || 0);
+      }
+      const rightUsed = Math.ceil(rightGroup.getBoundingClientRect().width || 0);
+      const freeWidth = rowWidth - leftUsed - rightUsed - 16;
+
+      const textEl = pill.querySelector('.ag-live-metrics-text');
+      const measuredTextWidth = textEl ? Math.ceil(textEl.scrollWidth || 0) : 0;
+      const isDetailed = layoutMode === 'detailed';
+      const neededWidth = measuredTextWidth > 24 ? measuredTextWidth + 20 : isDetailed ? 320 : 204;
+      const threshold = prevMode === 'middle' ? Math.max(168, neededWidth) : Math.max(202, neededWidth + 24);
+      mode = rowWidth > 0 && freeWidth >= threshold ? 'middle' : 'bottom';
+      sig = mode + ':' + Math.round(rowWidth / 8) + ':' + Math.round(neededWidth / 16);
+    }
 
     const isMountedCorrectly =
       pill.isConnected &&
@@ -704,7 +726,7 @@
       pill.getAttribute('data-ag-row-mode') === mode &&
       (mode === 'middle'
         ? pill.parentElement === leftGroup
-        : Boolean(row.parentElement && pill.parentElement === row.parentElement && row.nextElementSibling === pill));
+        : Boolean(targetParent && pill.parentElement === targetParent && expectedPrevSibling.nextElementSibling === pill));
 
     if (forceLayout || !isMountedCorrectly || ps.rowMode !== mode || ps.layoutSig !== sig) {
       ps.rowMode = mode;
@@ -716,9 +738,9 @@
         if (pill.parentElement !== leftGroup) {
           leftGroup.appendChild(pill);
         }
-      } else if (row.parentElement) {
-        if (pill.parentElement !== row.parentElement || row.nextElementSibling !== pill) {
-          row.parentElement.insertBefore(pill, row.nextSibling);
+      } else if (targetParent) {
+        if (pill.parentElement !== targetParent || expectedPrevSibling.nextElementSibling !== pill) {
+          targetParent.insertBefore(pill, insertBeforeNode);
         }
       }
     }
@@ -1119,22 +1141,54 @@
     return null;
   }
 
+  function fmtTurnTok(n) {
+    if (!n || n <= 0) return '0';
+    if (n >= 1000000) return (n / 1000000).toFixed(2) + 'M';
+    if (n >= 10000) return Math.round(n / 1000) + 'k';
+    if (n >= 1000) return (n / 1000).toFixed(1) + 'k';
+    return String(n);
+  }
+
   function formatTurnBadgeData(t) {
     const parts = [];
     if (t.model) parts.push('<span class="ag-turn-model">' + escapeStatusHtml(t.model) + '</span>');
-    const promptTok = typeof t.promptTok === 'number' ? t.promptTok : t.inTok + t.cacheWrite + t.cacheRead;
-    const promptStr = t.promptStr || '';
-    if (promptTok > 0 && promptStr) {
-      parts.push('<span>In ' + escapeStatusHtml(promptStr) + '</span>');
+    if (t.priced && t.costStr) {
+      parts.push('<span class="ag-turn-cost">' + escapeStatusHtml(t.costStr) + '</span>');
     }
-    if (t.outTok > 0) parts.push('<span>Out ' + escapeStatusHtml(t.outStr) + '</span>');
-    if (promptTok > 0 && t.cacheRate) {
-      parts.push('<span>Cache ' + escapeStatusHtml(t.cacheRate) + '</span>');
+    const promptTok = typeof t.promptTok === 'number' ? t.promptTok : t.inTok + t.cacheWrite + t.cacheRead;
+    if (promptTok > 0) {
+      const inStr = t.inStr || fmtTurnTok(t.inTok || 0);
+      const cacheStr = t.cacheStr || fmtTurnTok((t.cacheRead || 0) + (t.cacheWrite || 0));
+      parts.push('<span>输入 ' + escapeStatusHtml(inStr) + '</span>');
+      parts.push(
+        '<span>缓存 ' +
+          escapeStatusHtml(cacheStr) +
+          (t.cacheRate ? ' (' + escapeStatusHtml(t.cacheRate) + ')' : '') +
+          '</span>'
+      );
+    }
+    if (t.outTok > 0) {
+      parts.push('<span>输出 ' + escapeStatusHtml(t.outStr || fmtTurnTok(t.outTok)) + '</span>');
     }
     if (t.tps > 0) parts.push('<span>' + t.tps + ' tok/s</span>');
-    const html = parts.join('<span class="ag-sep"> · </span>');
+    const html = parts.join('<span class="ag-sep">·</span>');
 
     const rows = [];
+    if (t.priced && t.costStr) {
+      const costBreakdown =
+        '<span class="ag-tmt-nowrap">' +
+        escapeStatusHtml(t.costStr) +
+        '</span> <span class="ag-tmt-nowrap ag-tmt-sub">(输入 ' +
+        escapeStatusHtml(t.inputCostStr || '0') +
+        ' + 缓存 ' +
+        escapeStatusHtml(t.cacheCostStr || '0') +
+        ' + 输出 ' +
+        escapeStatusHtml(t.outputCostStr || '0') +
+        ')' +
+        (t.cacheSavedStr ? ' · 省 ' + escapeStatusHtml(t.cacheSavedStr) : '') +
+        '</span>';
+      rows.push('<div class="ag-tmt-row"><span class="ag-tmt-lbl">本轮费用</span><span class="ag-tmt-val">' + costBreakdown + '</span></div>');
+    }
     if (t.lastCtx > 0) {
       const ctxCls = t.ctxPct >= 90 ? 'ag-tmt-ctx-crit' : t.ctxPct >= 75 ? 'ag-tmt-ctx-warn' : '';
       const ctxVal =
@@ -1193,12 +1247,17 @@
       rows.push('<div class="ag-tmt-row"><span class="ag-tmt-lbl">速度与耗时</span><span class="ag-tmt-val">' + spdVal + '</span></div>');
     }
 
+    const chipsHtml =
+      (t.priced && t.costStr ? '<span class="ag-tmt-chip ag-tmt-chip-cost">' + escapeStatusHtml(t.costStr) + '</span>' : '') +
+      '<span class="ag-tmt-chip">' +
+      escapeStatusHtml(String(t.steps || 1)) +
+      ' 步</span>';
     const hdrHtml = t.model
       ? '<div class="ag-tmt-hdr"><span class="ag-tmt-model">' +
         escapeStatusHtml(t.model) +
-        '</span><span class="ag-tmt-chip">' +
-        escapeStatusHtml(String(t.steps || 1)) +
-        ' 步</span></div>'
+        '</span><span class="ag-tmt-hdr-chips">' +
+        chipsHtml +
+        '</span></div>'
       : '';
     const tooltipHtml = hdrHtml || rows.length > 0 ? hdrHtml + '<div class="ag-tmt-grid">' + rows.join('') + '</div>' : '';
     return { html, tooltipHtml };

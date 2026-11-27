@@ -19,6 +19,13 @@ import {
   buildMetricsTooltipHtml,
   buildTurnSummaries
 } from './telemetry-renderer.mjs';
+import {
+  DEFAULT_FALLBACK_PRICES,
+  buildCatalogIndex,
+  resolveModelPrice,
+  computeGenerationCost,
+  formatCost
+} from './pricing.mjs';
 
 export function getDbSignature(cascadeId, conversationsDir) {
   try {
@@ -33,7 +40,13 @@ export function getDbSignature(cascadeId, conversationsDir) {
   }
 }
 
-export function createMetricsReader({ getDatabaseSync, getConfig }) {
+export function createMetricsReader({ getDatabaseSync, getConfig, pricingService = null }) {
+  const fallbackIndex = buildCatalogIndex(DEFAULT_FALLBACK_PRICES);
+  const resolveGenPrice = (gen) => {
+    if (!gen) return null;
+    const query = { modelId: gen.modelId || '', modelName: gen.modelName || '' };
+    return pricingService ? pricingService.resolve(query) : resolveModelPrice(query, fallbackIndex);
+  };
   const metricsCache = new Map();
   const incrementalMetricsMap = new Map();
   const MAX_METRICS_CACHE_SIZE = 30;
@@ -76,11 +89,18 @@ export function createMetricsReader({ getDatabaseSync, getConfig }) {
 
     const manualLim = cfg.manualContextLimit || 0;
     const fallbackLim = cfg.fallbackContextLimit || 256000;
-    const telemetryLayout = cfg.telemetryLayout === 'detailed' ? 'detailed' : 'compact';
+    const telemetryLayout =
+      cfg.telemetryLayout === 'dock' ? 'dock' : cfg.telemetryLayout === 'detailed' ? 'detailed' : 'compact';
     const telemetryCacheMode = cfg.telemetryCacheMode === 'step' ? 'step' : 'session';
+    const pricingCurrency = cfg.pricingCurrency === 'CNY' ? 'CNY' : 'USD';
+    const pricingExchangeRate = Number(cfg.pricingExchangeRate) > 0 ? Number(cfg.pricingExchangeRate) : 7.2;
+    const pricingVersion = pricingService && typeof pricingService.getVersion === 'function' ? pricingService.getVersion() : 0;
+    const pricingStatus = pricingService && typeof pricingService.getStatus === 'function' ? pricingService.getStatus() : null;
+    const pricingSource = pricingStatus?.source || 'fallback';
+    const currencyCfg = { currency: pricingCurrency, exchangeRate: pricingExchangeRate };
     const lsLogFile = extraOpts && typeof extraOpts.lsLogFile === 'string' ? extraOpts.lsLogFile : '';
     const lsSig = extraOpts && typeof extraOpts.lsSig === 'string' ? extraOpts.lsSig : '';
-    const sig = `${rawDbSig}|lim:${manualLim}:${fallbackLim}|ly:${telemetryLayout}:${telemetryCacheMode}${lsSig ? `|ls:${lsSig}` : ''}`;
+    const sig = `${rawDbSig}|lim:${manualLim}:${fallbackLim}|ly:${telemetryLayout}:${telemetryCacheMode}|pr:${pricingVersion}:${pricingCurrency}:${pricingExchangeRate}${lsSig ? `|ls:${lsSig}` : ''}`;
 
     const cached = metricsCache.get(dbPath);
     if (cached && cached.sig === sig) {
@@ -145,7 +165,9 @@ export function createMetricsReader({ getDatabaseSync, getConfig }) {
         inc &&
         (typeof inc.totalCacheWrite !== 'number' ||
           (inc.items.length > 0 &&
-            (typeof inc.items[0].modelName !== 'string' || typeof inc.items[0].errCode !== 'number')) ||
+            (typeof inc.items[0].modelName !== 'string' ||
+              typeof inc.items[0].modelId !== 'string' ||
+              typeof inc.items[0].errCode !== 'number')) ||
           typeof inc.lastGenSig !== 'string' ||
           rowCount < inc.rowCount ||
           maxIdx < inc.maxIdx ||
@@ -437,7 +459,87 @@ export function createMetricsReader({ getDatabaseSync, getConfig }) {
       const safeDotTitle = statusTitle.replace(/"/g, '&quot;');
       const statusDotHtml = `<span class="${statusDotClass}" aria-label="${safeDotTitle}"></span>`;
 
-      const turns = buildTurnSummaries(valid, userStepIdxs, manualLim, fallbackLim);
+      const turns = buildTurnSummaries(valid, userStepIdxs, manualLim, fallbackLim, {
+        resolvePrice: resolveGenPrice,
+        currencyCfg
+      });
+
+      const sessionCost = {
+        totalUsd: 0,
+        inputUsd: 0,
+        cacheReadUsd: 0,
+        cacheWriteUsd: 0,
+        outputUsd: 0,
+        cacheSavedUsd: 0,
+        pricedCount: 0,
+        unpricedCount: 0,
+        priced: false
+      };
+      const byModelMap = new Map();
+      for (let i = 0; i < valid.length; i++) {
+        const g = valid[i];
+        const hit = resolveGenPrice(g);
+        const c = computeGenerationCost(g, hit ? hit.entry : null);
+        if (c.priced) {
+          sessionCost.totalUsd += c.totalUsd;
+          sessionCost.inputUsd += c.inputUsd;
+          sessionCost.cacheReadUsd += c.cacheReadUsd;
+          sessionCost.cacheWriteUsd += c.cacheWriteUsd;
+          sessionCost.outputUsd += c.outputUsd;
+          sessionCost.cacheSavedUsd += c.cacheSavedUsd;
+          sessionCost.pricedCount += 1;
+        } else {
+          sessionCost.unpricedCount += 1;
+        }
+        const mKey = g.modelName || g.modelId || 'Unknown';
+        let mEntry = byModelMap.get(mKey);
+        if (!mEntry) {
+          mEntry = { model: mKey, calls: 0, totalUsd: 0, priced: false, matchedId: hit ? hit.matchedId : '' };
+          byModelMap.set(mKey, mEntry);
+        }
+        mEntry.calls += 1;
+        if (c.priced) {
+          mEntry.totalUsd += c.totalUsd;
+          mEntry.priced = true;
+          if (!mEntry.matchedId && hit) mEntry.matchedId = hit.matchedId;
+        }
+      }
+      sessionCost.priced = sessionCost.pricedCount > 0;
+      const byModelCosts = Array.from(byModelMap.values()).sort((a, b) => b.totalUsd - a.totalUsd || b.calls - a.calls);
+
+      const lastHit = resolveGenPrice(last);
+      const lastCost = computeGenerationCost(last, lastHit ? lastHit.entry : null);
+
+      const turnCost = {
+        totalUsd: 0,
+        inputUsd: 0,
+        cacheReadUsd: 0,
+        cacheWriteUsd: 0,
+        outputUsd: 0,
+        cacheSavedUsd: 0,
+        priced: false
+      };
+      for (let i = 0; i < turnSlice.length; i++) {
+        const g = turnSlice[i];
+        const hit = resolveGenPrice(g);
+        const c = computeGenerationCost(g, hit ? hit.entry : null);
+        if (c.priced) {
+          turnCost.totalUsd += c.totalUsd;
+          turnCost.inputUsd += c.inputUsd;
+          turnCost.cacheReadUsd += c.cacheReadUsd;
+          turnCost.cacheWriteUsd += c.cacheWriteUsd;
+          turnCost.outputUsd += c.outputUsd;
+          turnCost.cacheSavedUsd += c.cacheSavedUsd;
+          turnCost.priced = true;
+        }
+      }
+
+      const sessionCostStr = formatCost(sessionCost.totalUsd, { ...currencyCfg, priced: sessionCost.priced });
+      const lastCostStr = formatCost(lastCost.totalUsd, { ...currencyCfg, priced: lastCost.priced });
+      const turnCostStr = formatCost(turnCost.totalUsd, { ...currencyCfg, priced: turnCost.priced });
+      const cacheSavedStr = formatCost(sessionCost.cacheSavedUsd, { ...currencyCfg, priced: sessionCost.priced });
+      const totalTokens = totalPrompt + totalOut;
+
       const inlineHtml = buildInlineTelemetryHtml({
         telemetryLayout,
         telemetryCacheMode,
@@ -451,7 +553,17 @@ export function createMetricsReader({ getDatabaseSync, getConfig }) {
         compactedPending,
         outTok: last.outTok,
         lastCacheRate,
-        sessionCacheRate
+        sessionCacheRate,
+        userStepsCount,
+        validCount: valid.length,
+        totalIn,
+        totalCacheWrite,
+        totalCache,
+        totalPrompt,
+        totalOut,
+        totalTokens,
+        sessionCostStr,
+        sessionCostPriced: sessionCost.priced
       });
 
       const streamTpsValid = streamTps > 0 && streamTps <= MAX_SANITY_STREAM_TPS;
@@ -486,7 +598,13 @@ export function createMetricsReader({ getDatabaseSync, getConfig }) {
         sessionCacheRate,
         totalOut,
         totalThink,
-        totalResp
+        totalResp,
+        lastCost,
+        turnCost,
+        sessionCost,
+        byModelCosts,
+        currencyCfg,
+        pricingSource
       });
 
       const payload = {
@@ -508,6 +626,13 @@ export function createMetricsReader({ getDatabaseSync, getConfig }) {
         },
         stats: {
           genIdx: last.idx + 1,
+          userStepsCount,
+          validCount: valid.length,
+          totalTokens,
+          totalIn,
+          totalCache,
+          totalCacheWrite,
+          totalOut,
           tps: Math.round(displayTps),
           streamTps: Number(streamTps.toFixed(1)),
           e2eTps: Number(e2eTps.toFixed(1)),
@@ -541,7 +666,18 @@ export function createMetricsReader({ getDatabaseSync, getConfig }) {
           statusLevel,
           statusDotHtml,
           stepCacheRate: lastCacheRate + '%',
-          sessionCacheRate: sessionCacheRate + '%'
+          sessionCacheRate: sessionCacheRate + '%',
+          costUsd: Number(sessionCost.totalUsd.toFixed(6)),
+          costStr: sessionCostStr,
+          lastCostUsd: Number(lastCost.totalUsd.toFixed(6)),
+          lastCostStr,
+          turnCostUsd: Number(turnCost.totalUsd.toFixed(6)),
+          turnCostStr,
+          cacheSavedUsd: Number(sessionCost.cacheSavedUsd.toFixed(6)),
+          cacheSavedStr,
+          priced: sessionCost.priced,
+          pricingCurrency,
+          pricingSource
         }
       };
       setMetricsCache(dbPath, { sig, payload });

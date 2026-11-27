@@ -150,6 +150,7 @@
       let addingHost = false;
       let invalidHost = false;
       let refreshingModels = false;
+      let refreshingPrices = false;
       let refreshingAll = false;
       let activeDlg = null;
       let activeSidebar = null;
@@ -367,8 +368,17 @@
 
       const uiState = {
         config: {
-          telemetryLayout: bootUserCfg.telemetryLayout || boot.telemetryLayout || 'compact',
+          telemetryLayout: bootUserCfg.telemetryLayout || boot.telemetryLayout || 'dock',
           telemetryCacheMode: bootUserCfg.telemetryCacheMode || boot.telemetryCacheMode || 'session',
+          pricingCurrency: bootUserCfg.pricingCurrency || boot.pricingCurrency || 'USD',
+          pricingExchangeRate:
+            Number(bootUserCfg.pricingExchangeRate || boot.pricingExchangeRate) > 0
+              ? Number(bootUserCfg.pricingExchangeRate || boot.pricingExchangeRate)
+              : 7.2,
+          pricingAutoRefresh:
+            typeof bootUserCfg.pricingAutoRefresh === 'boolean'
+              ? bootUserCfg.pricingAutoRefresh
+              : boot.pricingAutoRefresh !== false,
           quotaStyle: bootUserCfg.quotaStyle || boot.quotaStyle || 'segments',
           quotaOtherStyle: bootUserCfg.quotaOtherStyle || boot.quotaOtherStyle || 'lines',
           fonts: normalizeLocalFonts(bootUserCfg.fonts || boot.fonts),
@@ -376,6 +386,15 @@
           sshHosts: Array.isArray(bootUserCfg.sshHosts) ? bootUserCfg.sshHosts.slice() : [],
           modules: Object.assign({}, MODULES, bootUserCfg.modules || {})
         },
+        pricingStatus:
+          (window.__ag_settings_pricing_cache && Object.assign({}, window.__ag_settings_pricing_cache)) || {
+            source: 'fallback',
+            openrouterCount: 0,
+            totalModelCount: 0,
+            fetchedAt: '',
+            refreshing: false,
+            lastError: ''
+          },
         agyStatus: (window.__ag_settings_agy_cache && Object.assign({}, window.__ag_settings_agy_cache)) || {
           available: true,
           running: false,
@@ -478,14 +497,32 @@
             addHostBtn: '+ 添加主机',
             addHostPlaceholder: '如 node032',
             addHostOk: '添加',
-            layoutLbl: '底部状态栏密度',
-            layoutDesc: '紧凑模式展示速度、上下文与缓存；详细模式补充 TTFT 与本步输出',
+            layoutLbl: '底部状态栏样式',
+            layoutDesc: '紧凑/详细按宽度嵌入工具栏；完整模式按 dsh-cost-meter 样式常驻输入框下方，展示步数、速度、总 token、命中率、费用与上下文环',
+            layoutDock: '完整',
             layoutCompact: '紧凑',
             layoutDetailed: '详细',
             cacheLbl: '缓存命中率口径',
-            cacheDesc: '选择状态栏展示整个会话的累计命中率，或最近单步命中率',
+            cacheDesc: '选择状态栏（非完整模式）展示整个会话的累计命中率，或最近单步命中率',
             cacheSession: '会话累计',
             cacheStep: '单步',
+            secPricing: '模型价格与费用',
+            currencyLbl: '费用显示币种',
+            currencyDesc: '选择统计条、悬停卡片与每轮明细中的花费币种',
+            currencyUsd: 'USD ($)',
+            currencyCny: 'CNY (¥)',
+            exchangeRateLbl: '美元兑人民币汇率',
+            exchangeRateDesc: '用于将 OpenRouter 美元单价折算为人民币金额显示（默认 7.2）',
+            autoRefreshPricesLbl: '启动时自动更新 OpenRouter 价格',
+            autoRefreshPricesDesc: '每 6 小时自动从 openrouter.ai 拉取最新模型单价并缓存至本地',
+            openrouterPricesLbl: 'OpenRouter 模型价目',
+            openrouterPricesBtn: '刷新价格',
+            openrouterPricesRefreshing: '刷新中…',
+            pricingSourceFallback: '使用内置参考价',
+            pricingSourceOpenRouter: 'OpenRouter 已同步',
+            pricingModelsUnit: '个模型',
+            pricingUpdatedAt: '更新于',
+            pricingErrPrefix: '上次失败：',
             fontsResetBtn: '恢复默认',
             fontsModeLbl: '自定义字体范围',
             fontsModeDesc: '按全局或分别指定 UI 界面、对话信息与代码字体',
@@ -602,14 +639,32 @@
           addHostBtn: '+ Add host',
           addHostPlaceholder: 'e.g. node032',
           addHostOk: 'Add',
-          layoutLbl: 'Status Bar Density',
-          layoutDesc: 'Compact shows speed, context & cache; Detailed adds TTFT and step output',
+          layoutLbl: 'Status Bar Style',
+          layoutDesc: 'Compact/Detailed fit inline; Full renders a dsh-cost-meter bar below the composer with steps, speed, tokens, cache, cost & context ring',
+          layoutDock: 'Full',
           layoutCompact: 'Compact',
           layoutDetailed: 'Detailed',
           cacheLbl: 'Cache Hit Rate Scope',
-          cacheDesc: 'Display cumulative session cache hit rate or last-step hit rate',
+          cacheDesc: 'Display cumulative session cache hit rate or last-step hit rate (Compact/Detailed)',
           cacheSession: 'Session',
           cacheStep: 'Step',
+          secPricing: 'Model Pricing & Cost',
+          currencyLbl: 'Display Currency',
+          currencyDesc: 'Currency shown in the dock bar, tooltip cards, and per-turn stats',
+          currencyUsd: 'USD ($)',
+          currencyCny: 'CNY (¥)',
+          exchangeRateLbl: 'USD to CNY Rate',
+          exchangeRateDesc: 'Exchange rate used when converting OpenRouter USD pricing to CNY (default 7.2)',
+          autoRefreshPricesLbl: 'Auto-update OpenRouter Prices',
+          autoRefreshPricesDesc: 'Automatically refresh model pricing from openrouter.ai every 6 hours',
+          openrouterPricesLbl: 'OpenRouter Price Catalog',
+          openrouterPricesBtn: 'Refresh Prices',
+          openrouterPricesRefreshing: 'Refreshing…',
+          pricingSourceFallback: 'Using built-in fallback prices',
+          pricingSourceOpenRouter: 'Synced from OpenRouter',
+          pricingModelsUnit: 'models',
+          pricingUpdatedAt: 'Updated',
+          pricingErrPrefix: 'Last error: ',
           fontsResetBtn: 'Reset defaults',
           fontsModeLbl: 'Custom Font Scope',
           fontsModeDesc: 'Apply one font globally or customize UI, Chat, and Code separately',
@@ -722,6 +777,15 @@
           uiState.config = {
             telemetryLayout: res.config.telemetryLayout || uiState.config.telemetryLayout,
             telemetryCacheMode: res.config.telemetryCacheMode || uiState.config.telemetryCacheMode,
+            pricingCurrency: res.config.pricingCurrency || uiState.config.pricingCurrency,
+            pricingExchangeRate:
+              Number(res.config.pricingExchangeRate) > 0
+                ? Number(res.config.pricingExchangeRate)
+                : uiState.config.pricingExchangeRate,
+            pricingAutoRefresh:
+              typeof res.config.pricingAutoRefresh === 'boolean'
+                ? res.config.pricingAutoRefresh
+                : uiState.config.pricingAutoRefresh,
             quotaStyle: res.config.quotaStyle || uiState.config.quotaStyle,
             quotaOtherStyle: res.config.quotaOtherStyle || uiState.config.quotaOtherStyle,
             fonts: res.config.fonts ? normalizeLocalFonts(res.config.fonts) : uiState.config.fonts,
@@ -729,6 +793,10 @@
             sshHosts: Array.isArray(res.config.sshHosts) ? res.config.sshHosts.slice() : uiState.config.sshHosts,
             modules: Object.assign({}, uiState.config.modules, res.config.modules || {})
           };
+        }
+        if (res.pricingStatus && typeof res.pricingStatus === 'object') {
+          uiState.pricingStatus = Object.assign({}, uiState.pricingStatus, res.pricingStatus);
+          window.__ag_settings_pricing_cache = Object.assign({}, uiState.pricingStatus);
         }
         if (res.agyStatus) {
           uiState.agyStatus = Object.assign({}, res.agyStatus);
@@ -905,6 +973,31 @@
         renderPane();
       }
 
+      async function refreshOpenRouterPricesAction() {
+        if (refreshingPrices) return;
+        refreshingPrices = true;
+        const paneEl = document.getElementById('ag-settings-pane');
+        if (paneEl) window.__ag_settings_scroll_top = paneEl.scrollTop;
+        renderPane();
+
+        const res = await callDaemonBinding('__agRefreshOpenRouterPrices', {}, 25000);
+        if (disposed) return;
+        refreshingPrices = false;
+        if (res && res.pricingStatus && typeof res.pricingStatus === 'object') {
+          uiState.pricingStatus = Object.assign({}, uiState.pricingStatus, res.pricingStatus);
+          window.__ag_settings_pricing_cache = Object.assign({}, uiState.pricingStatus);
+        } else if (!res || !res.ok) {
+          uiState.pricingStatus = Object.assign({}, uiState.pricingStatus, {
+            lastError: (res && res.error) || 'Network error'
+          });
+        }
+        if (res && res.ok) {
+          window.__ag_settings_saved_label = 'refreshed';
+          window.__ag_settings_saved_until = Date.now() + 2000;
+        }
+        renderPane();
+      }
+
       async function commitPatch(patch) {
         // Optimistic local state update for snappy UX
         if (patch.modules) {
@@ -917,6 +1010,13 @@
         }
         if (patch.telemetryLayout) uiState.config.telemetryLayout = patch.telemetryLayout;
         if (patch.telemetryCacheMode) uiState.config.telemetryCacheMode = patch.telemetryCacheMode;
+        if (patch.pricingCurrency) uiState.config.pricingCurrency = patch.pricingCurrency;
+        if (typeof patch.pricingExchangeRate === 'number' && patch.pricingExchangeRate > 0) {
+          uiState.config.pricingExchangeRate = patch.pricingExchangeRate;
+        }
+        if (typeof patch.pricingAutoRefresh === 'boolean') {
+          uiState.config.pricingAutoRefresh = patch.pricingAutoRefresh;
+        }
         if (patch.quotaStyle) {
           uiState.config.quotaStyle = patch.quotaStyle;
           if (typeof window.__ag_set_quota_style === 'function') {
@@ -2261,7 +2361,7 @@
           escHtml(s.layoutLbl) +
           '">' +
           '<button type="button" class="ag-s-seg-btn" data-seg="telemetryLayout" data-val="compact" aria-pressed="' +
-          (cfg.telemetryLayout !== 'detailed' ? 'true' : 'false') +
+          (cfg.telemetryLayout !== 'detailed' && cfg.telemetryLayout !== 'dock' ? 'true' : 'false') +
           '">' +
           escHtml(s.layoutCompact) +
           '</button>' +
@@ -2269,6 +2369,11 @@
           (cfg.telemetryLayout === 'detailed' ? 'true' : 'false') +
           '">' +
           escHtml(s.layoutDetailed) +
+          '</button>' +
+          '<button type="button" class="ag-s-seg-btn" data-seg="telemetryLayout" data-val="dock" aria-pressed="' +
+          (cfg.telemetryLayout === 'dock' ? 'true' : 'false') +
+          '">' +
+          escHtml(s.layoutDock) +
           '</button>' +
           '</div>' +
           '</div></div>' +
@@ -2425,6 +2530,103 @@
           '</div>' +
           '</div>' +
           '</div>' +
+          // Group 3.5: Model Pricing & Cost (OpenRouter)
+          (() => {
+            const pStatus = uiState.pricingStatus || {};
+            const isCny = cfg.pricingCurrency === 'CNY';
+            const autoRefreshOn = cfg.pricingAutoRefresh !== false;
+            const fetchedShort = pStatus.fetchedAt
+              ? String(pStatus.fetchedAt).replace('T', ' ').slice(0, 16)
+              : '';
+            const statusSummary = pStatus.source === 'openrouter'
+              ? s.pricingSourceOpenRouter +
+                ' · ' +
+                (pStatus.openrouterCount || pStatus.totalModelCount || 0) +
+                ' ' +
+                s.pricingModelsUnit +
+                (fetchedShort ? ' · ' + s.pricingUpdatedAt + ' ' + fetchedShort : '')
+              : s.pricingSourceFallback +
+                ' (' +
+                (pStatus.totalModelCount || 29) +
+                ' ' +
+                s.pricingModelsUnit +
+                ')';
+            const priceDescText = pStatus.lastError
+              ? statusSummary + ' · ' + s.pricingErrPrefix + pStatus.lastError
+              : statusSummary;
+            const rateRowHtml = isCny
+              ? '<div class="ag-s-row"><div class="ag-s-row-main">' +
+                '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-exchange-rate">' +
+                escHtml(s.exchangeRateLbl) +
+                '</label><div class="ag-s-row-desc">' +
+                escHtml(s.exchangeRateDesc) +
+                '</div></div>' +
+                '<input id="ag-s-exchange-rate" class="ag-s-rate-input" type="number" step="0.01" min="0.01" max="10000" value="' +
+                escHtml(String(cfg.pricingExchangeRate || 7.2)) +
+                '" />' +
+                '</div></div>'
+              : '';
+            return (
+              '<div>' +
+              '<div class="ag-s-section-head"><span class="ag-s-section-title">' +
+              escHtml(s.secPricing) +
+              '</span></div>' +
+              '<div class="ag-s-card">' +
+              '<div class="ag-s-row"><div class="ag-s-row-main">' +
+              '<div class="ag-s-row-info"><div class="ag-s-row-label">' +
+              escHtml(s.currencyLbl) +
+              '</div><div class="ag-s-row-desc">' +
+              escHtml(s.currencyDesc) +
+              '</div></div>' +
+              '<div class="ag-s-seg" role="group" aria-label="' +
+              escHtml(s.currencyLbl) +
+              '">' +
+              '<button type="button" class="ag-s-seg-btn" data-seg="pricingCurrency" data-val="USD" aria-pressed="' +
+              (!isCny ? 'true' : 'false') +
+              '">' +
+              escHtml(s.currencyUsd) +
+              '</button>' +
+              '<button type="button" class="ag-s-seg-btn" data-seg="pricingCurrency" data-val="CNY" aria-pressed="' +
+              (isCny ? 'true' : 'false') +
+              '">' +
+              escHtml(s.currencyCny) +
+              '</button>' +
+              '</div>' +
+              '</div></div>' +
+              rateRowHtml +
+              '<div class="ag-s-row"><div class="ag-s-row-main">' +
+              '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-pricing-auto">' +
+              escHtml(s.autoRefreshPricesLbl) +
+              '</label><div class="ag-s-row-desc">' +
+              escHtml(s.autoRefreshPricesDesc) +
+              '</div></div>' +
+              '<input id="ag-s-sw-pricing-auto" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-cfg="pricingAutoRefresh" aria-label="' +
+              escHtml(s.autoRefreshPricesLbl) +
+              '" ' +
+              (autoRefreshOn ? 'checked' : '') +
+              ' />' +
+              '</div></div>' +
+              '<div class="ag-s-row"><div class="ag-s-row-main">' +
+              '<div class="ag-s-row-info"><div class="ag-s-row-label">' +
+              escHtml(s.openrouterPricesLbl) +
+              '</div><div class="ag-s-row-desc">' +
+              escHtml(priceDescText) +
+              '</div></div>' +
+              '<button type="button" id="ag-s-refresh-prices" class="ag-s-btn-secondary"' +
+              (refreshingPrices ? ' disabled' : '') +
+              '>' +
+              '<svg class="' +
+              (refreshingPrices ? 'ag-s-spin' : '') +
+              '" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.67M13.5 2.5v2.8h-2.8"/></svg>' +
+              '<span>' +
+              escHtml(refreshingPrices ? s.openrouterPricesRefreshing : s.openrouterPricesBtn) +
+              '</span>' +
+              '</button>' +
+              '</div></div>' +
+              '</div>' +
+              '</div>'
+            );
+          })() +
           // Group 5: Plugin Version & Updates
           (() => {
             const u = uiState.update || {};
@@ -2615,6 +2817,24 @@
         );
 
         pane.addEventListener('change', (ev) => {
+          const cfgSw = ev.target && ev.target.closest ? ev.target.closest('input.ag-s-switch[data-bind-cfg]') : null;
+          if (cfgSw) {
+            const field = cfgSw.getAttribute('data-bind-cfg');
+            if (field) {
+              commitPatch({ [field]: Boolean(cfgSw.checked) });
+            }
+            return;
+          }
+          const rateInp = ev.target && ev.target.closest ? ev.target.closest('#ag-s-exchange-rate') : null;
+          if (rateInp) {
+            const val = Number(rateInp.value);
+            if (Number.isFinite(val) && val >= 0.01 && val <= 10000) {
+              commitPatch({ pricingExchangeRate: Number(val.toFixed(4)) });
+            } else {
+              rateInp.value = String(uiState.config.pricingExchangeRate || 7.2);
+            }
+            return;
+          }
           const sw = ev.target && ev.target.closest ? ev.target.closest('input.ag-s-switch[data-bind-mod]') : null;
           if (!sw) return;
           const mod = sw.getAttribute('data-bind-mod');
@@ -2669,6 +2889,14 @@
             ev.preventDefault();
             ev.stopPropagation();
             toggleModelMenu(trigger, ev.detail === 0);
+            return;
+          }
+
+          const refPrices = ev.target && ev.target.closest ? ev.target.closest('#ag-s-refresh-prices') : null;
+          if (refPrices) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            refreshOpenRouterPricesAction();
             return;
           }
 
@@ -2778,6 +3006,13 @@
         });
 
         pane.addEventListener('keydown', (ev) => {
+          const rateInp = ev.target && ev.target.closest ? ev.target.closest('#ag-s-exchange-rate') : null;
+          if (rateInp && ev.key === 'Enter') {
+            ev.preventDefault();
+            rateInp.blur();
+            return;
+          }
+
           const fTrig = ev.target && ev.target.closest ? ev.target.closest('[data-font-trigger]') : null;
           if (fTrig && ev.key === 'ArrowDown') {
             ev.preventDefault();

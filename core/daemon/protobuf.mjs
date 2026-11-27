@@ -100,10 +100,12 @@ export function parseGenMetadataRow(r) {
   const respTok = usage.get(10) || 0;
   const ttft = (ttftMap.get(1) || 0) + (ttftMap.get(2) || 0) / 1e9;
   const stream = (streamMap.get(1) || 0) + (streamMap.get(2) || 0) / 1e9;
-  const rawModelName =
-    (chat.has(21) ? Buffer.from(chat.get(21)).toString('utf8').trim() : '') ||
+  const rawModelId =
     (chat.has(19) ? Buffer.from(chat.get(19)).toString('utf8').trim() : '') ||
     (planner.has(28) ? Buffer.from(planner.get(28)).toString('utf8').trim() : '');
+  const rawModelName =
+    (chat.has(21) ? Buffer.from(chat.get(21)).toString('utf8').trim() : '') ||
+    rawModelId;
   const modelName = formatDisplayModelName(rawModelName);
   const meta17 = chat.has(17) ? parseProto(chat.get(17)) : null;
   const errCode = meta17 && meta17.has(5) ? meta17.get(5) : 0;
@@ -118,6 +120,7 @@ export function parseGenMetadataRow(r) {
     ctx: inTok + cacheWrite + cacheRead,
     maxCtx,
     maxStepIdx,
+    modelId: rawModelId,
     modelName,
     thinkTok,
     respTok,

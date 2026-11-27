@@ -166,6 +166,8 @@ const EDITABLE_MODULE_KEYS = new Set([
   'customCss',
   'customJs'
 ]);
+const VALID_TELEMETRY_LAYOUTS = new Set(['dock', 'compact', 'detailed']);
+const VALID_PRICING_CURRENCIES = new Set(['USD', 'CNY']);
 const VALID_QUOTA_STYLES = new Set(['segments', 'bar', 'rings', 'gauge', 'dots', 'compact']);
 const VALID_QUOTA_OTHER_STYLES = new Set(['lines', 'text', 'segments', 'rings', 'rows', 'hidden']);
 const VALID_FONT_MODES = new Set(['global', 'split']);
@@ -218,11 +220,23 @@ export function sanitizeConfigPatch(currentCfg, patch) {
     base.modules = nextModules;
   }
 
-  if (patch.telemetryLayout === 'compact' || patch.telemetryLayout === 'detailed') {
+  if (VALID_TELEMETRY_LAYOUTS.has(patch.telemetryLayout)) {
     base.telemetryLayout = patch.telemetryLayout;
   }
   if (patch.telemetryCacheMode === 'session' || patch.telemetryCacheMode === 'step') {
     base.telemetryCacheMode = patch.telemetryCacheMode;
+  }
+  if (VALID_PRICING_CURRENCIES.has(patch.pricingCurrency)) {
+    base.pricingCurrency = patch.pricingCurrency;
+  }
+  if (typeof patch.pricingExchangeRate === 'number' || typeof patch.pricingExchangeRate === 'string') {
+    const rate = Number(patch.pricingExchangeRate);
+    if (Number.isFinite(rate) && rate >= 0.01 && rate <= 10000) {
+      base.pricingExchangeRate = Number(rate.toFixed(4));
+    }
+  }
+  if (typeof patch.pricingAutoRefresh === 'boolean') {
+    base.pricingAutoRefresh = patch.pricingAutoRefresh;
   }
   if (VALID_QUOTA_STYLES.has(patch.quotaStyle)) {
     base.quotaStyle = patch.quotaStyle;
@@ -293,8 +307,11 @@ export function createBundleController({
     enabled: true,
     channel: 'auto',
     preset: 'codex-pure-white',
-    telemetryLayout: 'compact',
+    telemetryLayout: 'dock',
     telemetryCacheMode: 'session',
+    pricingCurrency: 'USD',
+    pricingExchangeRate: 7.2,
+    pricingAutoRefresh: true,
     quotaStyle: 'segments',
     quotaOtherStyle: 'lines',
     activityView: normalizeActivityViewConfig({}),
@@ -355,8 +372,19 @@ export function createBundleController({
     const channel = cliChannel || userCfg.channel || 'auto';
     const presetRaw = String(userCfg.preset || 'codex-pure-white').trim();
     const preset = presetRaw === 'codex-dark' || presetRaw === 'onyx-dark' ? 'codex-dark' : 'codex-pure-white';
-    const telemetryLayout = userCfg.telemetryLayout === 'detailed' ? 'detailed' : 'compact';
+    const telemetryLayout = VALID_TELEMETRY_LAYOUTS.has(userCfg.telemetryLayout)
+      ? userCfg.telemetryLayout
+      : 'compact';
     const telemetryCacheMode = userCfg.telemetryCacheMode === 'step' ? 'step' : 'session';
+    const pricingCurrency = VALID_PRICING_CURRENCIES.has(userCfg.pricingCurrency)
+      ? userCfg.pricingCurrency
+      : 'USD';
+    const rawExchangeRate = Number(userCfg.pricingExchangeRate);
+    const pricingExchangeRate =
+      Number.isFinite(rawExchangeRate) && rawExchangeRate >= 0.01 && rawExchangeRate <= 10000
+        ? Number(rawExchangeRate.toFixed(4))
+        : 7.2;
+    const pricingAutoRefresh = userCfg.pricingAutoRefresh !== false;
     const quotaStyle = VALID_QUOTA_STYLES.has(userCfg.quotaStyle) ? userCfg.quotaStyle : 'segments';
     const quotaOtherStyle = VALID_QUOTA_OTHER_STYLES.has(userCfg.quotaOtherStyle) ? userCfg.quotaOtherStyle : 'lines';
     const activityViewConfigured = Boolean(
@@ -471,6 +499,9 @@ export function createBundleController({
       preset,
       telemetryLayout,
       telemetryCacheMode,
+      pricingCurrency,
+      pricingExchangeRate,
+      pricingAutoRefresh,
       quotaStyle,
       quotaOtherStyle,
       activityView,
@@ -548,6 +579,9 @@ export function createBundleController({
           preset,
           telemetryLayout,
           telemetryCacheMode,
+          pricingCurrency,
+          pricingExchangeRate,
+          pricingAutoRefresh,
           quotaStyle,
           quotaOtherStyle,
           fonts,
@@ -573,6 +607,9 @@ export function createBundleController({
       preset,
       telemetryLayout,
       telemetryCacheMode,
+      pricingCurrency,
+      pricingExchangeRate,
+      pricingAutoRefresh,
       quotaStyle,
       quotaOtherStyle,
       activityView,
@@ -590,6 +627,9 @@ export function createBundleController({
         preset,
         telemetryLayout,
         telemetryCacheMode,
+        pricingCurrency,
+        pricingExchangeRate,
+        pricingAutoRefresh,
         quotaStyle,
         quotaOtherStyle,
         activityView,

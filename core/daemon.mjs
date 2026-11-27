@@ -7,6 +7,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import {
+  USER_DIR,
   parseDaemonCliArgs,
   createBundleController
 } from './daemon/paths.mjs';
@@ -33,6 +34,7 @@ const loadOptionalModule = async (relPath) => {
 const protoMod = await loadOptionalModule('daemon/protobuf.mjs');
 const lsLogMod = await loadOptionalModule('daemon/ls-log.mjs');
 const sqliteMetricsMod = await loadOptionalModule('daemon/sqlite-metrics.mjs');
+const pricingMod = await loadOptionalModule('daemon/pricing.mjs');
 const promptSuggestMod = await loadOptionalModule('daemon/prompt-suggest.mjs');
 const activityPreviewsMod = await loadOptionalModule('daemon/activity-previews.mjs');
 
@@ -64,10 +66,16 @@ const bundleCtrl = createBundleController({
   cliOpts
 });
 
+const pricingService =
+  pricingMod && typeof pricingMod.createPricingService === 'function'
+    ? pricingMod.createPricingService({ userDir: USER_DIR })
+    : null;
+
 const metricsReader = sqliteMetricsMod
   ? sqliteMetricsMod.createMetricsReader({
       getDatabaseSync: () => DatabaseSync,
-      getConfig: () => bundleCtrl.getState().activeConfig
+      getConfig: () => bundleCtrl.getState().activeConfig,
+      pricingService
     })
   : { parseConversationMetrics: () => null };
 
@@ -129,6 +137,7 @@ function scheduleNextSync(overrideDelayMs = null) {
 const cdpManager = createCdpManager({
   bundleCtrl,
   metricsReader,
+  pricingService,
   promptSuggester,
   activityPreviewReader,
   usageAnalyticsReader,
@@ -181,6 +190,13 @@ export async function startDaemon() {
   );
 
   await cdpManager.sync();
+  if (!cliOpts.runOnce && pricingService && activeConfig.modules.metrics && activeConfig.pricingAutoRefresh !== false) {
+    void pricingService.refreshIfStale().then((res) => {
+      if (res && res.updated && typeof cdpManager.refreshAllMetrics === 'function') {
+        void cdpManager.refreshAllMetrics();
+      }
+    });
+  }
   if (cliOpts.runOnce) {
     cdpManager.closeAll();
     process.exit(0);

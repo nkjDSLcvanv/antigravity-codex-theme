@@ -6,3 +6,4 @@ node_modules/
 *.err
 *.pid
 *.tmp
+user/openrouter-prices.json
