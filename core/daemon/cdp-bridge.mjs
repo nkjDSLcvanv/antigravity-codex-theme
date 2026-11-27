@@ -534,6 +534,8 @@ export function createCdpManager({
         let msgId = 1;
         let activeCascadeIds = [];
         const pushedSessions = new Map();
+        let lastPushedUsageSig = '';
+        let lastUsageSyncMs = 0;
         let evalScriptId = null;
         let hostConfirmed = isSwarmIframe;
         let currentTargetUrl = target.url || '';
@@ -754,6 +756,36 @@ export function createCdpManager({
           }
         };
 
+        const syncUsageSummary = async (force = false) => {
+          if (isSwarmIframe || !hostConfirmed) return;
+          const { activeConfig } = bundleCtrl.getState();
+          if (
+            !hasSqlite() ||
+            !activeConfig.enabled ||
+            !activeConfig.modules.metrics ||
+            activeConfig.modules.quotaSidebar === false ||
+            typeof metricsReader.getUsageSummary !== 'function'
+          ) {
+            return;
+          }
+          const nowMs = Date.now();
+          if (!force && nowMs - lastUsageSyncMs < 15000) return;
+          lastUsageSyncMs = nowMs;
+          const summary = metricsReader.getUsageSummary(endpoint.conversationsDir, { nowMs, force });
+          if (!summary) return;
+          if (!force && summary.sig === lastPushedUsageSig) return;
+          lastPushedUsageSig = summary.sig;
+          const payloadJson = JSON.stringify(summary)
+            .replace(/\u2028/g, '\\u2028')
+            .replace(/\u2029/g, '\\u2029');
+          try {
+            await send('Runtime.evaluate', {
+              expression: `if (typeof window.__ag_render_usage_summary === 'function') { window.__ag_render_usage_summary(${payloadJson}); }`,
+              returnByValue: false
+            });
+          } catch {}
+        };
+
         const checkAndInject = async () => {
           if (!hostConfirmed || !checkLockOwnership()) return;
           try {
@@ -770,6 +802,7 @@ export function createCdpManager({
             if (checkRes?.result?.result?.value !== true) {
               await inject();
               await syncMetricsForSession(true);
+              await syncUsageSummary(true);
             }
           } catch {}
         };
@@ -825,6 +858,7 @@ export function createCdpManager({
             await send('Runtime.addBinding', { name: '__agCheckPluginUpdate' });
             await send('Runtime.addBinding', { name: '__agApplyPluginUpdate' });
             await send('Runtime.addBinding', { name: '__agRefreshOpenRouterPrices' });
+            await send('Runtime.addBinding', { name: '__agRequestUsageSummary' });
           }
           await updateNewDocScript();
           const ok = await inject();
@@ -839,6 +873,7 @@ export function createCdpManager({
             }
           }
           await syncMetricsForSession(true);
+          await syncUsageSummary(true);
           initialAttachDone = true;
           clearTimeout(attachTimeout);
           finishAttach(ok);
@@ -868,6 +903,10 @@ export function createCdpManager({
                 }
                 syncMetricsForSession(true);
               }
+              return;
+            }
+            if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agRequestUsageSummary') {
+              void syncUsageSummary(true);
               return;
             }
             if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agSyncHostThemeMode') {
@@ -1182,6 +1221,7 @@ export function createCdpManager({
                       if (entry.updateNewDocScript) await entry.updateNewDocScript();
                       if (entry.inject) await entry.inject();
                       if (entry.syncMetricsForSession) await entry.syncMetricsForSession(true);
+                      if (entry.syncUsageSummary) await entry.syncUsageSummary(true);
                     } catch {}
                   }
                 }
@@ -1278,6 +1318,7 @@ export function createCdpManager({
                       if (!isActivityPrefsOnly) {
                         if (entry.inject) await entry.inject();
                         if (entry.syncMetricsForSession) await entry.syncMetricsForSession(true);
+                        if (entry.syncUsageSummary) await entry.syncUsageSummary(true);
                       }
                     } catch {}
                   }
@@ -1390,6 +1431,7 @@ export function createCdpManager({
           inject,
           checkAndInject,
           syncMetricsForSession,
+          syncUsageSummary,
           endpoint,
           isSwarmIframe,
           parentId: target.parentId || null,
@@ -1447,6 +1489,7 @@ export function createCdpManager({
           if (!entry.hostConfirmed) continue;
           if (shouldHeartbeatCheck && entry.checkAndInject) await entry.checkAndInject();
           if (entry.syncMetricsForSession) await entry.syncMetricsForSession(false);
+          if (entry.syncUsageSummary) await entry.syncUsageSummary(false);
         }
         return;
       }
@@ -1541,6 +1584,7 @@ export function createCdpManager({
               }
               if (shouldHeartbeatCheck && entry.checkAndInject) await entry.checkAndInject();
               if (entry.syncMetricsForSession) await entry.syncMetricsForSession(bundleChanged);
+              if (entry.syncUsageSummary) await entry.syncUsageSummary(bundleChanged);
             }
           }
         }
@@ -1638,6 +1682,11 @@ export function createCdpManager({
       if (typeof entry.syncMetricsForSession === 'function') {
         try {
           await entry.syncMetricsForSession(true);
+        } catch {}
+      }
+      if (typeof entry.syncUsageSummary === 'function') {
+        try {
+          await entry.syncUsageSummary(true);
         } catch {}
       }
     }

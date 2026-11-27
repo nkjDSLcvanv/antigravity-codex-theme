@@ -503,6 +503,7 @@
         fetchedAtMs: snapshotAt,
         activeModel: lastModelLabel || readCurrentModelLabel()
       });
+      let lastUsageSummary = window.__ag_last_usage_summary || null;
       let fetchTimer = null;
       let tickTimer = null;
       let obsTimer = null;
@@ -618,6 +619,11 @@
         void fetchQuota(true, { manual: true });
         if (MODULES.usageAnalytics && typeof window.__ag_open_usage_analytics === 'function') {
           window.__ag_open_usage_analytics();
+        }
+        if (typeof window.__agRequestUsageSummary === 'function') {
+          try {
+            window.__agRequestUsageSummary('1');
+          } catch {}
         }
       }
 
@@ -1042,6 +1048,54 @@
         );
       }
 
+      function buildUsageSummaryHtml(summary, isZh) {
+        if (!summary || (!summary.h24 && !summary.d7)) return '';
+        const cols = [
+          { label: '24h', data: summary.h24 },
+          { label: '7d', data: summary.d7 }
+        ]
+          .filter((item) => item.data && typeof item.data === 'object')
+          .map((item) => {
+            const d = item.data;
+            const costText = String(d.costStr || '—');
+            const tokText = String(d.totalTokensStr || '0');
+            const callsText = isZh ? `${d.calls || 0} 次调用` : `${d.calls || 0} calls`;
+            return (
+              '<div class="ag-quota-u-col" title="' +
+              escHtml(`${item.label}: ${costText} · ${tokText} tok · ${callsText}`) +
+              '">' +
+              '<b class="ag-quota-u-cost">' +
+              escHtml(costText) +
+              '</b>' +
+              '<div class="ag-quota-u-meta">' +
+              '<span class="ag-quota-wl ag-quota-u-wl">' +
+              escHtml(item.label) +
+              '</span>' +
+              '<em class="ag-quota-u-tok">' +
+              escHtml(tokText + ' tok') +
+              '</em>' +
+              '</div>' +
+              '</div>'
+            );
+          })
+          .join('');
+        if (!cols) return '';
+        return (
+          '<div class="ag-quota-usage">' +
+          '<div class="ag-quota-u-hd">' +
+          '<span class="ag-quota-u-title">' +
+          (isZh ? '用量统计' : 'Usage') +
+          '</span>' +
+          '<span class="ag-quota-u-sub">' +
+          (isZh ? '全部会话' : 'All chats') +
+          '</span>' +
+          '</div>' +
+          '<div class="ag-quota-u-grid">' +
+          cols +
+          '</div></div>'
+        );
+      }
+
       function buildMainQuotaHtml(groups, activeIdx, style, oStyle, modelLabel, isZh, nowMs) {
         const activeGroup = groups[activeIdx];
         let html = buildActiveHeaderHtml(activeGroup, modelLabel, isZh);
@@ -1054,6 +1108,9 @@
             others += buildOtherPoolHtml(groups[i], oStyle, isZh, nowMs);
           }
           if (others) html += '<div class="ag-quota-sep"></div>' + others;
+        }
+        if (MODULES.metrics !== false && lastUsageSummary) {
+          html += buildUsageSummaryHtml(lastUsageSummary, isZh);
         }
         return html;
       }
@@ -1202,6 +1259,15 @@
         const normalized = normalizeQuotaOtherStyle(nextStyle);
         if (normalized !== otherStyle) {
           otherStyle = normalized;
+          renderQuota();
+        }
+      };
+
+      window.__ag_render_usage_summary = (summary) => {
+        if (disposed || !SIDEBAR_ON || !summary || typeof summary !== 'object') return;
+        lastUsageSummary = summary;
+        window.__ag_last_usage_summary = summary;
+        if (lastGroups && lastGroups.length > 0) {
           renderQuota();
         }
       };
@@ -1400,7 +1466,7 @@
           window.removeEventListener('focus', onWake);
           document.removeEventListener('click', onDocClick, true);
           window.removeEventListener('popstate', onDocClick);
-          for (const k of ['__ag_get_quota_snapshot', '__ag_set_quota_style', '__ag_set_quota_other_style', '__ag_quota_decorate_tt']) {
+          for (const k of ['__ag_get_quota_snapshot', '__ag_set_quota_style', '__ag_set_quota_other_style', '__ag_quota_decorate_tt', '__ag_render_usage_summary']) {
             try {
               delete window[k];
             } catch {

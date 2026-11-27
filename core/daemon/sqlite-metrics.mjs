@@ -14,6 +14,7 @@ import {
 import { readRecentLsRetryInfo } from './ls-log.mjs';
 import {
   fmtTok,
+  fmtTokUpper,
   formatContextLimitLabel,
   buildInlineTelemetryHtml,
   buildMetricsTooltipHtml,
@@ -50,6 +51,8 @@ export function createMetricsReader({ getDatabaseSync, getConfig, pricingService
   const metricsCache = new Map();
   const incrementalMetricsMap = new Map();
   const MAX_METRICS_CACHE_SIZE = 30;
+  const usageFileCache = new Map();
+  let lastUsageScan = { atMs: 0, dir: '', sig: '', payload: null };
 
   function setMetricsCache(dbPath, entry) {
     if (metricsCache.has(dbPath)) metricsCache.delete(dbPath);
@@ -696,5 +699,178 @@ export function createMetricsReader({ getDatabaseSync, getConfig, pricingService
     }
   }
 
-  return { parseConversationMetrics };
+  function getUsageSummary(conversationsDir, { nowMs = Date.now(), force = false } = {}) {
+    const DatabaseSync = getDatabaseSync();
+    if (!DatabaseSync || !conversationsDir) return null;
+
+    const cfg = getConfig() || {};
+    const pricingCurrency = cfg.pricingCurrency === 'CNY' ? 'CNY' : 'USD';
+    const pricingExchangeRate = Number(cfg.pricingExchangeRate) > 0 ? Number(cfg.pricingExchangeRate) : 7.2;
+    const pricingVersion = pricingService && typeof pricingService.getVersion === 'function' ? pricingService.getVersion() : 0;
+    const pricingStatus = pricingService && typeof pricingService.getStatus === 'function' ? pricingService.getStatus() : null;
+    const pricingSource = pricingStatus?.source || 'fallback';
+    const priceSig = `${pricingVersion}:${pricingCurrency}:${pricingExchangeRate}:${pricingSource}`;
+
+    if (
+      !force &&
+      lastUsageScan.payload &&
+      lastUsageScan.dir === conversationsDir &&
+      lastUsageScan.sig === priceSig &&
+      nowMs - lastUsageScan.atMs < 15000
+    ) {
+      return lastUsageScan.payload;
+    }
+
+    const cutoff7d = nowMs - 7 * 86400000;
+    const cutoff24h = nowMs - 86400000;
+    let fileNames = [];
+    try {
+      if (!fs.existsSync(conversationsDir)) {
+        fileNames = [];
+      } else {
+        fileNames = fs.readdirSync(conversationsDir).filter((name) => name.endsWith('.db'));
+      }
+    } catch {
+      fileNames = [];
+    }
+
+    const activeDbPaths = new Set();
+    const collected = [];
+
+    for (let i = 0; i < fileNames.length; i++) {
+      const dbPath = path.join(conversationsDir, fileNames[i]);
+      let st;
+      try {
+        st = fs.statSync(dbPath, { throwIfNoEntry: false });
+      } catch {
+        st = null;
+      }
+      if (!st) continue;
+      let wst = null;
+      try {
+        wst = fs.statSync(`${dbPath}-wal`, { throwIfNoEntry: false });
+      } catch {
+        wst = null;
+      }
+      const latestMtime = Math.max(st.mtimeMs, wst ? wst.mtimeMs : 0);
+      if (latestMtime < cutoff7d) continue;
+
+      activeDbPaths.add(dbPath);
+      const fileSig = `${st.mtimeMs}:${st.size}|${wst ? `${wst.mtimeMs}:${wst.size}` : '0:0'}`;
+      let cached = usageFileCache.get(dbPath);
+      if (!cached || cached.sig !== fileSig) {
+        let db;
+        const entries = [];
+        try {
+          db = new DatabaseSync(dbPath, { readOnly: true, timeout: 100 });
+          const stepRows = db.prepare('SELECT idx, metadata FROM steps').all();
+          const stepTs = new Map();
+          for (let s = 0; s < stepRows.length; s++) {
+            const sr = stepRows[s];
+            const ts = extractStepStartMs(sr.metadata);
+            if (ts > 0) stepTs.set(sr.idx, ts);
+          }
+          const genRows = db.prepare('SELECT idx, data FROM gen_metadata').all();
+          for (let g = 0; g < genRows.length; g++) {
+            const p = parseGenMetadataRow(genRows[g]);
+            if (p.inTok + p.cacheWrite + p.cacheRead + p.outTok <= 0) continue;
+            const tsMs = (p.maxStepIdx >= 0 ? stepTs.get(p.maxStepIdx) || 0 : 0) || latestMtime;
+            if (tsMs < cutoff7d) continue;
+            entries.push({
+              tsMs,
+              inTok: p.inTok,
+              cacheWrite: p.cacheWrite,
+              cacheRead: p.cacheRead,
+              outTok: p.outTok,
+              modelId: p.modelId,
+              modelName: p.modelName
+            });
+          }
+          cached = { sig: fileSig, entries };
+          usageFileCache.set(dbPath, cached);
+        } catch {
+          // Keep prior cached entries if DB is transiently busy
+        } finally {
+          try {
+            db?.close();
+          } catch {}
+        }
+      }
+      if (cached && Array.isArray(cached.entries)) {
+        for (let j = 0; j < cached.entries.length; j++) {
+          collected.push(cached.entries[j]);
+        }
+      }
+    }
+
+    for (const k of usageFileCache.keys()) {
+      if (!activeDbPaths.has(k)) usageFileCache.delete(k);
+    }
+
+    const mkAcc = () => ({
+      calls: 0,
+      inTok: 0,
+      cacheTok: 0,
+      outTok: 0,
+      totalTokens: 0,
+      costUsd: 0,
+      pricedCount: 0
+    });
+    const h24Acc = mkAcc();
+    const d7Acc = mkAcc();
+
+    const addTo = (acc, e, cost) => {
+      acc.calls += 1;
+      acc.inTok += e.inTok;
+      acc.cacheTok += e.cacheRead + e.cacheWrite;
+      acc.outTok += e.outTok;
+      acc.totalTokens += e.inTok + e.cacheWrite + e.cacheRead + e.outTok;
+      if (cost.priced) {
+        acc.costUsd += cost.totalUsd;
+        acc.pricedCount += 1;
+      }
+    };
+
+    for (let i = 0; i < collected.length; i++) {
+      const e = collected[i];
+      if (e.tsMs < cutoff7d) continue;
+      const hit = resolveGenPrice(e);
+      const cost = computeGenerationCost(e, hit ? hit.entry : null);
+      addTo(d7Acc, e, cost);
+      if (e.tsMs >= cutoff24h) {
+        addTo(h24Acc, e, cost);
+      }
+    }
+
+    const currencyCfg = { currency: pricingCurrency, exchangeRate: pricingExchangeRate };
+    const finalize = (acc) => {
+      const priced = acc.calls === 0 || acc.pricedCount > 0;
+      return {
+        calls: acc.calls,
+        inTok: acc.inTok,
+        cacheTok: acc.cacheTok,
+        outTok: acc.outTok,
+        totalTokens: acc.totalTokens,
+        totalTokensStr: fmtTokUpper(acc.totalTokens),
+        costUsd: Number(acc.costUsd.toFixed(6)),
+        costStr: formatCost(acc.costUsd, { ...currencyCfg, priced }),
+        priced
+      };
+    };
+
+    const h24 = finalize(h24Acc);
+    const d7 = finalize(d7Acc);
+    const sig = `${priceSig}|24:${h24.calls}:${h24.totalTokens}:${h24.costStr}|7d:${d7.calls}:${d7.totalTokens}:${d7.costStr}`;
+    const payload = {
+      sig,
+      currency: pricingCurrency,
+      pricingSource,
+      h24,
+      d7
+    };
+    lastUsageScan = { atMs: nowMs, dir: conversationsDir, sig: priceSig, payload };
+    return payload;
+  }
+
+  return { parseConversationMetrics, getUsageSummary };
 }

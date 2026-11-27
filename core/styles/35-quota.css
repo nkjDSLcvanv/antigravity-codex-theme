@@ -571,6 +571,78 @@
   white-space: nowrap;
 }
 
+/* 24h / 7d usage totals below sidebar quota */
+#ag-quota .ag-quota-usage {
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px solid var(--ag-q-line);
+}
+#ag-quota .ag-quota-u-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 4px;
+  line-height: 14px;
+  font-size: 10.5px;
+}
+#ag-quota .ag-quota-u-title {
+  color: var(--ag-q-fg-2);
+  font-weight: 600;
+  white-space: nowrap;
+}
+#ag-quota .ag-quota-u-sub {
+  color: var(--ag-q-mut);
+  font-size: 10px;
+  white-space: nowrap;
+}
+#ag-quota .ag-quota-u-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+#ag-quota .ag-quota-u-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  padding: 2px 0;
+  text-align: center;
+}
+#ag-quota .ag-quota-u-cost {
+  color: var(--ag-q-fg);
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.2;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#ag-quota .ag-quota-u-meta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  max-width: 100%;
+  line-height: 1.2;
+}
+#ag-quota .ag-quota-u-wl {
+  width: auto;
+  min-width: 22px;
+  padding: 0 4px;
+}
+#ag-quota .ag-quota-u-tok {
+  font-style: normal;
+  font-size: 9.5px;
+  line-height: 1.2;
+  color: var(--ag-q-mut);
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* ---------- telemetry panel footer ---------- */
 .ag-quota-tt {
   display: flex;

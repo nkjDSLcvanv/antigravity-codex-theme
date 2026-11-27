@@ -9,6 +9,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
+import { DatabaseSync } from 'node:sqlite';
 import {
   DEFAULT_FALLBACK_PRICES,
   parseOpenRouterModels,
@@ -18,6 +19,7 @@ import {
   formatCost,
   createPricingService
 } from '../core/daemon/pricing.mjs';
+import { createMetricsReader } from '../core/daemon/sqlite-metrics.mjs';
 import {
   fmtTokUpper,
   buildInlineTelemetryHtml,
@@ -581,4 +583,269 @@ test('sanitizeConfigPatch validates dock layout and pricing preferences', () => 
   assert.equal(rejected.pricingCurrency, 'CNY');
   assert.equal(rejected.pricingExchangeRate, 7.15);
   assert.equal(rejected.pricingAutoRefresh, false);
+});
+
+test('getUsageSummary aggregates rolling 24h and 7d tokens & costs across conversation DBs', () => {
+  const encodeVarint = (num) => {
+    const bytes = [];
+    let n = BigInt(num);
+    while (n >= 0x80n) {
+      bytes.push(Number((n & 0x7fn) | 0x80n));
+      n >>= 7n;
+    }
+    bytes.push(Number(n));
+    return Buffer.from(bytes);
+  };
+  const fieldVarint = (fn, val) => Buffer.concat([encodeVarint((fn << 3) | 0), encodeVarint(val)]);
+  const fieldBytes = (fn, bufOrStr) => {
+    const buf = Buffer.isBuffer(bufOrStr) ? bufOrStr : Buffer.from(String(bufOrStr), 'utf8');
+    return Buffer.concat([encodeVarint((fn << 3) | 2), encodeVarint(buf.length), buf]);
+  };
+  const makeStepMeta = (tsMs) => {
+    const sec = Math.floor(tsMs / 1000);
+    return fieldBytes(1, fieldVarint(1, sec));
+  };
+  const makeGenBlob = ({ stepIdx, modelId, inTok, outTok, cacheRead }) => {
+    const usage = Buffer.concat([fieldVarint(2, inTok), fieldVarint(3, outTok), fieldVarint(5, cacheRead)]);
+    const chat = Buffer.concat([fieldBytes(4, usage), fieldBytes(19, modelId)]);
+    return Buffer.concat([fieldBytes(1, chat), fieldBytes(2, encodeVarint(stepIdx))]);
+  };
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-usage-summary-'));
+  const nowMs = Date.UTC(2026, 10, 27, 12, 0, 0);
+  try {
+    const createDb = (name, rows) => {
+      const dbPath = path.join(tmpDir, name);
+      const db = new DatabaseSync(dbPath);
+      db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);');
+      db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER DEFAULT 0);');
+      const insStep = db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, 15, 3, ?)');
+      const insGen = db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)');
+      for (let i = 0; i < rows.length; i++) {
+        insStep.run(i + 1, makeStepMeta(rows[i].tsMs));
+        insGen.run(i, makeGenBlob({ stepIdx: i + 1, ...rows[i] }));
+      }
+      db.close();
+      return dbPath;
+    };
+
+    // DB1: 2h ago (in both 24h and 7d) + 3d ago (in 7d only)
+    createDb('conv-a.db', [
+      { tsMs: nowMs - 2 * 3600000, modelId: 'gemini-4-neon', inTok: 100000, outTok: 10000, cacheRead: 900000 },
+      { tsMs: nowMs - 3 * 86400000, modelId: 'gemini-4-neon', inTok: 200000, outTok: 20000, cacheRead: 800000 }
+    ]);
+    // DB2: 10d ago (excluded from both 24h and 7d)
+    const oldPath = createDb('conv-old.db', [
+      { tsMs: nowMs - 10 * 86400000, modelId: 'gemini-4-neon', inTok: 500000, outTok: 50000, cacheRead: 0 }
+    ]);
+    const oldSec = (nowMs - 10 * 86400000) / 1000;
+    fs.utimesSync(oldPath, oldSec, oldSec);
+
+    let currency = 'USD';
+    const reader = createMetricsReader({
+      getDatabaseSync: () => DatabaseSync,
+      getConfig: () => ({ pricingCurrency: currency, pricingExchangeRate: 7.2 })
+    });
+
+    const usd = reader.getUsageSummary(tmpDir, { nowMs, force: true });
+    assert.ok(usd);
+    assert.equal(usd.h24.calls, 1);
+    assert.equal(usd.h24.totalTokens, 1010000);
+    assert.equal(usd.h24.totalTokensStr, '1M');
+    // gemini-4-neon: 0.1*3 + 0.01*15 + 0.9*0.15 = 0.585 -> $0.58
+    assert.equal(usd.h24.costStr, '$0.58');
+
+    assert.equal(usd.d7.calls, 2);
+    assert.equal(usd.d7.totalTokens, 2030000);
+    assert.equal(usd.d7.totalTokensStr, '2M');
+    // 3d ago: 0.2*3 + 0.02*15 + 0.8*0.15 = 1.02; total = 1.605 -> $1.6
+    assert.equal(usd.d7.costStr, '$1.6');
+
+    // Switching currency to CNY recomputes immediately without ignoring cache
+    currency = 'CNY';
+    const cny = reader.getUsageSummary(tmpDir, { nowMs, force: false });
+    assert.equal(cny.currency, 'CNY');
+    assert.match(cny.h24.costStr, /^¥/);
+    assert.match(cny.d7.costStr, /^¥/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('55-quota-ui renders 24h and 7d usage totals below sidebar quota pools', async () => {
+  const code = ['00-head.js', '30-antigravity-probe.js', '55-quota-ui.js', '90-tail.js']
+    .map((p) => fs.readFileSync(path.join(ROOT_DIR, 'core', 'runtime', p), 'utf8'))
+    .join('\n');
+
+  class FakeQuotaEl {
+    constructor(tag, attrs = {}) {
+      this.nodeType = 1;
+      this.tagName = tag.toUpperCase();
+      this.id = attrs.id || '';
+      this.className = attrs.className || '';
+      this.attrs = new Map(Object.entries(attrs));
+      this.children = [];
+      this.parentElement = null;
+      this.parentNode = null;
+      this.style = {};
+      this.innerHTML = '';
+      this.textContent = attrs.textContent || '';
+      this.innerText = attrs.textContent || '';
+      this.classList = {
+        contains: (c) => String(this.className || '').split(/\s+/).includes(c),
+        add: () => {},
+        remove: () => {}
+      };
+    }
+    get isConnected() {
+      let cur = this;
+      while (cur) { if (cur._isRoot) return true; cur = cur.parentElement; }
+      return false;
+    }
+    get nextElementSibling() {
+      if (!this.parentElement) return null;
+      const i = this.parentElement.children.indexOf(this);
+      return i >= 0 && i + 1 < this.parentElement.children.length ? this.parentElement.children[i + 1] : null;
+    }
+    appendChild(c) {
+      if (c.parentElement) c.parentElement.removeChild(c);
+      c.parentElement = this;
+      c.parentNode = this;
+      this.children.push(c);
+      return c;
+    }
+    insertBefore(c, ref) {
+      if (c.parentElement) c.parentElement.removeChild(c);
+      c.parentElement = this;
+      c.parentNode = this;
+      const i = ref ? this.children.indexOf(ref) : -1;
+      if (i === -1) this.children.push(c);
+      else this.children.splice(i, 0, c);
+      return c;
+    }
+    remove() { if (this.parentElement) this.parentElement.removeChild(this); }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === 'id') this.id = String(v); if (k === 'class') this.className = String(v); }
+    getAttribute(k) { return k === 'id' ? (this.id || null) : k === 'class' ? (this.className || null) : (this.attrs.get(k) ?? null); }
+    hasAttribute(k) { return this.getAttribute(k) !== null; }
+    removeAttribute(k) { this.attrs.delete(k); }
+    addEventListener() {}
+    removeEventListener() {}
+    getBoundingClientRect() { return { width: 240, height: 74, left: 8, top: 760, right: 248, bottom: 834 }; }
+    matches(sel) {
+      if (sel === 'body *') return true;
+      if (sel.startsWith('#')) return this.id === sel.slice(1);
+      if (sel.startsWith('.')) return this.classList.contains(sel.slice(1));
+      const m = sel.match(/^\[([^=\]]+)(?:=["']?([^"'\]]+)["']?)?\]$/);
+      if (m) return m[2] === undefined ? this.hasAttribute(m[1]) : this.getAttribute(m[1]) === m[2];
+      return false;
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (n) => { for (const ch of n.children) { if (ch.matches(sel)) out.push(ch); walk(ch); } };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  }
+
+  const body = new FakeQuotaEl('BODY');
+  body._isRoot = true;
+  const head = new FakeQuotaEl('HEAD');
+  head._isRoot = true;
+  const sidebarBottom = new FakeQuotaEl('DIV');
+  const settingsBtn = new FakeQuotaEl('BUTTON', { 'data-testid': 'settings-button' });
+  sidebarBottom.appendChild(settingsBtn);
+  body.appendChild(sidebarBottom);
+  sidebarBottom.__reactFiber$test = {
+    memoizedProps: {
+      value: {
+        core: {
+          cloudCodeService: {
+            retrieveUserQuotaSummary: async () => ({
+              response: {
+                groups: [
+                  {
+                    displayName: 'Gemini Models',
+                    description: 'Models within this group: Gemini 4 Neon',
+                    buckets: [
+                      { window: '5h', remaining: { case: 'remainingFraction', value: 0.99 } },
+                      { window: 'weekly', remaining: { case: 'remainingFraction', value: 0.99 } }
+                    ]
+                  }
+                ]
+              }
+            })
+          }
+        }
+      }
+    },
+    return: null
+  };
+
+  const fakeDoc = {
+    head,
+    body,
+    hidden: false,
+    documentElement: new FakeQuotaEl('HTML'),
+    getElementById: (id) => head.querySelector('#' + id) || body.querySelector('#' + id),
+    createElement: (tag) => new FakeQuotaEl(tag),
+    getElementsByTagName: (t) => (t === 'head' ? [head] : []),
+    querySelector: (sel) => body.querySelector(sel),
+    querySelectorAll: (sel) => body.querySelectorAll(sel),
+    addEventListener() {},
+    removeEventListener() {}
+  };
+  const sandbox = {
+    __AG_BOOT_PAYLOAD__: {
+      version: '1.4.2-test',
+      platform: 'darwin',
+      enabled: true,
+      cssText: '',
+      customCss: '',
+      themeVars: {},
+      i18nDict: {},
+      modules: { theme: false, i18n: true, metrics: true, quota: true, quotaSidebar: true, promptSuggestions: false, deadlockHealer: false, zoomShortcuts: false },
+      selectors: {},
+      userConfig: { modules: { i18n: true, quota: true, metrics: true } },
+      customJs: ''
+    },
+    location: { pathname: '/', href: 'http://127.0.0.1/', search: '' },
+    navigator: { platform: 'MacIntel', onLine: true },
+    history: { pushState() {}, replaceState() {} },
+    innerWidth: 1280,
+    innerHeight: 900,
+    document: fakeDoc,
+    addEventListener() {},
+    removeEventListener() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    setTimeout(fn) { fn(); return 1; },
+    clearTimeout() {},
+    requestAnimationFrame: () => 1,
+    MutationObserver: class { observe() {} disconnect() {} },
+    console
+  };
+  sandbox.window = sandbox;
+  sandbox.top = sandbox;
+
+  vm.createContext(sandbox);
+  vm.runInContext(`const __AG_BOOT_PAYLOAD__ = globalThis.__AG_BOOT_PAYLOAD__;\n${code}`, sandbox);
+  await new Promise((r) => setImmediate(r));
+
+  sandbox.__ag_render_usage_summary({
+    h24: { calls: 12, totalTokensStr: '25M', costStr: '¥38.5' },
+    d7: { calls: 84, totalTokensStr: '131.1M', costStr: '¥214.2' }
+  });
+
+  const quotaEl = fakeDoc.getElementById('ag-quota');
+  assert.ok(quotaEl);
+  assert.equal(quotaEl.nextElementSibling, settingsBtn);
+  assert.ok(quotaEl.innerHTML.includes('ag-quota-usage'));
+  assert.ok(quotaEl.innerHTML.includes('用量统计'));
+  assert.ok(quotaEl.innerHTML.includes('>24h<'));
+  assert.ok(quotaEl.innerHTML.includes('>7d<'));
+  assert.ok(quotaEl.innerHTML.includes('¥38.5'));
+  assert.ok(quotaEl.innerHTML.includes('25M tok'));
+  assert.ok(quotaEl.innerHTML.includes('¥214.2'));
+  assert.ok(quotaEl.innerHTML.includes('131.1M tok'));
 });

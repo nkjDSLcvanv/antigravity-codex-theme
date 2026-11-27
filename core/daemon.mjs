@@ -77,7 +77,7 @@ const metricsReader = sqliteMetricsMod
       getConfig: () => bundleCtrl.getState().activeConfig,
       pricingService
     })
-  : { parseConversationMetrics: () => null };
+  : { parseConversationMetrics: () => null, getUsageSummary: () => null };
 
 const promptSuggester = promptSuggestMod
   ? promptSuggestMod.createPromptSuggestionEngine({
