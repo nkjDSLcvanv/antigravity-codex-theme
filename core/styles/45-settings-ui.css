@@ -43,7 +43,7 @@
 }
 
 /* Codex Light palette — applied ONLY when Codex Theme module is enabled (html[data-ag-preset]) */
-html[data-ag-preset]:not([data-ag-theme-mode="dark"]):not(:has(> body.dark)) :is(#ag-settings-nav-wrap, #ag-settings-pane, #ag-settings-model-menu, #ag-settings-effort-menu, #ag-settings-font-menu) {
+html[data-ag-preset]:not([data-ag-theme-mode="dark"]):not(:has(> body.dark)):not(:has(> body.theme-dark)) :is(#ag-settings-nav-wrap, #ag-settings-pane, #ag-settings-model-menu, #ag-settings-effort-menu, #ag-settings-font-menu) {
   --ag-s-bg: var(--background, #FFFFFF);
   --ag-s-sidebar: var(--sidebar, #F9F9F9);
   --ag-s-selected: var(--sidebar-secondary, #EFEFEF);
@@ -1084,4 +1084,53 @@ html[data-ag-preset]:not([data-ag-theme-mode="dark"]):not(:has(> body.dark)) :is
 
 .ag-s-menu-row-check {
   color: var(--ag-s-fg) !important;
+}
+
+/* Morandi Light & Dark Settings Panel Tokens */
+html[data-ag-preset="codex-morandi"]:not([data-ag-theme-mode="dark"]):not(:has(> body.dark)):not(:has(> body.theme-dark)) :is(#ag-settings-nav-wrap, #ag-settings-pane, #ag-settings-model-menu, #ag-settings-effort-menu, #ag-settings-font-menu) {
+  --ag-s-bg: var(--background, #EFEBE2);
+  --ag-s-sidebar: var(--sidebar, #E7E1D5);
+  --ag-s-selected: var(--sidebar-secondary, #DCD5C6);
+  --ag-s-hover: rgba(70, 62, 48, 0.06);
+  --ag-s-card: var(--card, #FAF7F1);
+  --ag-s-surface: #EEEAE0;
+  --ag-s-border: rgba(70, 62, 48, 0.12);
+  --ag-s-hairline: rgba(70, 62, 48, 0.08);
+  --ag-s-fg: #3B3833;
+  --ag-s-fg-2: #4B4740;
+  --ag-s-fg-3: #8C8578;
+  --ag-s-primary: #B5735A;
+  --ag-s-focus: #B5735A;
+  --ag-s-switch-off: #CFC7B7;
+  --ag-s-ok: #6E8C6A;
+  --ag-s-warn: #B98C5E;
+  --ag-s-err: #C4513F;
+  --ag-s-seg-bg: #E7E1D5;
+  --ag-s-seg-active: #FAF7F1;
+  --ag-s-chip-bg: #E7E1D5;
+  --ag-s-badge-bg: #E7E1D5;
+}
+
+:is(html[data-ag-preset="codex-morandi-dark"][data-ag-theme-mode="dark"] body, html[data-ag-preset="codex-morandi-dark"].dark body, html[data-ag-preset="codex-morandi-dark"] body.dark, html[data-ag-preset="codex-morandi-dark"] body.theme-dark, html[data-ag-preset="codex-morandi-dark"] body[data-agy-theme].dark, html[data-ag-preset="codex-morandi-dark"] body[data-agy-theme].theme-dark) :is(#ag-settings-nav-wrap, #ag-settings-pane, #ag-settings-model-menu, #ag-settings-effort-menu, #ag-settings-font-menu) {
+  --ag-s-bg: var(--background, #1F1D1A);
+  --ag-s-sidebar: var(--sidebar, #262320);
+  --ag-s-selected: var(--sidebar-secondary, #322E2A);
+  --ag-s-hover: rgba(245, 235, 220, 0.07);
+  --ag-s-card: var(--card, #2A2724);
+  --ag-s-surface: #302B26;
+  --ag-s-border: rgba(245, 235, 220, 0.11);
+  --ag-s-hairline: rgba(245, 235, 220, 0.08);
+  --ag-s-fg: #EDE7DB;
+  --ag-s-fg-2: #D6D0C4;
+  --ag-s-fg-3: #9B9484;
+  --ag-s-primary: #C68E6C;
+  --ag-s-focus: #D2A585;
+  --ag-s-switch-off: #4A443D;
+  --ag-s-ok: #8FA983;
+  --ag-s-warn: #C9925E;
+  --ag-s-err: #E56B5B;
+  --ag-s-seg-bg: #262320;
+  --ag-s-seg-active: #3A342E;
+  --ag-s-chip-bg: #322E2A;
+  --ag-s-badge-bg: #322E2A;
 }
