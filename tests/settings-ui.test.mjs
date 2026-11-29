@@ -1913,3 +1913,111 @@ test('cdp-bridge.mjs __agRequestPromptSuggestion forwards suggestWithMeta comple
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('Morandi preset normalization, forced Charcoal dark mode, and titlebar overlay sync across preset switches', () => {
+  const base = { preset: 'codex-pure-white', modules: { theme: true } };
+  assert.equal(sanitizeConfigPatch(base, { preset: 'codex-morandi' }).preset, 'codex-morandi');
+  assert.equal(sanitizeConfigPatch(base, { preset: 'morandi' }).preset, 'codex-morandi');
+  assert.equal(sanitizeConfigPatch(base, { preset: 'codex-dark' }).preset, 'codex-dark');
+  assert.equal(sanitizeConfigPatch(base, { preset: 'onyx-dark' }).preset, 'codex-dark');
+  assert.equal(sanitizeConfigPatch(base, { preset: 'invalid-preset' }).preset, 'codex-pure-white');
+
+  const runtimeDir = path.join(ROOT_DIR, 'core', 'runtime');
+  const code = ['00-head.js', '20-theme-sync.js', '90-tail.js']
+    .map((f) => fs.readFileSync(path.join(runtimeDir, f), 'utf8'))
+    .join('\n');
+
+  const attrs = new Map();
+  let bodyClasses = new Set(['theme-standalone', 'theme-light']);
+  const titleBarCalls = [];
+  const docEl = {
+    style: { colorScheme: 'light' },
+    getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+    setAttribute: (k, v) => attrs.set(k, String(v)),
+    removeAttribute: (k) => attrs.delete(k)
+  };
+  const bodyEl = {
+    classList: { contains: (c) => bodyClasses.has(c) }
+  };
+  const store = new Map();
+  function StorageMock() {}
+  StorageMock.prototype.getItem = function (k) { return store.has(k) ? store.get(k) : null; };
+  StorageMock.prototype.setItem = function (k, v) { store.set(k, String(v)); };
+  const ls = new StorageMock();
+
+  const sandbox = {
+    Storage: StorageMock,
+    localStorage: ls,
+    document: {
+      documentElement: docEl,
+      body: bodyEl,
+      head: { appendChild() {}, querySelector: () => null },
+      getElementById: () => null,
+      createElement: () => ({ style: {}, setAttribute() {}, remove() {} }),
+      querySelectorAll: () => []
+    },
+    getComputedStyle: () => ({
+      getPropertyValue: (prop) => {
+        const p = attrs.get('data-ag-preset');
+        if (prop === '--sidebar') {
+          if (p === 'codex-morandi') return '#E7E1D5';
+          if (p === 'codex-morandi-dark') return '#262320';
+          if (p === 'codex-dark') return '#232323';
+          return '#F9F9F9';
+        }
+        if (prop === '--foreground') {
+          return p && p.includes('dark') ? '#EDE7DB' : '#3B3833';
+        }
+        return '';
+      }
+    }),
+    electronNative: {
+      setTitleBarOverlay: (opts) => titleBarCalls.push(opts)
+    },
+    navigator: { platform: 'Win32', onLine: true },
+    location: { protocol: 'https:', hostname: '127.0.0.1' },
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout: () => 1,
+    clearTimeout() {},
+    console
+  };
+  sandbox.window = sandbox;
+  sandbox.top = sandbox;
+  vm.createContext(sandbox);
+
+  const bootWithPreset = (preset) => {
+    sandbox.__AG_BOOT_PAYLOAD__ = {
+      version: '1.4.4-test',
+      enabled: true,
+      preset,
+      modules: { theme: true, i18n: false, metrics: false, quota: false, quotaSidebar: false }
+    };
+    vm.runInContext(code.replace('})(__AG_BOOT_PAYLOAD__);', '})(globalThis.__AG_BOOT_PAYLOAD__);'), sandbox);
+  };
+
+  // 1. Light IDE + codex-morandi -> codex-morandi + light + Morandi titlebar
+  bootWithPreset('codex-morandi');
+  assert.equal(attrs.get('data-ag-preset'), 'codex-morandi');
+  assert.equal(attrs.get('data-ag-theme-mode'), 'light');
+  assert.equal(titleBarCalls.at(-1)?.color, '#E7E1D5');
+
+  // 2. Simulate optimistic Settings UI pre-setting data-ag-preset before daemon re-injects pure-white
+  attrs.set('data-ag-preset', 'codex-pure-white');
+  bootWithPreset('codex-pure-white');
+  assert.equal(attrs.get('data-ag-preset'), 'codex-pure-white');
+  assert.equal(titleBarCalls.at(-1)?.color, '#F9F9F9', 'Titlebar must still update even if Settings UI pre-set data-ag-preset');
+
+  // 3. Light IDE + codex-dark -> forces dark mode & codex-dark
+  bootWithPreset('codex-dark');
+  assert.equal(attrs.get('data-ag-preset'), 'codex-dark');
+  assert.equal(attrs.get('data-ag-theme-mode'), 'dark');
+  assert.equal(titleBarCalls.at(-1)?.color, '#232323');
+
+  // 4. Antigravity 2.36.0+ body.theme-dark (no .dark class) + codex-morandi -> codex-morandi-dark
+  bodyClasses = new Set(['theme-standalone', 'theme-dark']);
+  bootWithPreset('codex-morandi');
+  assert.equal(attrs.get('data-ag-preset'), 'codex-morandi-dark');
+  assert.equal(attrs.get('data-ag-theme-mode'), 'dark');
+  assert.equal(titleBarCalls.at(-1)?.color, '#262320');
+});

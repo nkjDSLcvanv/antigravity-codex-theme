@@ -9,8 +9,8 @@
       "bytes": 5269
     },
     "daemon/cdp-bridge.mjs": {
-      "sha256": "0e43d09d3b9d31b9273eb7061a6d81acfca101b43fb6667a1e297ce601179257",
-      "bytes": 58297
+      "sha256": "ffccf20f10fe4d9c36b3f42cee0011e510a8fff6ceea1bdb27e2fc56633a4422",
+      "bytes": 58395
     },
     "daemon/cdp-relaunch.mjs": {
       "sha256": "a26fbdc61ea7ec95871e1d7ce1b25b78c3ecfcdbcc677cadbd3d59108897d8e3",
@@ -21,8 +21,8 @@
       "bytes": 2123
     },
     "daemon/paths.mjs": {
-      "sha256": "df55691eb1e51d19ad9197666ca7e0dbdaf5bb642a26a3deee10a9e65c072ae7",
-      "bytes": 26870
+      "sha256": "8b0a55fd6e327361311158273dfc8b6d81462605cb497ac9491d506d94f71fdf",
+      "bytes": 27321
     },
     "daemon/prompt-suggest.mjs": {
       "sha256": "4e82c931b09260814f53fda8a101afc5304122698a1ebf025b2361ca4827ea9b",
@@ -61,8 +61,8 @@
       "bytes": 12591
     },
     "installer/features.mjs": {
-      "sha256": "12d2da5e16e2ed1ebe28d6ecf473cd7551439bffe06296ae31b32b61e6e6e786",
-      "bytes": 6230
+      "sha256": "2b65c82aac0fb36592345b8d4fd979390acbd6b1bf81422ba03c85eaca8d43d6",
+      "bytes": 6421
     },
     "installer/manifest.mjs": {
       "sha256": "4001613efc367581f47aa39e7080f39466810a38aff58c373eb654e54da5a651",
@@ -81,8 +81,8 @@
       "bytes": 2542
     },
     "runtime/20-theme-sync.js": {
-      "sha256": "fd4d48ff82246a690d684a98d9a70f4c1126476d4e7078ed90971ec6a6b98dc5",
-      "bytes": 6481
+      "sha256": "4bd99e02e587d5fb957bfbf59f6c64e8a02bd6dc1a4f8b0651b22e0c9886f855",
+      "bytes": 7222
     },
     "runtime/30-antigravity-probe.js": {
       "sha256": "4d35a6b6ed4400adf69ab9cfabdb5ca774c82101eab73b714c6dbbb1e6afad34",
@@ -109,8 +109,8 @@
       "bytes": 46575
     },
     "runtime/75-settings-ui.js": {
-      "sha256": "b78f45f45639c6177f2bf79c8549070abce06152bc29698960a3f0717a38d4b0",
-      "bytes": 125006
+      "sha256": "32a21b667050aebc660d4ab9f6f63eafc58e67a0c85dbaf9d81e1b86017a2c3c",
+      "bytes": 128359
     },
     "runtime/90-tail.js": {
       "sha256": "b5ce1b335be00a42beba9027210a4f05ea1d077768a52d877c91d3937b0cb109",
@@ -125,28 +125,36 @@
       "bytes": 15731
     },
     "styles/10-light-codex.css": {
-      "sha256": "9ba3160b6f9958d56e64e321fbf363327adadcd8f61c4d9b5c71482c385c416c",
-      "bytes": 4066
+      "sha256": "f7dbdffb415f57c2f50620249ee64c256ec29572b0263acf8cc3ec043d41ded2",
+      "bytes": 4332
+    },
+    "styles/15-light-morandi.css": {
+      "sha256": "68b1c8552f3e3ee9e0b2739b86e1f489ed84253ea8a654efc2968d55b0b4dbb3",
+      "bytes": 4410
     },
     "styles/20-dark-codex.css": {
-      "sha256": "e8a38dfdd97a0329d15cbf7580f288cc24868d3a7bb99108e9b791dfc4300693",
-      "bytes": 7466
+      "sha256": "8f98caa686349f8314dbf93a73915af7c593f64ac2afd89b501a7fc1bffef786",
+      "bytes": 8833
+    },
+    "styles/25-dark-morandi.css": {
+      "sha256": "76a559b8b4b0b78d438bad07602b198d665beb1b8f67485f6308dd71e5fc6697",
+      "bytes": 7404
     },
     "styles/30-telemetry.css": {
-      "sha256": "7add205cc330ca1e32c2357eb05d2c126b29cb5a83d553c545ed6e2297f0a580",
-      "bytes": 28034
+      "sha256": "6725afe3bf7449c61461987e792127e5a09a58981c152943c34657856c3e4e54",
+      "bytes": 33740
     },
     "styles/35-quota.css": {
-      "sha256": "67214c5ef782a8742f085c78fab58641fdcfef0782df53ebc73880e2b6ff1c08",
-      "bytes": 12559
+      "sha256": "9536018c6011aacc886aaefcf58627bfadb0cbd1dc8a6a62bdf3942aff3afb49",
+      "bytes": 20558
     },
     "styles/40-prompt-suggestions.css": {
       "sha256": "e0c9a7d7e146e2771fd8c93dd8ccf8c6e7d9d8114743508b3712b2be77fe9206",
       "bytes": 2817
     },
     "styles/45-settings-ui.css": {
-      "sha256": "2772af8b63b931619bf0a3961c99084fd075761d648fbe479e9bb5edfa48fe5d",
-      "bytes": 28470
+      "sha256": "9118d36c7e5f29cd027c725532e11caac14e78ca2f2c5c3dbcb9237cb0bc75e1",
+      "bytes": 30635
     }
   }
 }
