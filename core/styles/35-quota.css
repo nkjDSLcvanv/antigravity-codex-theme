@@ -596,3 +596,154 @@
 .ag-quota-tt .ag-quota-oi em:empty {
   display: none;
 }
+
+/* ---------- preset-aware rounded quota cards, 5h/7d two-tone & 1x DPI CJK legibility ---------- */
+#ag-quota,
+.ag-quota-tt {
+  --ag-q-font: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans SC', 'Microsoft YaHei', system-ui, sans-serif;
+}
+
+#ag-quota .ag-quota-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.01em;
+}
+
+#ag-quota .ag-quota-time,
+#ag-quota .ag-quota-o-hd em,
+#ag-quota .ag-quota-o-time,
+#ag-quota .ag-quota-orow em {
+  font-size: 11px;
+}
+
+html[data-ag-preset] #ag-quota {
+  margin: 6px 2px 6px;
+  padding: 9px 10px;
+  border-radius: 12px;
+}
+
+html[data-ag-preset] #ag-quota .ag-quota-sep {
+  height: 1px;
+  margin: 7px 0 6px;
+}
+
+/* Pure White (codex-pure-white) */
+html[data-ag-preset="codex-pure-white"]:not([data-ag-theme-mode="dark"]) :is(#ag-quota, .ag-quota-tt) {
+  --ag-q-badge-bg: #2B7FFF;
+  --ag-q-badge-fg: #FFFFFF;
+  --ag-q-fill: #2B7FFF;
+  --ag-q-track: rgba(15, 23, 42, 0.085);
+  --ag-q-wl-bg: rgba(15, 23, 42, 0.055);
+  --ag-q-low: #D97706;
+  --ag-q-low-text: #B45309;
+  --ag-q-crit: #DC2626;
+}
+
+html[data-ag-preset="codex-pure-white"]:not([data-ag-theme-mode="dark"]) #ag-quota {
+  background: #FFFFFF;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+
+html[data-ag-preset="codex-pure-white"]:not([data-ag-theme-mode="dark"]) #ag-quota .ag-quota-sep {
+  background: rgba(15, 23, 42, 0.07);
+}
+
+html[data-ag-preset="codex-pure-white"]:not([data-ag-theme-mode="dark"]) :is(#ag-quota, .ag-quota-tt) :is(.ag-quota-row + .ag-quota-row, .ag-quota-tile + .ag-quota-tile, .ag-quota-crow + .ag-quota-crow, .ag-quota-o-col + .ag-quota-o-col, .ag-quota-o-rcol + .ag-quota-o-rcol, .ag-quota-o-tcol + .ag-quota-o-tcol, .ag-quota-orow + .ag-quota-orow, .ag-quota-oi + .ag-quota-oi) {
+  --ag-q-fill: #6366F1;
+}
+
+/* Charcoal Dark (codex-dark) */
+:is(html[data-ag-preset="codex-dark"][data-ag-theme-mode="dark"] body, html[data-ag-preset="codex-dark"].dark body, html[data-ag-preset="codex-dark"] body.dark, html[data-ag-preset="codex-dark"] body.theme-dark, html[data-ag-preset="codex-dark"] body[data-agy-theme].dark, html[data-ag-preset="codex-dark"] body[data-agy-theme].theme-dark) :is(#ag-quota, .ag-quota-tt) {
+  --ag-q-badge-bg: #3B82F6;
+  --ag-q-badge-fg: #FFFFFF;
+  --ag-q-fill: #60A5FA;
+  --ag-q-track: rgba(255, 255, 255, 0.10);
+  --ag-q-wl-bg: rgba(255, 255, 255, 0.08);
+  --ag-q-low: #F59E0B;
+  --ag-q-low-text: #FBBF24;
+  --ag-q-crit: #F87171;
+}
+
+:is(html[data-ag-preset="codex-dark"][data-ag-theme-mode="dark"] body, html[data-ag-preset="codex-dark"].dark body, html[data-ag-preset="codex-dark"] body.dark, html[data-ag-preset="codex-dark"] body.theme-dark, html[data-ag-preset="codex-dark"] body[data-agy-theme].dark, html[data-ag-preset="codex-dark"] body[data-agy-theme].theme-dark) #ag-quota {
+  background: rgba(44, 44, 48, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.24);
+}
+
+:is(html[data-ag-preset="codex-dark"][data-ag-theme-mode="dark"] body, html[data-ag-preset="codex-dark"].dark body, html[data-ag-preset="codex-dark"] body.dark, html[data-ag-preset="codex-dark"] body.theme-dark, html[data-ag-preset="codex-dark"] body[data-agy-theme].dark, html[data-ag-preset="codex-dark"] body[data-agy-theme].theme-dark) #ag-quota .ag-quota-sep {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+:is(html[data-ag-preset="codex-dark"][data-ag-theme-mode="dark"] body, html[data-ag-preset="codex-dark"].dark body, html[data-ag-preset="codex-dark"] body.dark, html[data-ag-preset="codex-dark"] body.theme-dark, html[data-ag-preset="codex-dark"] body[data-agy-theme].dark, html[data-ag-preset="codex-dark"] body[data-agy-theme].theme-dark) :is(#ag-quota, .ag-quota-tt) :is(.ag-quota-row + .ag-quota-row, .ag-quota-tile + .ag-quota-tile, .ag-quota-crow + .ag-quota-crow, .ag-quota-o-col + .ag-quota-o-col, .ag-quota-o-rcol + .ag-quota-o-rcol, .ag-quota-o-tcol + .ag-quota-o-tcol, .ag-quota-orow + .ag-quota-orow, .ag-quota-oi + .ag-quota-oi) {
+  --ag-q-fill: #818CF8;
+}
+
+/* Morandi Light (codex-morandi) */
+html[data-ag-preset="codex-morandi"]:not([data-ag-theme-mode="dark"]) :is(#ag-quota, .ag-quota-tt) {
+  --ag-q-mut: #8C8578;
+  --ag-q-fg: #3B3833;
+  --ag-q-fg-2: #4B4740;
+  --ag-q-card: #FAF7F1;
+  --ag-q-line: rgba(70, 62, 48, 0.10);
+  --ag-q-badge-bg: #B5735A;
+  --ag-q-badge-fg: #FFFFFF;
+  --ag-q-wl-bg: rgba(70, 62, 48, 0.075);
+  --ag-q-track: rgba(70, 62, 48, 0.12);
+  --ag-q-fill: #B5735A;
+  --ag-q-low: #D08B3E;
+  --ag-q-low-text: #A86B26;
+  --ag-q-crit: #C4513F;
+}
+
+html[data-ag-preset="codex-morandi"]:not([data-ag-theme-mode="dark"]) #ag-quota {
+  background: rgba(250, 247, 241, 0.62);
+  border: 1px solid rgba(70, 62, 48, 0.11);
+  box-shadow: 0 1px 3px rgba(60, 52, 40, 0.04);
+}
+
+html[data-ag-preset="codex-morandi"]:not([data-ag-theme-mode="dark"]) #ag-quota .ag-quota-sep {
+  background: rgba(70, 62, 48, 0.09);
+}
+
+html[data-ag-preset="codex-morandi"]:not([data-ag-theme-mode="dark"]) :is(#ag-quota, .ag-quota-tt) :is(.ag-quota-row + .ag-quota-row, .ag-quota-tile + .ag-quota-tile, .ag-quota-crow + .ag-quota-crow, .ag-quota-o-col + .ag-quota-o-col, .ag-quota-o-rcol + .ag-quota-o-rcol, .ag-quota-o-tcol + .ag-quota-o-tcol, .ag-quota-orow + .ag-quota-orow, .ag-quota-oi + .ag-quota-oi) {
+  --ag-q-fill: #C49A62;
+}
+
+/* Morandi Dark (codex-morandi-dark) */
+:is(html[data-ag-preset="codex-morandi-dark"][data-ag-theme-mode="dark"] body, html[data-ag-preset="codex-morandi-dark"].dark body, html[data-ag-preset="codex-morandi-dark"] body.dark, html[data-ag-preset="codex-morandi-dark"] body.theme-dark, html[data-ag-preset="codex-morandi-dark"] body[data-agy-theme].dark, html[data-ag-preset="codex-morandi-dark"] body[data-agy-theme].theme-dark) :is(#ag-quota, .ag-quota-tt) {
+  --ag-q-mut: #9B9484;
+  --ag-q-fg: #EDE7DB;
+  --ag-q-fg-2: #D6D0C4;
+  --ag-q-card: #2A2724;
+  --ag-q-line: rgba(245, 235, 220, 0.09);
+  --ag-q-badge-bg: #C68E6C;
+  --ag-q-badge-fg: #241A15;
+  --ag-q-wl-bg: rgba(245, 235, 220, 0.08);
+  --ag-q-track: rgba(245, 235, 220, 0.11);
+  --ag-q-fill: #C68E6C;
+  --ag-q-low: #E09A48;
+  --ag-q-low-text: #E8B16E;
+  --ag-q-crit: #E56B5B;
+}
+
+:is(html[data-ag-preset="codex-morandi-dark"][data-ag-theme-mode="dark"] body, html[data-ag-preset="codex-morandi-dark"].dark body, html[data-ag-preset="codex-morandi-dark"] body.dark, html[data-ag-preset="codex-morandi-dark"] body.theme-dark, html[data-ag-preset="codex-morandi-dark"] body[data-agy-theme].dark, html[data-ag-preset="codex-morandi-dark"] body[data-agy-theme].theme-dark) #ag-quota {
+  background: rgba(42, 39, 36, 0.88);
+  border: 1px solid rgba(245, 235, 220, 0.10);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
+}
+
+:is(html[data-ag-preset="codex-morandi-dark"][data-ag-theme-mode="dark"] body, html[data-ag-preset="codex-morandi-dark"].dark body, html[data-ag-preset="codex-morandi-dark"] body.dark, html[data-ag-preset="codex-morandi-dark"] body.theme-dark, html[data-ag-preset="codex-morandi-dark"] body[data-agy-theme].dark, html[data-ag-preset="codex-morandi-dark"] body[data-agy-theme].theme-dark) #ag-quota .ag-quota-sep {
+  background: rgba(245, 235, 220, 0.09);
+}
+
+:is(html[data-ag-preset="codex-morandi-dark"][data-ag-theme-mode="dark"] body, html[data-ag-preset="codex-morandi-dark"].dark body, html[data-ag-preset="codex-morandi-dark"] body.dark, html[data-ag-preset="codex-morandi-dark"] body.theme-dark, html[data-ag-preset="codex-morandi-dark"] body[data-agy-theme].dark, html[data-ag-preset="codex-morandi-dark"] body[data-agy-theme].theme-dark) :is(#ag-quota, .ag-quota-tt) :is(.ag-quota-row + .ag-quota-row, .ag-quota-tile + .ag-quota-tile, .ag-quota-crow + .ag-quota-crow, .ag-quota-o-col + .ag-quota-o-col, .ag-quota-o-rcol + .ag-quota-o-rcol, .ag-quota-o-tcol + .ag-quota-o-tcol, .ag-quota-orow + .ag-quota-orow, .ag-quota-oi + .ag-quota-oi) {
+  --ag-q-fill: #D4AE74;
+}

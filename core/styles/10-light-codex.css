@@ -2,8 +2,8 @@
  * core/styles/10-light-codex.css — Default Light Theme: Codex Pure White
  * ============================================================================ */
 
-html:not([data-ag-theme-mode="dark"]):not(:has(> body.dark)),
-html:not([data-ag-theme-mode="dark"]) body:not(.dark) {
+html:not([data-ag-theme-mode="dark"]):not(:has(> body.dark)):not(:has(> body.theme-dark)),
+html:not([data-ag-theme-mode="dark"]) body:not(.dark):not(.theme-dark) {
   --primary: #2B7FFF !important;
   --primary-foreground: #FFFFFF !important;
   --editor-selection-background: rgba(43, 127, 255, 0.22) !important;
@@ -63,10 +63,10 @@ html:not([data-ag-theme-mode="dark"]) body:not(.dark) {
 }
 
 /* Codex rounded neutral-gray capsule on active sidebar row (compatible with 2.33.0+ removing data-newux-theme="onyx") */
-body[data-agy-theme]:not(.dark) .agy-sidebar-row[data-selected="true"],
-body[data-agy-theme][data-newux-theme="onyx"]:not(.dark) .agy-sidebar-row[data-selected="true"],
-body:not(.dark) [data-testid="conversation-row-sidebar"][data-selected="true"],
-body:not(.dark) .agy-sidebar-row[data-selected="true"] {
+html:not([data-ag-theme-mode="dark"]) body[data-agy-theme]:not(.dark):not(.theme-dark) .agy-sidebar-row[data-selected="true"],
+html:not([data-ag-theme-mode="dark"]) body[data-agy-theme][data-newux-theme="onyx"]:not(.dark):not(.theme-dark) .agy-sidebar-row[data-selected="true"],
+html:not([data-ag-theme-mode="dark"]) body:not(.dark):not(.theme-dark) [data-testid="conversation-row-sidebar"][data-selected="true"],
+html:not([data-ag-theme-mode="dark"]) body:not(.dark):not(.theme-dark) .agy-sidebar-row[data-selected="true"] {
   background-color: #EFEFEF !important;
   --row-bg: #EFEFEF !important;
   border-radius: 10px !important;

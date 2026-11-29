@@ -5,11 +5,16 @@
 html[data-ag-theme-mode="dark"],
 html[data-ag-theme-mode="dark"] body,
 html:has(> body.dark),
+html:has(> body.theme-dark),
 body.dark,
 body.theme-dark,
 body[data-agy-theme].dark,
+body[data-agy-theme].theme-dark,
 html[data-ag-preset] body.dark,
-html[data-ag-preset] body[data-agy-theme].dark {
+html[data-ag-preset] body.theme-dark,
+html[data-ag-preset] body[data-agy-theme].dark,
+html[data-ag-preset] body[data-agy-theme].theme-dark {
+  color-scheme: dark !important;
   --background: #181818 !important;
   --content: #181818 !important;
   --foreground: #FFFFFF !important;
@@ -77,10 +82,35 @@ html[data-ag-preset] body[data-agy-theme].dark {
   --code-foreground: #ECECEC !important;
 }
 
-/* Codex neutral dark-gray rounded capsule on active sidebar row (compatible with 2.33.0+) */
+/* Forced dark mode syntax token readability when IDE native body class is still theme-light */
+html[data-ag-theme-mode="dark"] body.theme-light {
+  --syntax-comment: #8B949E !important;
+  --syntax-punctuation: #C9D1D9 !important;
+  --syntax-property: #79C0FF !important;
+  --syntax-deleted: #FFA198 !important;
+  --syntax-inserted: #7EE787 !important;
+  --syntax-tag: #7EE787 !important;
+  --syntax-constant: #79C0FF !important;
+  --syntax-number: #79C0FF !important;
+  --syntax-string: #A5D6FF !important;
+  --syntax-attr-name: #79C0FF !important;
+  --syntax-builtin: #FFA657 !important;
+  --syntax-operator: #FF7B72 !important;
+  --syntax-variable: #FFA657 !important;
+  --syntax-attr-value: #A5D6FF !important;
+  --syntax-keyword: #FF7B72 !important;
+  --syntax-function: #D2A8FF !important;
+  --syntax-class-name: #FFA657 !important;
+  --syntax-regex: #A5D6FF !important;
+}
+
+/* Codex neutral dark-gray rounded capsule on active sidebar row (compatible with 2.33.0+ & 2.36.0+ theme-dark) */
 body[data-agy-theme].dark .agy-sidebar-row[data-selected="true"],
+body[data-agy-theme].theme-dark .agy-sidebar-row[data-selected="true"],
 body[data-agy-theme][data-newux-theme="onyx"].dark .agy-sidebar-row[data-selected="true"],
-:is(html[data-ag-theme-mode="dark"] body, body.dark) :is([data-testid="conversation-row-sidebar"][data-selected="true"], .agy-sidebar-row[data-selected="true"]) {
+body[data-agy-theme][data-newux-theme="onyx"].theme-dark .agy-sidebar-row[data-selected="true"],
+html[data-ag-theme-mode="dark"] body[data-agy-theme] .agy-sidebar-row[data-selected="true"],
+:is(html[data-ag-theme-mode="dark"] body, body.dark, body.theme-dark) :is([data-testid="conversation-row-sidebar"][data-selected="true"], .agy-sidebar-row[data-selected="true"]) {
   background-color: #353535 !important;
   --row-bg: #353535 !important;
   border-radius: 10px !important;
