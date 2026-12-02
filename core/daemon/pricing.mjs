@@ -491,3 +491,73 @@ export function createPricingService({
     getVersion: () => version
   };
 }
+
+let sharedFallbackCatalogIndex = null;
+function getSharedFallbackCatalogIndex() {
+  if (!sharedFallbackCatalogIndex) {
+    sharedFallbackCatalogIndex = buildCatalogIndex(DEFAULT_FALLBACK_PRICES);
+  }
+  return sharedFallbackCatalogIndex;
+}
+
+export function createCostContext({ pricingService = null, fxService = null, getConfig = null } = {}) {
+  const cfg = (typeof getConfig === 'function' ? getConfig() : getConfig) || {};
+  const currency = cfg.pricingCurrency === 'CNY' ? 'CNY' : 'USD';
+  const rawRate =
+    fxService && typeof fxService.getRate === 'function'
+      ? fxService.getRate(cfg.pricingExchangeRate)
+      : Number(cfg.pricingExchangeRate);
+  const exchangeRate = Number.isFinite(rawRate) && rawRate > 0 ? rawRate : 7.2;
+  const pricingVersion = pricingService && typeof pricingService.getVersion === 'function' ? pricingService.getVersion() : 0;
+  const fxVersion = fxService && typeof fxService.getVersion === 'function' ? fxService.getVersion() : 0;
+  const pricingStatus = pricingService && typeof pricingService.getStatus === 'function' ? pricingService.getStatus() : null;
+  const fxStatus = fxService && typeof fxService.getStatus === 'function' ? fxService.getStatus() : null;
+  const pricingSource = pricingStatus?.source || 'fallback';
+  const fxSource = fxStatus?.source || 'builtin';
+  const priceSig = `${pricingVersion}:${fxVersion}:${currency}:${exchangeRate}:${pricingSource}`;
+  const currencyCfg = { currency, exchangeRate };
+  const lookupCache = new Map();
+
+  const resolvePrice = (input) => {
+    if (!input) return null;
+    const query =
+      typeof input === 'string'
+        ? { modelName: input }
+        : { modelId: input.modelId || '', modelName: input.modelName || input.model || '' };
+    const cacheKey = `${query.modelId || ''}\u0000${query.modelName || ''}`;
+    if (lookupCache.has(cacheKey)) return lookupCache.get(cacheKey);
+    const hit = pricingService
+      ? pricingService.resolve(query)
+      : resolveModelPrice(query, getSharedFallbackCatalogIndex());
+    lookupCache.set(cacheKey, hit);
+    return hit;
+  };
+
+  const computeCost = (gen) => {
+    const hit = resolvePrice(gen);
+    return computeGenerationCost(gen, hit && hit.entry ? hit.entry : null);
+  };
+
+  return {
+    cfg,
+    currency,
+    exchangeRate,
+    currencyCfg,
+    pricingVersion,
+    fxVersion,
+    pricingSource,
+    fxSource,
+    priceSig,
+    resolvePrice,
+    computeCost
+  };
+}
+
+export function fmtTokUpper(n) {
+  const v = Math.max(0, Number(n) || 0);
+  if (v === 0) return '0';
+  const scaled = (x) => (x >= 100 ? String(Math.round(x)) : String(Math.round(x * 10) / 10));
+  if (v < 1000) return String(Math.round(v));
+  if (v >= 999500) return scaled(v / 1000000) + 'M';
+  return scaled(v / 1000) + 'K';
+}

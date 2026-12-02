@@ -5,10 +5,9 @@ import { randomUUID } from 'node:crypto';
 import { setImmediate as yieldToDaemon } from 'node:timers/promises';
 import { extractStepStartMs, parseGenMetadataRow, parseProto } from './protobuf.mjs';
 import {
-  DEFAULT_FALLBACK_PRICES,
-  buildCatalogIndex,
-  resolveModelPrice,
-  computeGenerationCost
+  createCostContext,
+  formatCost,
+  fmtTokUpper
 } from './pricing.mjs';
 
 export const CACHE_SCHEMA_VERSION = 6;
@@ -422,13 +421,7 @@ function requestTotalsPayload(req) {
   };
 }
 
-let defaultFallbackIndex = null;
-function getDefaultFallbackIndex() {
-  if (!defaultFallbackIndex) defaultFallbackIndex = buildCatalogIndex(DEFAULT_FALLBACK_PRICES);
-  return defaultFallbackIndex;
-}
-
-function summarize(entries, opts, sqliteAvailable, scanStats, costCtx = {}) {
+function summarize(entries, opts, sqliteAvailable, scanStats, costOpts = {}) {
   const nowMs = Number.isFinite(opts.nowMs) && !Number.isNaN(new Date(opts.nowMs).getTime()) ? opts.nowMs : Date.now();
   const rw = resolveRangeWindow(nowMs, opts);
   const { window, previous, range, isHourly, startMs, endMs, prevStartMs, prevEndMs } = rw;
@@ -444,27 +437,8 @@ function summarize(entries, opts, sqliteAvailable, scanStats, costCtx = {}) {
   const selectedDay = opts.selectedDay && /^\d{4}-\d{2}-\d{2}$/.test(opts.selectedDay) ? opts.selectedDay : null;
   const selectedInWindow = selectedDay && window.dayKeys.includes(selectedDay) ? selectedDay : null;
 
-  const cfg = typeof costCtx.getConfig === 'function' ? costCtx.getConfig() || {} : {};
-  const pricingService = costCtx.pricingService || null;
-  const fxService = costCtx.fxService || null;
-  const currency = cfg.pricingCurrency === 'CNY' ? 'CNY' : 'USD';
-  const rawRate = fxService && typeof fxService.getRate === 'function'
-    ? fxService.getRate(cfg.pricingExchangeRate)
-    : Number(cfg.pricingExchangeRate);
-  const exchangeRate = Number.isFinite(rawRate) && rawRate > 0 ? rawRate : 7.2;
-  const pricingStatus = pricingService && typeof pricingService.getStatus === 'function' ? pricingService.getStatus() : null;
-  const fxStatus = fxService && typeof fxService.getStatus === 'function' ? fxService.getStatus() : null;
-  const priceLookupCache = new Map();
-  const resolveModelCostEntry = (modelName) => {
-    const key = String(modelName || '');
-    if (priceLookupCache.has(key)) return priceLookupCache.get(key);
-    const hit = pricingService
-      ? pricingService.resolve({ modelName: key })
-      : resolveModelPrice({ modelName: key }, getDefaultFallbackIndex());
-    const entry = hit && hit.entry ? hit.entry : null;
-    priceLookupCache.set(key, entry);
-    return entry;
-  };
+  const costCtx = createCostContext(costOpts);
+  const { currency, exchangeRate, pricingSource, fxSource } = costCtx;
   const costTotals = {
     totalCostUsd: 0,
     inputCostUsd: 0,
@@ -643,7 +617,7 @@ function summarize(entries, opts, sqliteAvailable, scanStats, costCtx = {}) {
 
       if (!matchesFilters(req, reqBaseModel, projectId, isSubagent)) continue;
 
-      const reqCost = computeGenerationCost(req, resolveModelCostEntry(req.model));
+      const reqCost = costCtx.computeCost(req);
       const calCell = calMap.get(reqDay);
       if (calCell) {
         calCell.tok += reqTok;
@@ -894,7 +868,7 @@ function summarize(entries, opts, sqliteAvailable, scanStats, costCtx = {}) {
     const thinkTok = req.thinkTok || 0;
     const respTok = req.respTok || 0;
     const ctx = inTok + cacheWrite + cacheRead;
-    const cInfo = reqCost || computeGenerationCost(req, resolveModelCostEntry(req.model));
+    const cInfo = reqCost || costCtx.computeCost(req);
     return {
       id: ownerId + ':' + req.idx,
       chatId: ownerId,
@@ -946,8 +920,8 @@ function summarize(entries, opts, sqliteAvailable, scanStats, costCtx = {}) {
     pricing: {
       currency,
       exchangeRate,
-      pricingSource: pricingStatus?.source || 'fallback',
-      fxSource: fxStatus?.source || 'builtin'
+      pricingSource,
+      fxSource
     },
     kpis,
     filterOptions: {
@@ -1029,11 +1003,11 @@ export function createUsageAnalyticsReader({
       try { await fs.promises.unlink(temp); } catch {}
     }
   }
-  async function query(dir, opts) {
-    const start = Date.now();
-    const nowMs = Number.isFinite(opts?.nowMs) && !Number.isNaN(new Date(opts.nowMs).getTime()) ? opts.nowMs : Date.now();
-    const retentionCutoffMs = nowMs - REQUEST_RETENTION_DAYS * 86400000;
+  let lastWindowSummary = { atMs: 0, dir: '', sig: '', payload: null };
+
+  async function scanDirectory(dir, nowMs) {
     const stats = { totalDbs: 0, parsedDbs: 0, cachedDbs: 0, failedDbs: 0, scanMs: 0 };
+    const retentionCutoffMs = nowMs - REQUEST_RETENTION_DAYS * 86400000;
     const DatabaseSync = getDatabaseSync?.();
     const result = [];
     if (DatabaseSync && dir) {
@@ -1089,12 +1063,91 @@ export function createUsageAnalyticsReader({
       }
       await save();
     }
-    stats.scanMs = Date.now() - start;
-    return summarize(result, opts, Boolean(DatabaseSync), stats, { pricingService, fxService, getConfig });
+    return { result, stats, sqliteAvailable: Boolean(DatabaseSync) };
   }
+
+  async function query(dir, opts) {
+    const start = Date.now();
+    const nowMs = Number.isFinite(opts?.nowMs) && !Number.isNaN(new Date(opts.nowMs).getTime()) ? opts.nowMs : Date.now();
+    const { result, stats, sqliteAvailable } = await scanDirectory(dir, nowMs);
+    stats.scanMs = Date.now() - start;
+    return summarize(result, opts, sqliteAvailable, stats, { pricingService, fxService, getConfig });
+  }
+
+  async function queryWindowSummary(dir, { nowMs = Date.now(), force = false } = {}) {
+    const DatabaseSync = getDatabaseSync?.();
+    if (!DatabaseSync || !dir) return null;
+    const costCtx = createCostContext({ pricingService, fxService, getConfig });
+    const { currency, currencyCfg, pricingSource, priceSig } = costCtx;
+    if (
+      !force &&
+      lastWindowSummary.payload &&
+      lastWindowSummary.dir === dir &&
+      lastWindowSummary.sig === priceSig &&
+      nowMs - lastWindowSummary.atMs < 15000
+    ) {
+      return lastWindowSummary.payload;
+    }
+    const { result } = await scanDirectory(dir, nowMs);
+    const cutoff7d = nowMs - 7 * 86400000;
+    const cutoff24h = nowMs - 86400000;
+    const mkAcc = () => ({ calls: 0, inTok: 0, cacheTok: 0, outTok: 0, totalTokens: 0, costUsd: 0, pricedCount: 0 });
+    const h24Acc = mkAcc();
+    const d7Acc = mkAcc();
+    const addTo = (acc, req, cost) => {
+      const inTok = req.inTok || 0;
+      const cacheTok = (req.cacheRead || 0) + (req.cacheWrite || 0);
+      const outTok = req.outTok || 0;
+      acc.calls += 1;
+      acc.inTok += inTok;
+      acc.cacheTok += cacheTok;
+      acc.outTok += outTok;
+      acc.totalTokens += inTok + cacheTok + outTok;
+      if (cost.priced) {
+        acc.costUsd += cost.totalUsd;
+        acc.pricedCount += 1;
+      }
+    };
+    for (const [, entry] of result) {
+      if (entry.empty || !Array.isArray(entry.requests)) continue;
+      for (let i = 0; i < entry.requests.length; i++) {
+        const req = entry.requests[i];
+        if (req.ms < cutoff7d) continue;
+        const cost = costCtx.computeCost(req);
+        addTo(d7Acc, req, cost);
+        if (req.ms >= cutoff24h) addTo(h24Acc, req, cost);
+      }
+    }
+    const finalize = (acc) => {
+      const priced = acc.calls === 0 || acc.pricedCount > 0;
+      return {
+        calls: acc.calls,
+        inTok: acc.inTok,
+        cacheTok: acc.cacheTok,
+        outTok: acc.outTok,
+        totalTokens: acc.totalTokens,
+        totalTokensStr: fmtTokUpper(acc.totalTokens),
+        costUsd: Number(acc.costUsd.toFixed(6)),
+        costStr: formatCost(acc.costUsd, { ...currencyCfg, priced }),
+        priced
+      };
+    };
+    const h24 = finalize(h24Acc);
+    const d7 = finalize(d7Acc);
+    const sig = `${priceSig}|24:${h24.calls}:${h24.totalTokens}:${h24.costStr}|7d:${d7.calls}:${d7.totalTokens}:${d7.costStr}`;
+    const payload = { sig, currency, pricingSource, h24, d7 };
+    lastWindowSummary = { atMs: nowMs, dir, sig: priceSig, payload };
+    return payload;
+  }
+
   return {
     getUsageAnalytics(dir, opts = {}) {
       const pending = queue.then(() => query(dir, opts || {}));
+      queue = pending.catch(() => {});
+      return pending;
+    },
+    getWindowSummary(dir, opts = {}) {
+      const pending = queue.then(() => queryWindowSummary(dir, opts || {}));
       queue = pending.catch(() => {});
       return pending;
     }

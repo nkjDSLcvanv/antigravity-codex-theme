@@ -21,11 +21,9 @@ import {
   buildTurnSummaries
 } from './telemetry-renderer.mjs';
 import {
-  DEFAULT_FALLBACK_PRICES,
-  buildCatalogIndex,
-  resolveModelPrice,
   computeGenerationCost,
-  formatCost
+  formatCost,
+  createCostContext
 } from './pricing.mjs';
 
 export function getDbSignature(cascadeId, conversationsDir) {
@@ -42,18 +40,6 @@ export function getDbSignature(cascadeId, conversationsDir) {
 }
 
 export function createMetricsReader({ getDatabaseSync, getConfig, pricingService = null, fxService = null }) {
-  const fallbackIndex = buildCatalogIndex(DEFAULT_FALLBACK_PRICES);
-  const resolveExchangeRate = (cfg) => {
-    if (fxService && typeof fxService.getRate === 'function') {
-      return fxService.getRate(cfg?.pricingExchangeRate);
-    }
-    return Number(cfg?.pricingExchangeRate) > 0 ? Number(cfg.pricingExchangeRate) : 7.2;
-  };
-  const resolveGenPrice = (gen) => {
-    if (!gen) return null;
-    const query = { modelId: gen.modelId || '', modelName: gen.modelName || '' };
-    return pricingService ? pricingService.resolve(query) : resolveModelPrice(query, fallbackIndex);
-  };
   const metricsCache = new Map();
   const incrementalMetricsMap = new Map();
   const MAX_METRICS_CACHE_SIZE = 30;
@@ -87,7 +73,8 @@ export function createMetricsReader({ getDatabaseSync, getConfig, pricingService
     if (!customOpenDb && !DatabaseSync) return null;
     if (!cascadeId || !/^[0-9a-f-]{36}$/i.test(cascadeId)) return null;
 
-    const cfg = getConfig() || {};
+    const costCtx = createCostContext({ pricingService, fxService, getConfig });
+    const cfg = costCtx.cfg;
     const dbPath =
       (extraOpts && typeof extraOpts.cacheKey === 'string' && extraOpts.cacheKey) ||
       path.join(conversationsDir, `${cascadeId}.db`);
@@ -101,16 +88,11 @@ export function createMetricsReader({ getDatabaseSync, getConfig, pricingService
     const telemetryLayout =
       cfg.telemetryLayout === 'dock' ? 'dock' : cfg.telemetryLayout === 'detailed' ? 'detailed' : 'compact';
     const telemetryCacheMode = cfg.telemetryCacheMode === 'step' ? 'step' : 'session';
-    const pricingCurrency = cfg.pricingCurrency === 'CNY' ? 'CNY' : 'USD';
-    const pricingExchangeRate = resolveExchangeRate(cfg);
-    const pricingVersion = pricingService && typeof pricingService.getVersion === 'function' ? pricingService.getVersion() : 0;
-    const fxVersion = fxService && typeof fxService.getVersion === 'function' ? fxService.getVersion() : 0;
-    const pricingStatus = pricingService && typeof pricingService.getStatus === 'function' ? pricingService.getStatus() : null;
-    const pricingSource = pricingStatus?.source || 'fallback';
-    const currencyCfg = { currency: pricingCurrency, exchangeRate: pricingExchangeRate };
+    const { currency: pricingCurrency, currencyCfg, pricingSource, priceSig } = costCtx;
+    const resolveGenPrice = costCtx.resolvePrice;
     const lsLogFile = extraOpts && typeof extraOpts.lsLogFile === 'string' ? extraOpts.lsLogFile : '';
     const lsSig = extraOpts && typeof extraOpts.lsSig === 'string' ? extraOpts.lsSig : '';
-    const sig = `${rawDbSig}|lim:${manualLim}:${fallbackLim}|ly:${telemetryLayout}:${telemetryCacheMode}|pr:${pricingVersion}:${fxVersion}:${pricingCurrency}:${pricingExchangeRate}${lsSig ? `|ls:${lsSig}` : ''}`;
+    const sig = `${rawDbSig}|lim:${manualLim}:${fallbackLim}|ly:${telemetryLayout}:${telemetryCacheMode}|pr:${priceSig}${lsSig ? `|ls:${lsSig}` : ''}`;
 
     const cached = metricsCache.get(dbPath);
     if (cached && cached.sig === sig) {
@@ -710,14 +692,9 @@ export function createMetricsReader({ getDatabaseSync, getConfig, pricingService
     const DatabaseSync = getDatabaseSync();
     if (!DatabaseSync || !conversationsDir) return null;
 
-    const cfg = getConfig() || {};
-    const pricingCurrency = cfg.pricingCurrency === 'CNY' ? 'CNY' : 'USD';
-    const pricingExchangeRate = resolveExchangeRate(cfg);
-    const pricingVersion = pricingService && typeof pricingService.getVersion === 'function' ? pricingService.getVersion() : 0;
-    const fxVersion = fxService && typeof fxService.getVersion === 'function' ? fxService.getVersion() : 0;
-    const pricingStatus = pricingService && typeof pricingService.getStatus === 'function' ? pricingService.getStatus() : null;
-    const pricingSource = pricingStatus?.source || 'fallback';
-    const priceSig = `${pricingVersion}:${fxVersion}:${pricingCurrency}:${pricingExchangeRate}:${pricingSource}`;
+    const costCtx = createCostContext({ pricingService, fxService, getConfig });
+    const { currency: pricingCurrency, currencyCfg, pricingSource, priceSig } = costCtx;
+    const resolveGenPrice = costCtx.resolvePrice;
 
     if (
       !force &&
@@ -842,15 +819,13 @@ export function createMetricsReader({ getDatabaseSync, getConfig, pricingService
     for (let i = 0; i < collected.length; i++) {
       const e = collected[i];
       if (e.tsMs < cutoff7d) continue;
-      const hit = resolveGenPrice(e);
-      const cost = computeGenerationCost(e, hit ? hit.entry : null);
+      const cost = costCtx.computeCost(e);
       addTo(d7Acc, e, cost);
       if (e.tsMs >= cutoff24h) {
         addTo(h24Acc, e, cost);
       }
     }
 
-    const currencyCfg = { currency: pricingCurrency, exchangeRate: pricingExchangeRate };
     const finalize = (acc) => {
       const priced = acc.calls === 0 || acc.pricedCount > 0;
       return {

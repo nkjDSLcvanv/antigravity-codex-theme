@@ -765,19 +765,25 @@ export function createCdpManager({
         const syncUsageSummary = async (force = false) => {
           if (isSwarmIframe || !hostConfirmed) return;
           const { activeConfig } = bundleCtrl.getState();
+          const hasAnalyticsSummary = Boolean(
+            usageAnalyticsReader && typeof usageAnalyticsReader.getWindowSummary === 'function'
+          );
+          const hasLegacySummary = Boolean(metricsReader && typeof metricsReader.getUsageSummary === 'function');
           if (
             !hasSqlite() ||
             !activeConfig.enabled ||
-            !activeConfig.modules.metrics ||
+            !(activeConfig.modules.metrics || activeConfig.modules.usageAnalytics) ||
             activeConfig.modules.quotaSidebar === false ||
-            typeof metricsReader.getUsageSummary !== 'function'
+            (!hasAnalyticsSummary && !hasLegacySummary)
           ) {
             return;
           }
           const nowMs = Date.now();
           if (!force && nowMs - lastUsageSyncMs < 15000) return;
           lastUsageSyncMs = nowMs;
-          const summary = metricsReader.getUsageSummary(endpoint.conversationsDir, { nowMs, force });
+          const summary = hasAnalyticsSummary
+            ? await usageAnalyticsReader.getWindowSummary(endpoint.conversationsDir, { nowMs, force })
+            : metricsReader.getUsageSummary(endpoint.conversationsDir, { nowMs, force });
           if (!summary) return;
           if (!force && summary.sig === lastPushedUsageSig) return;
           lastPushedUsageSig = summary.sig;

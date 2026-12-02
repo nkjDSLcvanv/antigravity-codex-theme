@@ -520,8 +520,9 @@
             cacheSession: '会话累计',
             cacheStep: '单步',
             secPricing: '模型价格与费用',
+            secPricingHint: '关联配额、分析与状态栏',
             currencyLbl: '费用显示币种',
-            currencyDesc: '选择统计条、悬停卡片与每轮明细中的花费币种',
+            currencyDesc: '统一用于底部状态栏、每轮明细、侧边栏 24h/7d 汇总及用量分析面板的费用展示',
             currencyUsd: 'USD ($)',
             currencyCny: 'CNY (¥)',
             exchangeRateLbl: '美元兑人民币汇率',
@@ -666,8 +667,9 @@
           cacheSession: 'Session',
           cacheStep: 'Step',
           secPricing: 'Model Pricing & Cost',
+          secPricingHint: 'Shared by analytics, quota & status bar',
           currencyLbl: 'Display Currency',
-          currencyDesc: 'Currency shown in the dock bar, tooltip cards, and per-turn stats',
+          currencyDesc: 'Used across the status bar, per-turn stats, sidebar 24h/7d totals, and Usage & Analytics',
           currencyUsd: 'USD ($)',
           currencyCny: 'CNY (¥)',
           exchangeRateLbl: 'USD to CNY Rate',
@@ -2379,6 +2381,141 @@
           '</div></div>' +
           '</div>' +
           '</div>' +
+          // Model Pricing & Cost (OpenRouter & Live FX — shared by Usage Analytics, Quota Summary & Status Bar)
+          (() => {
+            const pStatus = uiState.pricingStatus || {};
+            const isCny = cfg.pricingCurrency === 'CNY';
+            const autoRefreshOn = cfg.pricingAutoRefresh !== false;
+            const fetchedShort = pStatus.fetchedAt
+              ? String(pStatus.fetchedAt).replace('T', ' ').slice(0, 16)
+              : '';
+            const statusSummary = pStatus.source === 'openrouter'
+              ? s.pricingSourceOpenRouter +
+                ' · ' +
+                (pStatus.openrouterCount || pStatus.totalModelCount || 0) +
+                ' ' +
+                s.pricingModelsUnit +
+                (fetchedShort ? ' · ' + s.pricingUpdatedAt + ' ' + fetchedShort : '')
+              : s.pricingSourceFallback +
+                ' (' +
+                (pStatus.totalModelCount || 29) +
+                ' ' +
+                s.pricingModelsUnit +
+                ')';
+            const priceDescText = pStatus.lastError
+              ? statusSummary + ' · ' + s.pricingErrPrefix + pStatus.lastError
+              : statusSummary;
+            const fxStatus = uiState.fxStatus || {};
+            const fxRateNum =
+              Number(fxStatus.rate) > 0
+                ? Number(fxStatus.rate)
+                : Number(cfg.pricingExchangeRate) > 0
+                  ? Number(cfg.pricingExchangeRate)
+                  : 7.2;
+            const fxRateStr = fxRateNum.toFixed(4).replace(/(\.\d*?[1-9])0+$|\.0+$/, '$1');
+            const fxDateShort =
+              fxStatus.date ||
+              (fxStatus.fetchedAt ? String(fxStatus.fetchedAt).replace('T', ' ').slice(0, 16) : '');
+            const fxSourceLabel =
+              fxStatus.source === 'frankfurter'
+                ? s.fxSourceFrankfurter
+                : fxStatus.source === 'er-api'
+                  ? s.fxSourceErApi
+                  : s.fxSourceBuiltin;
+            const fxSummary =
+              '1 USD = ¥' +
+              fxRateStr +
+              ' · ' +
+              fxSourceLabel +
+              (fxStatus.source !== 'builtin' && fxDateShort ? ' · ' + s.pricingUpdatedAt + ' ' + fxDateShort : '');
+            const fxDescText = fxStatus.lastError
+              ? fxSummary + ' · ' + s.pricingErrPrefix + fxStatus.lastError
+              : fxSummary;
+            const rateRowHtml = isCny
+              ? '<div class="ag-s-row"><div class="ag-s-row-main">' +
+                '<div class="ag-s-row-info"><div class="ag-s-row-label">' +
+                escHtml(s.exchangeRateLbl) +
+                '</div><div class="ag-s-row-desc">' +
+                escHtml(fxDescText) +
+                '</div></div>' +
+                '<button type="button" id="ag-s-refresh-fx" class="ag-s-btn-secondary"' +
+                (refreshingFx ? ' disabled' : '') +
+                '>' +
+                '<svg class="' +
+                (refreshingFx ? 'ag-s-spin' : '') +
+                '" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.67M13.5 2.5v2.8h-2.8"/></svg>' +
+                '<span>' +
+                escHtml(refreshingFx ? s.exchangeRateRefreshing : s.exchangeRateBtn) +
+                '</span>' +
+                '</button>' +
+                '</div></div>'
+              : '';
+            return (
+              '<div>' +
+              '<div class="ag-s-section-head">' +
+              '<span class="ag-s-section-title">' +
+              escHtml(s.secPricing) +
+              '</span>' +
+              '<span class="ag-s-section-hint">' +
+              escHtml(s.secPricingHint) +
+              '</span>' +
+              '</div>' +
+              '<div class="ag-s-card">' +
+              '<div class="ag-s-row"><div class="ag-s-row-main">' +
+              '<div class="ag-s-row-info"><div class="ag-s-row-label">' +
+              escHtml(s.currencyLbl) +
+              '</div><div class="ag-s-row-desc">' +
+              escHtml(s.currencyDesc) +
+              '</div></div>' +
+              '<div class="ag-s-seg" role="group" aria-label="' +
+              escHtml(s.currencyLbl) +
+              '">' +
+              '<button type="button" class="ag-s-seg-btn" data-seg="pricingCurrency" data-val="USD" aria-pressed="' +
+              (!isCny ? 'true' : 'false') +
+              '">' +
+              escHtml(s.currencyUsd) +
+              '</button>' +
+              '<button type="button" class="ag-s-seg-btn" data-seg="pricingCurrency" data-val="CNY" aria-pressed="' +
+              (isCny ? 'true' : 'false') +
+              '">' +
+              escHtml(s.currencyCny) +
+              '</button>' +
+              '</div>' +
+              '</div></div>' +
+              rateRowHtml +
+              '<div class="ag-s-row"><div class="ag-s-row-main">' +
+              '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-pricing-auto">' +
+              escHtml(s.autoRefreshPricesLbl) +
+              '</label><div class="ag-s-row-desc">' +
+              escHtml(s.autoRefreshPricesDesc) +
+              '</div></div>' +
+              '<input id="ag-s-sw-pricing-auto" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-cfg="pricingAutoRefresh" aria-label="' +
+              escHtml(s.autoRefreshPricesLbl) +
+              '" ' +
+              (autoRefreshOn ? 'checked' : '') +
+              ' />' +
+              '</div></div>' +
+              '<div class="ag-s-row"><div class="ag-s-row-main">' +
+              '<div class="ag-s-row-info"><div class="ag-s-row-label">' +
+              escHtml(s.openrouterPricesLbl) +
+              '</div><div class="ag-s-row-desc">' +
+              escHtml(priceDescText) +
+              '</div></div>' +
+              '<button type="button" id="ag-s-refresh-prices" class="ag-s-btn-secondary"' +
+              (refreshingPrices ? ' disabled' : '') +
+              '>' +
+              '<svg class="' +
+              (refreshingPrices ? 'ag-s-spin' : '') +
+              '" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.67M13.5 2.5v2.8h-2.8"/></svg>' +
+              '<span>' +
+              escHtml(refreshingPrices ? s.openrouterPricesRefreshing : s.openrouterPricesBtn) +
+              '</span>' +
+              '</button>' +
+              '</div></div>' +
+              '</div>' +
+              '</div>'
+            );
+          })() +
           // Group 3: Live Status & Telemetry (Master switch + auto-collapsed dependent sub-options)
           '<div>' +
           '<div class="ag-s-section-head">' +
@@ -2432,8 +2569,10 @@
           '</button>' +
           '</div>' +
           '</div></div>' +
-          // Sub-item 2: Cache scope
-          '<div class="ag-s-subitem"><div class="ag-s-row-main">' +
+          // Sub-item 2: Cache scope (Compact / Detailed only)
+          '<div class="ag-s-subitem"' +
+          (cfg.telemetryLayout === 'dock' ? ' hidden' : '') +
+          '><div class="ag-s-row-main">' +
           '<div class="ag-s-row-info"><div class="ag-s-sub-label">' +
           escHtml(s.cacheLbl) +
           '</div><div class="ag-s-sub-desc">' +
@@ -2585,136 +2724,6 @@
           '</div>' +
           '</div>' +
           '</div>' +
-          // Group 3.5: Model Pricing & Cost (OpenRouter)
-          (() => {
-            const pStatus = uiState.pricingStatus || {};
-            const isCny = cfg.pricingCurrency === 'CNY';
-            const autoRefreshOn = cfg.pricingAutoRefresh !== false;
-            const fetchedShort = pStatus.fetchedAt
-              ? String(pStatus.fetchedAt).replace('T', ' ').slice(0, 16)
-              : '';
-            const statusSummary = pStatus.source === 'openrouter'
-              ? s.pricingSourceOpenRouter +
-                ' · ' +
-                (pStatus.openrouterCount || pStatus.totalModelCount || 0) +
-                ' ' +
-                s.pricingModelsUnit +
-                (fetchedShort ? ' · ' + s.pricingUpdatedAt + ' ' + fetchedShort : '')
-              : s.pricingSourceFallback +
-                ' (' +
-                (pStatus.totalModelCount || 29) +
-                ' ' +
-                s.pricingModelsUnit +
-                ')';
-            const priceDescText = pStatus.lastError
-              ? statusSummary + ' · ' + s.pricingErrPrefix + pStatus.lastError
-              : statusSummary;
-            const fxStatus = uiState.fxStatus || {};
-            const fxRateNum =
-              Number(fxStatus.rate) > 0
-                ? Number(fxStatus.rate)
-                : Number(cfg.pricingExchangeRate) > 0
-                  ? Number(cfg.pricingExchangeRate)
-                  : 7.2;
-            const fxRateStr = fxRateNum.toFixed(4).replace(/(\.\d*?[1-9])0+$|\.0+$/, '$1');
-            const fxDateShort =
-              fxStatus.date ||
-              (fxStatus.fetchedAt ? String(fxStatus.fetchedAt).replace('T', ' ').slice(0, 16) : '');
-            const fxSourceLabel =
-              fxStatus.source === 'frankfurter'
-                ? s.fxSourceFrankfurter
-                : fxStatus.source === 'er-api'
-                  ? s.fxSourceErApi
-                  : s.fxSourceBuiltin;
-            const fxSummary =
-              '1 USD = ¥' +
-              fxRateStr +
-              ' · ' +
-              fxSourceLabel +
-              (fxStatus.source !== 'builtin' && fxDateShort ? ' · ' + s.pricingUpdatedAt + ' ' + fxDateShort : '');
-            const fxDescText = fxStatus.lastError
-              ? fxSummary + ' · ' + s.pricingErrPrefix + fxStatus.lastError
-              : fxSummary;
-            const rateRowHtml = isCny
-              ? '<div class="ag-s-row"><div class="ag-s-row-main">' +
-                '<div class="ag-s-row-info"><div class="ag-s-row-label">' +
-                escHtml(s.exchangeRateLbl) +
-                '</div><div class="ag-s-row-desc">' +
-                escHtml(fxDescText) +
-                '</div></div>' +
-                '<button type="button" id="ag-s-refresh-fx" class="ag-s-btn-secondary"' +
-                (refreshingFx ? ' disabled' : '') +
-                '>' +
-                '<svg class="' +
-                (refreshingFx ? 'ag-s-spin' : '') +
-                '" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.67M13.5 2.5v2.8h-2.8"/></svg>' +
-                '<span>' +
-                escHtml(refreshingFx ? s.exchangeRateRefreshing : s.exchangeRateBtn) +
-                '</span>' +
-                '</button>' +
-                '</div></div>'
-              : '';
-            return (
-              '<div>' +
-              '<div class="ag-s-section-head"><span class="ag-s-section-title">' +
-              escHtml(s.secPricing) +
-              '</span></div>' +
-              '<div class="ag-s-card">' +
-              '<div class="ag-s-row"><div class="ag-s-row-main">' +
-              '<div class="ag-s-row-info"><div class="ag-s-row-label">' +
-              escHtml(s.currencyLbl) +
-              '</div><div class="ag-s-row-desc">' +
-              escHtml(s.currencyDesc) +
-              '</div></div>' +
-              '<div class="ag-s-seg" role="group" aria-label="' +
-              escHtml(s.currencyLbl) +
-              '">' +
-              '<button type="button" class="ag-s-seg-btn" data-seg="pricingCurrency" data-val="USD" aria-pressed="' +
-              (!isCny ? 'true' : 'false') +
-              '">' +
-              escHtml(s.currencyUsd) +
-              '</button>' +
-              '<button type="button" class="ag-s-seg-btn" data-seg="pricingCurrency" data-val="CNY" aria-pressed="' +
-              (isCny ? 'true' : 'false') +
-              '">' +
-              escHtml(s.currencyCny) +
-              '</button>' +
-              '</div>' +
-              '</div></div>' +
-              rateRowHtml +
-              '<div class="ag-s-row"><div class="ag-s-row-main">' +
-              '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-pricing-auto">' +
-              escHtml(s.autoRefreshPricesLbl) +
-              '</label><div class="ag-s-row-desc">' +
-              escHtml(s.autoRefreshPricesDesc) +
-              '</div></div>' +
-              '<input id="ag-s-sw-pricing-auto" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-cfg="pricingAutoRefresh" aria-label="' +
-              escHtml(s.autoRefreshPricesLbl) +
-              '" ' +
-              (autoRefreshOn ? 'checked' : '') +
-              ' />' +
-              '</div></div>' +
-              '<div class="ag-s-row"><div class="ag-s-row-main">' +
-              '<div class="ag-s-row-info"><div class="ag-s-row-label">' +
-              escHtml(s.openrouterPricesLbl) +
-              '</div><div class="ag-s-row-desc">' +
-              escHtml(priceDescText) +
-              '</div></div>' +
-              '<button type="button" id="ag-s-refresh-prices" class="ag-s-btn-secondary"' +
-              (refreshingPrices ? ' disabled' : '') +
-              '>' +
-              '<svg class="' +
-              (refreshingPrices ? 'ag-s-spin' : '') +
-              '" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.67M13.5 2.5v2.8h-2.8"/></svg>' +
-              '<span>' +
-              escHtml(refreshingPrices ? s.openrouterPricesRefreshing : s.openrouterPricesBtn) +
-              '</span>' +
-              '</button>' +
-              '</div></div>' +
-              '</div>' +
-              '</div>'
-            );
-          })() +
           // Group 5: Plugin Version & Updates
           (() => {
             const u = uiState.update || {};
@@ -2874,6 +2883,7 @@
 
       function setCodexTabOpen(open) {
         window.__ag_settings_tab_open = Boolean(open);
+        if (open) window.__ag_analytics_tab_open = false;
         if (activeDlg) {
           if (open) {
             activeDlg.setAttribute('data-ag-codex-settings-open', '1');

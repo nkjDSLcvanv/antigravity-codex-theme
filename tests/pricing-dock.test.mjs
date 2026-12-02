@@ -17,7 +17,8 @@ import {
   resolveModelPrice,
   computeGenerationCost,
   formatCost,
-  createPricingService
+  createPricingService,
+  createCostContext
 } from '../core/daemon/pricing.mjs';
 import {
   DEFAULT_CNY_RATE,
@@ -1176,6 +1177,22 @@ test('createUsageAnalyticsReader computes USD/CNY costs, cache savings, distribu
     assert.equal(res7d.kpis.totalCostUsd, 3.585);
     assert.equal(res7d.kpis.cacheSavedUsd, 2.565);
     assert.equal(res7d.kpis.pricedCalls, 2);
+
+    // Unified getWindowSummary matches getUsageAnalytics 24h & 7d cost/tokens
+    const winSummary = await reader.getWindowSummary(tmpDir, { nowMs, force: true });
+    assert.equal(winSummary.currency, 'CNY');
+    assert.equal(winSummary.h24.calls, 1);
+    assert.equal(winSummary.h24.costUsd, 0.585);
+    assert.equal(winSummary.d7.calls, 2);
+    assert.equal(winSummary.d7.costUsd, 3.585);
+    assert.equal(winSummary.d7.totalTokens, res7d.kpis.totalTok);
+
+    // Shared createCostContext computes identical currency, FX rate & cost
+    const ctx = createCostContext({ pricingService, fxService, getConfig: () => ({ pricingCurrency: 'CNY' }) });
+    assert.equal(ctx.currency, 'CNY');
+    assert.equal(ctx.exchangeRate, 7.5);
+    const c = ctx.computeCost({ modelName: 'google/gemini-4-neon', inTok: 1_000_000, outTok: 0, cacheRead: 0, cacheWrite: 0 });
+    assert.equal(c.totalUsd, 3);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -1286,11 +1303,13 @@ test('68-usage-analytics renders Est. Cost KPI, Cost trend, Cost donut mode, and
     }
   };
 
+  let currencyCalls = [];
   const pane = sandbox.__createPane({
     root,
     request: async () => { reqCount++; return payload; },
     isZhUi: () => true,
-    openChat: async () => true
+    openChat: async () => true,
+    setCurrency: (next) => currencyCalls.push(next)
   });
   await pane.show();
 
@@ -1300,6 +1319,7 @@ test('68-usage-analytics renders Est. Cost KPI, Cost trend, Cost donut mode, and
   assert.ok(root.innerHTML.includes('缓存省 ¥18.47'));
   assert.ok(root.innerHTML.includes('data-ua-action="trend-metric" data-ua-value="cost"'));
   assert.ok(root.innerHTML.includes('data-ua-action="donut-mode" data-ua-value="model:cost"'));
+  assert.ok(root.innerHTML.includes('data-ua-action="currency" data-ua-value="CNY" aria-pressed="true"'));
 
   const clickHandler = root.listeners.find((l) => l.type === 'click').fn;
   clickHandler({ target: { closest: () => ({ disabled: false, getAttribute: (k) => k === 'data-ua-action' ? 'trend-metric' : 'cost' }) } });
@@ -1312,6 +1332,12 @@ test('68-usage-analytics renders Est. Cost KPI, Cost trend, Cost donut mode, and
   assert.ok(root.innerHTML.includes('ag-ua-cost-strip'));
   assert.ok(root.innerHTML.includes('缓存节省 ¥18.47'));
 
+  // Currency toggle in Usage & Analytics updates display immediately and calls setCurrency
+  clickHandler({ target: { closest: () => ({ disabled: false, getAttribute: (k) => k === 'data-ua-action' ? 'currency' : 'USD' }) } });
+  assert.deepEqual(currencyCalls, ['USD']);
+  assert.ok(root.innerHTML.includes('$0.58'));
+  assert.ok(root.innerHTML.includes('data-ua-action="currency" data-ua-value="USD" aria-pressed="true"'));
+
   // ag-pricing-updated triggers refresh
   for (const fn of docListeners.get('ag-pricing-updated') || []) fn();
   await new Promise((r) => setImmediate(r));
@@ -1319,4 +1345,13 @@ test('68-usage-analytics renders Est. Cost KPI, Cost trend, Cost donut mode, and
 
   pane.destroy();
   assert.equal((docListeners.get('ag-pricing-updated') || []).length, 0);
+});
+
+test('75-settings-ui places Model Pricing & Cost right below Group 2 (Quota & Usage Analytics)', () => {
+  const src = fs.readFileSync(path.join(ROOT_DIR, 'core/runtime/75-settings-ui.js'), 'utf8');
+  const idxGroup2 = src.indexOf('// Group 2: Quota & Usage Analytics');
+  const idxPricing = src.indexOf('// Model Pricing & Cost');
+  const idxGroup3 = src.indexOf('// Group 3: Live Status & Telemetry');
+  assert.ok(idxGroup2 > 0 && idxPricing > idxGroup2 && idxGroup3 > idxPricing);
+  assert.ok(src.includes("cfg.telemetryLayout === 'dock' ? ' hidden' : ''"));
 });

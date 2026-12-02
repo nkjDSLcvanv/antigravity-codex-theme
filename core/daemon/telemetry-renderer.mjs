@@ -1,7 +1,9 @@
 /**
  * core/daemon/telemetry-renderer.mjs — Codex Inline Pill, DSH Dock Bar, Bento Tooltip & Per-Turn Formatters
  */
-import { computeGenerationCost, formatCost } from './pricing.mjs';
+import { computeGenerationCost, formatCost, fmtTokUpper } from './pricing.mjs';
+
+export { fmtTokUpper };
 
 export function fmtTok(n) {
   if (!n || n <= 0) return '0';
@@ -9,15 +11,6 @@ export function fmtTok(n) {
   if (n >= 10000) return Math.round(n / 1000) + 'k';
   if (n >= 1000) return (n / 1000).toFixed(1) + 'k';
   return String(n);
-}
-
-export function fmtTokUpper(n) {
-  const v = Math.max(0, Number(n) || 0);
-  if (v === 0) return '0';
-  const scaled = (x) => (x >= 100 ? String(Math.round(x)) : String(Math.round(x * 10) / 10));
-  if (v < 1000) return String(Math.round(v));
-  if (v >= 999500) return scaled(v / 1000000) + 'M';
-  return scaled(v / 1000) + 'K';
 }
 
 export function fmtNum(n) {
