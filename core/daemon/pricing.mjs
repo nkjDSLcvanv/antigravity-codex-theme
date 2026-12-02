@@ -502,6 +502,7 @@ function getSharedFallbackCatalogIndex() {
 
 export function createCostContext({ pricingService = null, fxService = null, getConfig = null } = {}) {
   const cfg = (typeof getConfig === 'function' ? getConfig() : getConfig) || {};
+  const enabled = cfg.modules?.pricing !== false;
   const currency = cfg.pricingCurrency === 'CNY' ? 'CNY' : 'USD';
   const rawRate =
     fxService && typeof fxService.getRate === 'function'
@@ -514,12 +515,12 @@ export function createCostContext({ pricingService = null, fxService = null, get
   const fxStatus = fxService && typeof fxService.getStatus === 'function' ? fxService.getStatus() : null;
   const pricingSource = pricingStatus?.source || 'fallback';
   const fxSource = fxStatus?.source || 'builtin';
-  const priceSig = `${pricingVersion}:${fxVersion}:${currency}:${exchangeRate}:${pricingSource}`;
+  const priceSig = `${enabled ? 1 : 0}:${pricingVersion}:${fxVersion}:${currency}:${exchangeRate}:${pricingSource}`;
   const currencyCfg = { currency, exchangeRate };
   const lookupCache = new Map();
 
   const resolvePrice = (input) => {
-    if (!input) return null;
+    if (!enabled || !input) return null;
     const query =
       typeof input === 'string'
         ? { modelName: input }
@@ -534,12 +535,24 @@ export function createCostContext({ pricingService = null, fxService = null, get
   };
 
   const computeCost = (gen) => {
+    if (!enabled) {
+      return {
+        totalUsd: 0,
+        inputUsd: 0,
+        cacheReadUsd: 0,
+        cacheWriteUsd: 0,
+        outputUsd: 0,
+        cacheSavedUsd: 0,
+        priced: false
+      };
+    }
     const hit = resolvePrice(gen);
     return computeGenerationCost(gen, hit && hit.entry ? hit.entry : null);
   };
 
   return {
     cfg,
+    enabled,
     currency,
     exchangeRate,
     currencyCfg,

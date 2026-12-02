@@ -202,7 +202,8 @@ export async function startDaemon() {
 
   await cdpManager.sync();
   const needsPricingServices = Boolean(
-    activeConfig.modules.metrics || activeConfig.modules.usageAnalytics || activeConfig.modules.quotaSidebar
+    activeConfig.modules.pricing !== false &&
+      (activeConfig.modules.metrics || activeConfig.modules.usageAnalytics || activeConfig.modules.quotaSidebar)
   );
   if (!cliOpts.runOnce && pricingService && needsPricingServices && activeConfig.pricingAutoRefresh !== false) {
     void pricingService.refreshIfStale().then((res) => {

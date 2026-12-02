@@ -88,7 +88,7 @@ export function createMetricsReader({ getDatabaseSync, getConfig, pricingService
     const telemetryLayout =
       cfg.telemetryLayout === 'dock' ? 'dock' : cfg.telemetryLayout === 'detailed' ? 'detailed' : 'compact';
     const telemetryCacheMode = cfg.telemetryCacheMode === 'step' ? 'step' : 'session';
-    const { currency: pricingCurrency, currencyCfg, pricingSource, priceSig } = costCtx;
+    const { enabled: pricingEnabled, currency: pricingCurrency, currencyCfg, pricingSource, priceSig } = costCtx;
     const resolveGenPrice = costCtx.resolvePrice;
     const lsLogFile = extraOpts && typeof extraOpts.lsLogFile === 'string' ? extraOpts.lsLogFile : '';
     const lsSig = extraOpts && typeof extraOpts.lsSig === 'string' ? extraOpts.lsSig : '';
@@ -451,10 +451,18 @@ export function createMetricsReader({ getDatabaseSync, getConfig, pricingService
       const safeDotTitle = statusTitle.replace(/"/g, '&quot;');
       const statusDotHtml = `<span class="${statusDotClass}" aria-label="${safeDotTitle}"></span>`;
 
-      const turns = buildTurnSummaries(valid, userStepIdxs, manualLim, fallbackLim, {
-        resolvePrice: resolveGenPrice,
-        currencyCfg
-      });
+      const turns = buildTurnSummaries(
+        valid,
+        userStepIdxs,
+        manualLim,
+        fallbackLim,
+        pricingEnabled
+          ? {
+              resolvePrice: resolveGenPrice,
+              currencyCfg
+            }
+          : null
+      );
 
       const sessionCost = {
         totalUsd: 0,
@@ -468,40 +476,7 @@ export function createMetricsReader({ getDatabaseSync, getConfig, pricingService
         priced: false
       };
       const byModelMap = new Map();
-      for (let i = 0; i < valid.length; i++) {
-        const g = valid[i];
-        const hit = resolveGenPrice(g);
-        const c = computeGenerationCost(g, hit ? hit.entry : null);
-        if (c.priced) {
-          sessionCost.totalUsd += c.totalUsd;
-          sessionCost.inputUsd += c.inputUsd;
-          sessionCost.cacheReadUsd += c.cacheReadUsd;
-          sessionCost.cacheWriteUsd += c.cacheWriteUsd;
-          sessionCost.outputUsd += c.outputUsd;
-          sessionCost.cacheSavedUsd += c.cacheSavedUsd;
-          sessionCost.pricedCount += 1;
-        } else {
-          sessionCost.unpricedCount += 1;
-        }
-        const mKey = g.modelName || g.modelId || 'Unknown';
-        let mEntry = byModelMap.get(mKey);
-        if (!mEntry) {
-          mEntry = { model: mKey, calls: 0, totalUsd: 0, priced: false, matchedId: hit ? hit.matchedId : '' };
-          byModelMap.set(mKey, mEntry);
-        }
-        mEntry.calls += 1;
-        if (c.priced) {
-          mEntry.totalUsd += c.totalUsd;
-          mEntry.priced = true;
-          if (!mEntry.matchedId && hit) mEntry.matchedId = hit.matchedId;
-        }
-      }
-      sessionCost.priced = sessionCost.pricedCount > 0;
-      const byModelCosts = Array.from(byModelMap.values()).sort((a, b) => b.totalUsd - a.totalUsd || b.calls - a.calls);
-
-      const lastHit = resolveGenPrice(last);
-      const lastCost = computeGenerationCost(last, lastHit ? lastHit.entry : null);
-
+      let lastCost = { totalUsd: 0, inputUsd: 0, cacheReadUsd: 0, cacheWriteUsd: 0, outputUsd: 0, cacheSavedUsd: 0, priced: false };
       const turnCost = {
         totalUsd: 0,
         inputUsd: 0,
@@ -511,25 +486,63 @@ export function createMetricsReader({ getDatabaseSync, getConfig, pricingService
         cacheSavedUsd: 0,
         priced: false
       };
-      for (let i = 0; i < turnSlice.length; i++) {
-        const g = turnSlice[i];
-        const hit = resolveGenPrice(g);
-        const c = computeGenerationCost(g, hit ? hit.entry : null);
-        if (c.priced) {
-          turnCost.totalUsd += c.totalUsd;
-          turnCost.inputUsd += c.inputUsd;
-          turnCost.cacheReadUsd += c.cacheReadUsd;
-          turnCost.cacheWriteUsd += c.cacheWriteUsd;
-          turnCost.outputUsd += c.outputUsd;
-          turnCost.cacheSavedUsd += c.cacheSavedUsd;
-          turnCost.priced = true;
+      if (pricingEnabled) {
+        for (let i = 0; i < valid.length; i++) {
+          const g = valid[i];
+          const hit = resolveGenPrice(g);
+          const c = computeGenerationCost(g, hit ? hit.entry : null);
+          if (c.priced) {
+            sessionCost.totalUsd += c.totalUsd;
+            sessionCost.inputUsd += c.inputUsd;
+            sessionCost.cacheReadUsd += c.cacheReadUsd;
+            sessionCost.cacheWriteUsd += c.cacheWriteUsd;
+            sessionCost.outputUsd += c.outputUsd;
+            sessionCost.cacheSavedUsd += c.cacheSavedUsd;
+            sessionCost.pricedCount += 1;
+          } else {
+            sessionCost.unpricedCount += 1;
+          }
+          const mKey = g.modelName || g.modelId || 'Unknown';
+          let mEntry = byModelMap.get(mKey);
+          if (!mEntry) {
+            mEntry = { model: mKey, calls: 0, totalUsd: 0, priced: false, matchedId: hit ? hit.matchedId : '' };
+            byModelMap.set(mKey, mEntry);
+          }
+          mEntry.calls += 1;
+          if (c.priced) {
+            mEntry.totalUsd += c.totalUsd;
+            mEntry.priced = true;
+            if (!mEntry.matchedId && hit) mEntry.matchedId = hit.matchedId;
+          }
+        }
+        sessionCost.priced = sessionCost.pricedCount > 0;
+
+        const lastHit = resolveGenPrice(last);
+        lastCost = computeGenerationCost(last, lastHit ? lastHit.entry : null);
+
+        for (let i = 0; i < turnSlice.length; i++) {
+          const g = turnSlice[i];
+          const hit = resolveGenPrice(g);
+          const c = computeGenerationCost(g, hit ? hit.entry : null);
+          if (c.priced) {
+            turnCost.totalUsd += c.totalUsd;
+            turnCost.inputUsd += c.inputUsd;
+            turnCost.cacheReadUsd += c.cacheReadUsd;
+            turnCost.cacheWriteUsd += c.cacheWriteUsd;
+            turnCost.outputUsd += c.outputUsd;
+            turnCost.cacheSavedUsd += c.cacheSavedUsd;
+            turnCost.priced = true;
+          }
         }
       }
+      const byModelCosts = pricingEnabled
+        ? Array.from(byModelMap.values()).sort((a, b) => b.totalUsd - a.totalUsd || b.calls - a.calls)
+        : [];
 
-      const sessionCostStr = formatCost(sessionCost.totalUsd, { ...currencyCfg, priced: sessionCost.priced });
-      const lastCostStr = formatCost(lastCost.totalUsd, { ...currencyCfg, priced: lastCost.priced });
-      const turnCostStr = formatCost(turnCost.totalUsd, { ...currencyCfg, priced: turnCost.priced });
-      const cacheSavedStr = formatCost(sessionCost.cacheSavedUsd, { ...currencyCfg, priced: sessionCost.priced });
+      const sessionCostStr = pricingEnabled ? formatCost(sessionCost.totalUsd, { ...currencyCfg, priced: sessionCost.priced }) : '';
+      const lastCostStr = pricingEnabled ? formatCost(lastCost.totalUsd, { ...currencyCfg, priced: lastCost.priced }) : '';
+      const turnCostStr = pricingEnabled ? formatCost(turnCost.totalUsd, { ...currencyCfg, priced: turnCost.priced }) : '';
+      const cacheSavedStr = pricingEnabled ? formatCost(sessionCost.cacheSavedUsd, { ...currencyCfg, priced: sessionCost.priced }) : '';
       const totalTokens = totalPrompt + totalOut;
 
       const inlineHtml = buildInlineTelemetryHtml({
@@ -554,8 +567,9 @@ export function createMetricsReader({ getDatabaseSync, getConfig, pricingService
         totalPrompt,
         totalOut,
         totalTokens,
+        pricingEnabled,
         sessionCostStr,
-        sessionCostPriced: sessionCost.priced
+        sessionCostPriced: pricingEnabled && sessionCost.priced
       });
 
       const streamTpsValid = streamTps > 0 && streamTps <= MAX_SANITY_STREAM_TPS;
@@ -591,10 +605,11 @@ export function createMetricsReader({ getDatabaseSync, getConfig, pricingService
         totalOut,
         totalThink,
         totalResp,
-        lastCost,
-        turnCost,
-        sessionCost,
-        byModelCosts,
+        pricingEnabled,
+        lastCost: pricingEnabled ? lastCost : null,
+        turnCost: pricingEnabled ? turnCost : null,
+        sessionCost: pricingEnabled ? sessionCost : null,
+        byModelCosts: pricingEnabled ? byModelCosts : null,
         currencyCfg,
         pricingSource
       });
@@ -693,6 +708,7 @@ export function createMetricsReader({ getDatabaseSync, getConfig, pricingService
     if (!DatabaseSync || !conversationsDir) return null;
 
     const costCtx = createCostContext({ pricingService, fxService, getConfig });
+    if (!costCtx.enabled) return null;
     const { currency: pricingCurrency, currencyCfg, pricingSource, priceSig } = costCtx;
     const resolveGenPrice = costCtx.resolvePrice;
 

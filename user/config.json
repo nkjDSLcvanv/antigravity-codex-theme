@@ -21,6 +21,7 @@
     "theme": true,
     "i18n": true,
     "metrics": true,
+    "pricing": true,
     "quota": true,
     "quotaSidebar": true,
     "activityView": false,

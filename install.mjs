@@ -269,6 +269,7 @@ async function runInstall() {
     'theme',
     'i18n',
     'metrics',
+    'pricing',
     'quota',
     'quotaSidebar',
     'activityView',
@@ -301,6 +302,11 @@ async function runInstall() {
   }
   if (!fs.existsSync(path.join(targetCore, 'runtime', '50-telemetry-ui.js'))) {
     currentCfg.modules.metrics = false;
+  }
+  if (!fs.existsSync(path.join(targetCore, 'daemon', 'pricing.mjs'))) {
+    currentCfg.modules.pricing = false;
+  } else if (typeof currentCfg.modules.pricing !== 'boolean') {
+    currentCfg.modules.pricing = true;
   }
   if (!fs.existsSync(path.join(targetCore, 'runtime', '55-quota-ui.js'))) {
     currentCfg.modules.quota = false;

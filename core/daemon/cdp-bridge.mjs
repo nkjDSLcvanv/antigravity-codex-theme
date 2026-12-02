@@ -715,13 +715,14 @@ export function createCdpManager({
             rawSig = rawSig || 'empty';
             const isRemote = Boolean(remoteSource?.sig && typeof remoteSource.openDb === 'function');
             const lsSig = prev.pendingActive && !isRemote ? getLsLogSig(endpoint.lsLogFile) : '';
+            const pricingEnabled = activeConfig.modules?.pricing !== false;
             const pricingVer = pricingService && typeof pricingService.getVersion === 'function' ? pricingService.getVersion() : 0;
             const fxVer = fxService && typeof fxService.getVersion === 'function' ? fxService.getVersion() : 0;
             const effectiveFxRate =
               fxService && typeof fxService.getRate === 'function'
                 ? fxService.getRate(activeConfig.pricingExchangeRate)
                 : activeConfig.pricingExchangeRate || 7.2;
-            const sessionKey = `${cid}@${rawSig}|lim:${activeConfig.manualContextLimit || 0}:${activeConfig.fallbackContextLimit || 256000}|ly:${activeConfig.telemetryLayout}:${activeConfig.telemetryCacheMode}|pr:${pricingVer}:${fxVer}:${activeConfig.pricingCurrency || 'USD'}:${effectiveFxRate}${lsSig ? `|ls:${lsSig}` : ''}`;
+            const sessionKey = `${cid}@${rawSig}|lim:${activeConfig.manualContextLimit || 0}:${activeConfig.fallbackContextLimit || 256000}|ly:${activeConfig.telemetryLayout}:${activeConfig.telemetryCacheMode}|pr:${pricingEnabled ? 1 : 0}:${pricingVer}:${fxVer}:${activeConfig.pricingCurrency || 'USD'}:${effectiveFxRate}${lsSig ? `|ls:${lsSig}` : ''}`;
             if (!force && sessionKey === prev.hash) continue;
 
             const payload = metricsReader.parseConversationMetrics(
@@ -772,6 +773,7 @@ export function createCdpManager({
           if (
             !hasSqlite() ||
             !activeConfig.enabled ||
+            activeConfig.modules?.pricing === false ||
             !(activeConfig.modules.metrics || activeConfig.modules.usageAnalytics) ||
             activeConfig.modules.quotaSidebar === false ||
             (!hasAnalyticsSummary && !hasLegacySummary)
@@ -1356,13 +1358,22 @@ export function createCdpManager({
                   }
                   const patchKeys = Object.keys(patch || {});
                   const isActivityPrefsOnly = patchKeys.length === 1 && patchKeys[0] === 'activityView';
-                  if (patch.pricingAutoRefresh === true && pricingService && typeof pricingService.refreshIfStale === 'function') {
+                  const pricingEnabled = activeConfig.modules?.pricing !== false;
+                  if (
+                    pricingEnabled &&
+                    (patch.pricingAutoRefresh === true || patch.modules?.pricing === true) &&
+                    activeConfig.pricingAutoRefresh !== false &&
+                    pricingService &&
+                    typeof pricingService.refreshIfStale === 'function'
+                  ) {
                     void pricingService.refreshIfStale().then((r) => {
                       if (r && r.updated) void refreshAllMetrics();
                     });
                   }
                   if (
-                    (patch.pricingCurrency === 'CNY' || patch.pricingAutoRefresh === true) &&
+                    pricingEnabled &&
+                    (patch.pricingCurrency === 'CNY' || patch.pricingAutoRefresh === true || patch.modules?.pricing === true) &&
+                    (activeConfig.pricingAutoRefresh !== false || activeConfig.pricingCurrency === 'CNY') &&
                     fxService &&
                     typeof fxService.refreshIfStale === 'function'
                   ) {

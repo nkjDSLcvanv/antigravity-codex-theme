@@ -154,6 +154,7 @@ const EDITABLE_MODULE_KEYS = new Set([
   'theme',
   'i18n',
   'metrics',
+  'pricing',
   'quota',
   'quotaSidebar',
   'activityView',
@@ -324,6 +325,7 @@ export function createBundleController({
       theme: true,
       i18n: true,
       metrics: Boolean(hasSqlite),
+      pricing: true,
       quota: true,
       quotaSidebar: true,
       activityView: false,
@@ -413,6 +415,7 @@ export function createBundleController({
         theme: true,
         i18n: true,
         metrics: true,
+        pricing: true,
         quota: true,
         quotaSidebar: true,
         activityView: false,
@@ -436,6 +439,7 @@ export function createBundleController({
     const hasMetricsFiles =
       fs.existsSync(path.join(RUNTIME_DIR, '50-telemetry-ui.js')) &&
       fs.existsSync(path.join(CORE_DIR, 'daemon', 'sqlite-metrics.mjs'));
+    const hasPricingFiles = fs.existsSync(path.join(CORE_DIR, 'daemon', 'pricing.mjs'));
     const hasQuotaFiles = fs.existsSync(path.join(RUNTIME_DIR, '55-quota-ui.js'));
     const hasActivityViewFiles = fs.existsSync(path.join(RUNTIME_DIR, '65-activity-view.js'));
     const hasUsageAnalyticsFiles =
@@ -449,6 +453,7 @@ export function createBundleController({
     const hasGuardsFile = fs.existsSync(path.join(RUNTIME_DIR, '10-guards.js'));
     if (!hasThemeFiles) modules.theme = false;
     if (!hasI18nFiles) modules.i18n = false;
+    if (!hasPricingFiles) modules.pricing = false;
     if (!hasSqlite || !hasMetricsFiles) {
       modules.metrics = false;
       modules.sshRemote = false;

@@ -520,9 +520,12 @@
             cacheSession: '会话累计',
             cacheStep: '单步',
             secPricing: '模型价格与费用',
-            secPricingHint: '关联配额、分析与状态栏',
+            secPricingHintOn: '状态栏、每轮、侧边栏与分析页',
+            secPricingHintOff: '开启后展示费用统计与相关设置',
+            modPricing: '开启费用统计与模型定价',
+            modPricingDesc: '在底部状态栏、每轮明细、侧边栏 24h/7d 及用量分析面板中估算费用；关闭后所有界面隐藏费用组件',
             currencyLbl: '费用显示币种',
-            currencyDesc: '统一用于底部状态栏、每轮明细、侧边栏 24h/7d 汇总及用量分析面板的费用展示',
+            currencyDesc: '选择所有费用统计面板中显示的币种',
             currencyUsd: 'USD ($)',
             currencyCny: 'CNY (¥)',
             exchangeRateLbl: '美元兑人民币汇率',
@@ -667,9 +670,12 @@
           cacheSession: 'Session',
           cacheStep: 'Step',
           secPricing: 'Model Pricing & Cost',
-          secPricingHint: 'Shared by analytics, quota & status bar',
+          secPricingHintOn: 'Status bar, turns, sidebar & analytics',
+          secPricingHintOff: 'Enable to show cost stats & pricing options',
+          modPricing: 'Cost Tracking & Model Pricing',
+          modPricingDesc: 'Estimate costs across the status bar, turn badges, sidebar 24h/7d, and Usage & Analytics; turn off to hide all cost UI',
           currencyLbl: 'Display Currency',
-          currencyDesc: 'Used across the status bar, per-turn stats, sidebar 24h/7d totals, and Usage & Analytics',
+          currencyDesc: 'Choose the display currency used across all cost views',
           currencyUsd: 'USD ($)',
           currencyCny: 'CNY (¥)',
           exchangeRateLbl: 'USD to CNY Rate',
@@ -1108,7 +1114,12 @@
         const res = await callDaemonBinding('__agUpdateSettings', { patch });
         if (!disposed && res) {
           applyRemoteState(res, true);
-          if ((patch.pricingCurrency || patch.pricingExchangeRate) && typeof CustomEvent === 'function') {
+          if (
+            (patch.pricingCurrency ||
+              patch.pricingExchangeRate ||
+              (patch.modules && typeof patch.modules.pricing === 'boolean')) &&
+            typeof CustomEvent === 'function'
+          ) {
             document.dispatchEvent(new CustomEvent('ag-pricing-updated'));
           }
         }
@@ -1900,6 +1911,7 @@
         const cfg = uiState.config;
         const mods = cfg.modules || {};
         const metricsOn = mods.metrics !== false;
+        const pricingOn = mods.pricing !== false;
         const quotaOn = mods.quota !== false;
         const analyticsOn = Boolean(mods.usageAnalytics);
         const curQuotaStyle = ['segments', 'bar', 'rings', 'gauge', 'dots', 'compact'].includes(cfg.quotaStyle)
@@ -2432,10 +2444,10 @@
               ? fxSummary + ' · ' + s.pricingErrPrefix + fxStatus.lastError
               : fxSummary;
             const rateRowHtml = isCny
-              ? '<div class="ag-s-row"><div class="ag-s-row-main">' +
-                '<div class="ag-s-row-info"><div class="ag-s-row-label">' +
+              ? '<div class="ag-s-subitem"><div class="ag-s-row-main">' +
+                '<div class="ag-s-row-info"><div class="ag-s-sub-label">' +
                 escHtml(s.exchangeRateLbl) +
-                '</div><div class="ag-s-row-desc">' +
+                '</div><div class="ag-s-sub-desc">' +
                 escHtml(fxDescText) +
                 '</div></div>' +
                 '<button type="button" id="ag-s-refresh-fx" class="ag-s-btn-secondary"' +
@@ -2457,14 +2469,29 @@
               escHtml(s.secPricing) +
               '</span>' +
               '<span class="ag-s-section-hint">' +
-              escHtml(s.secPricingHint) +
+              escHtml(pricingOn ? s.secPricingHintOn : s.secPricingHintOff) +
               '</span>' +
               '</div>' +
               '<div class="ag-s-card">' +
               '<div class="ag-s-row"><div class="ag-s-row-main">' +
-              '<div class="ag-s-row-info"><div class="ag-s-row-label">' +
+              '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-pricing">' +
+              escHtml(s.modPricing) +
+              '</label><div class="ag-s-row-desc">' +
+              escHtml(s.modPricingDesc) +
+              '</div></div>' +
+              '<input id="ag-s-sw-pricing" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-mod="pricing" aria-label="' +
+              escHtml(s.modPricing) +
+              '" ' +
+              (pricingOn ? 'checked' : '') +
+              ' />' +
+              '</div>' +
+              '<div class="ag-s-sublist"' +
+              (pricingOn ? '' : ' hidden') +
+              '><div class="ag-s-sublist-rail">' +
+              '<div class="ag-s-subitem"><div class="ag-s-row-main">' +
+              '<div class="ag-s-row-info"><div class="ag-s-sub-label">' +
               escHtml(s.currencyLbl) +
-              '</div><div class="ag-s-row-desc">' +
+              '</div><div class="ag-s-sub-desc">' +
               escHtml(s.currencyDesc) +
               '</div></div>' +
               '<div class="ag-s-seg" role="group" aria-label="' +
@@ -2483,10 +2510,10 @@
               '</div>' +
               '</div></div>' +
               rateRowHtml +
-              '<div class="ag-s-row"><div class="ag-s-row-main">' +
-              '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-pricing-auto">' +
+              '<div class="ag-s-subitem"><div class="ag-s-row-main">' +
+              '<div class="ag-s-row-info"><label class="ag-s-sub-label" for="ag-s-sw-pricing-auto" style="cursor:pointer">' +
               escHtml(s.autoRefreshPricesLbl) +
-              '</label><div class="ag-s-row-desc">' +
+              '</label><div class="ag-s-sub-desc">' +
               escHtml(s.autoRefreshPricesDesc) +
               '</div></div>' +
               '<input id="ag-s-sw-pricing-auto" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-cfg="pricingAutoRefresh" aria-label="' +
@@ -2495,10 +2522,10 @@
               (autoRefreshOn ? 'checked' : '') +
               ' />' +
               '</div></div>' +
-              '<div class="ag-s-row"><div class="ag-s-row-main">' +
-              '<div class="ag-s-row-info"><div class="ag-s-row-label">' +
+              '<div class="ag-s-subitem"><div class="ag-s-row-main">' +
+              '<div class="ag-s-row-info"><div class="ag-s-sub-label">' +
               escHtml(s.openrouterPricesLbl) +
-              '</div><div class="ag-s-row-desc">' +
+              '</div><div class="ag-s-sub-desc">' +
               escHtml(priceDescText) +
               '</div></div>' +
               '<button type="button" id="ag-s-refresh-prices" class="ag-s-btn-secondary"' +
@@ -2512,6 +2539,8 @@
               '</span>' +
               '</button>' +
               '</div></div>' +
+              '</div></div>' +
+              '</div>' +
               '</div>' +
               '</div>'
             );

@@ -1347,11 +1347,171 @@ test('68-usage-analytics renders Est. Cost KPI, Cost trend, Cost donut mode, and
   assert.equal((docListeners.get('ag-pricing-updated') || []).length, 0);
 });
 
-test('75-settings-ui places Model Pricing & Cost right below Group 2 (Quota & Usage Analytics)', () => {
+test('75-settings-ui places Model Pricing & Cost right below Group 2 with master switch and sublist', () => {
   const src = fs.readFileSync(path.join(ROOT_DIR, 'core/runtime/75-settings-ui.js'), 'utf8');
   const idxGroup2 = src.indexOf('// Group 2: Quota & Usage Analytics');
   const idxPricing = src.indexOf('// Model Pricing & Cost');
   const idxGroup3 = src.indexOf('// Group 3: Live Status & Telemetry');
   assert.ok(idxGroup2 > 0 && idxPricing > idxGroup2 && idxGroup3 > idxPricing);
   assert.ok(src.includes("cfg.telemetryLayout === 'dock' ? ' hidden' : ''"));
+  assert.ok(src.includes('id="ag-s-sw-pricing"'));
+  assert.ok(src.includes('data-bind-mod="pricing"'));
+  assert.ok(src.includes("pricingOn ? '' : ' hidden'"));
+});
+
+test('modules.pricing = false hides all cost UI in metrics, dock, tooltip, turns, sidebar summary, and Usage Analytics', async () => {
+  const base = { modules: { theme: true, metrics: true, pricing: true } };
+  const patched = sanitizeConfigPatch(base, { modules: { pricing: false } });
+  assert.equal(patched.modules.pricing, false);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-pricing-off-'));
+  try {
+    const nowMs = Date.parse('2026-11-30T08:00:00.000Z');
+    const cid = '33333333-4444-5555-6666-777777777777';
+    const dbPath = path.join(tmpDir, `${cid}.db`);
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB, error_details BLOB);
+      CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER DEFAULT 0);
+      CREATE TABLE trajectory_metadata_blob (data BLOB);
+    `);
+
+    const encVarint = (n) => {
+      const out = [];
+      let v = BigInt(n);
+      while (v >= 0x80n) {
+        out.push(Number((v & 0x7fn) | 0x80n));
+        v >>= 7n;
+      }
+      out.push(Number(v));
+      return Buffer.from(out);
+    };
+    const encFieldVarint = (field, val) => Buffer.concat([encVarint((field << 3) | 0), encVarint(val)]);
+    const encFieldBytes = (field, bufOrStr) => {
+      const buf = Buffer.isBuffer(bufOrStr) ? bufOrStr : Buffer.from(String(bufOrStr), 'utf8');
+      return Buffer.concat([encVarint((field << 3) | 2), encVarint(buf.length), buf]);
+    };
+
+    const stepMeta = encFieldBytes(1, encFieldVarint(1, Math.floor(nowMs / 1000)));
+    db.prepare('INSERT INTO trajectory_metadata_blob (data) VALUES (?)').run(
+      encFieldBytes(2, encFieldVarint(1, Math.floor(nowMs / 1000)))
+    );
+    db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, ?, ?, ?)').run(0, 14, 3, stepMeta);
+    db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, ?, ?, ?)').run(1, 15, 3, stepMeta);
+    const usageBuf = Buffer.concat([encFieldVarint(2, 100_000), encFieldVarint(3, 10_000), encFieldVarint(5, 900_000)]);
+    const chatBuf = Buffer.concat([encFieldBytes(4, usageBuf), encFieldBytes(19, 'google/gemini-4-neon')]);
+    db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)').run(
+      0,
+      Buffer.concat([encFieldBytes(1, chatBuf), encFieldBytes(2, encVarint(1))])
+    );
+    db.close();
+
+    let pricingEnabled = false;
+    const reader = createMetricsReader({
+      getDatabaseSync: () => DatabaseSync,
+      getConfig: () => ({ pricingCurrency: 'CNY', telemetryLayout: 'dock', modules: { pricing: pricingEnabled } })
+    });
+    const offMetrics = reader.parseConversationMetrics(cid, tmpDir);
+    assert.equal(offMetrics.stats.priced, false);
+    assert.equal(offMetrics.stats.costStr, '');
+    assert.ok(!offMetrics.inlineHtml.includes('本会话'));
+    assert.ok(offMetrics.inlineHtml.includes('输入 100K'));
+    assert.ok(!offMetrics.tooltipHtml.includes('ag-tt-bento-4'));
+    assert.ok(!offMetrics.tooltipHtml.includes('会话花费'));
+    assert.ok(!offMetrics.tooltipHtml.includes('累计费用拆分'));
+    assert.equal(offMetrics.turns[0].priced, false);
+    assert.ok(!offMetrics.turns[0].badgeHtml.includes('ag-turn-cost'));
+    assert.equal(reader.getUsageSummary(tmpDir, { nowMs, force: true }), null);
+
+    // Toggle back on -> cache invalidates cleanly and restores cost UI
+    pricingEnabled = true;
+    const onMetrics = reader.parseConversationMetrics(cid, tmpDir);
+    assert.equal(onMetrics.stats.priced, true);
+    assert.ok(onMetrics.inlineHtml.includes('本会话'));
+    assert.ok(onMetrics.tooltipHtml.includes('ag-tt-bento-4'));
+    assert.ok(onMetrics.turns[0].badgeHtml.includes('ag-turn-cost'));
+    assert.ok(reader.getUsageSummary(tmpDir, { nowMs, force: true }) !== null);
+
+    const uaReader = createUsageAnalyticsReader({
+      getDatabaseSync: () => DatabaseSync,
+      getConfig: () => ({ pricingCurrency: 'CNY', modules: { pricing: false } })
+    });
+    const uaOff = await uaReader.getUsageAnalytics(tmpDir, { range: 'today', nowMs });
+    assert.equal(uaOff.pricing.enabled, false);
+    assert.equal(uaOff.kpis.totalCostUsd, 0);
+    assert.equal(uaOff.kpis.pricedCalls, 0);
+    assert.equal(await uaReader.getWindowSummary(tmpDir, { nowMs, force: true }), null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // Usage Analytics UI with pricing disabled renders 5 KPIs, 8 log cols, and zero cost controls
+  const code = fs.readFileSync(path.join(ROOT_DIR, 'core/runtime/68-usage-analytics.js'), 'utf8');
+  const noopEl = () => ({
+    tagName: 'DIV',
+    nodeType: 1,
+    children: [],
+    attrs: new Map(),
+    listeners: [],
+    style: { removeProperty() {}, setProperty() {} },
+    dataset: {},
+    classList: { contains: () => false, toggle() {}, add() {}, remove() {} },
+    appendChild(c) { this.children.push(c); c.parentNode = c.parentElement = this; return c; },
+    insertBefore(c) { return this.appendChild(c); },
+    remove() {},
+    setAttribute(k, v) { this.attrs.set(k, String(v)); },
+    getAttribute(k) { return this.attrs.get(k) ?? null; },
+    removeAttribute(k) { this.attrs.delete(k); },
+    hasAttribute(k) { return this.attrs.has(k); },
+    matches: () => false,
+    closest: () => null,
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    addEventListener(type, fn) { this.listeners.push({ type, fn }); },
+    removeEventListener(type, fn) { this.listeners = this.listeners.filter((l) => l.type !== type || l.fn !== fn); }
+  });
+  const root = noopEl();
+  const sandbox = {
+    ENABLED: true,
+    IS_SWARM_PLUGIN_FRAME: false,
+    MODULES: { i18n: true, usageAnalytics: true, pricing: false },
+    window: { __ag_cleanup_fns: [] },
+    document: { createElement: () => noopEl(), addEventListener() {}, removeEventListener() {} },
+    setTimeout, clearTimeout, requestAnimationFrame: (cb) => setTimeout(cb, 0), cancelAnimationFrame: clearTimeout,
+    Date, Math, Number, String, Array, Object, Map, Set, Promise
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(code + '\nthis.__createPane = createUsageAnalyticsPane;', sandbox);
+  const pane = sandbox.__createPane({
+    root,
+    request: async () => ({
+      ok: true,
+      sqliteAvailable: true,
+      generatedAtMs: Date.now(),
+      range: '7d',
+      isHourly: false,
+      pricing: { enabled: false, currency: 'CNY', exchangeRate: 7.2 },
+      window: { dayKeys: ['2026-11-30'] },
+      kpis: { totalTok: 100, inTok: 50, outTok: 50, thinkTok: 0, respTok: 50, cacheRead: 0, cacheWrite: 0, effectiveTok: 100, calls: 1, activeChats: 1, cacheHitRate: 0, avgTps: 50, avgTtftSec: 0.5, totalCostUsd: 0 },
+      filterOptions: { models: [], projects: [], efforts: [] },
+      history: { days: [], hours: [], series: [] },
+      heatmap: { hourly: Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => ({ tok: 0, calls: 0 }))), calendar: { days: [], activeDays: 0, currentStreak: 0 } },
+      distributions: { model: [], project: [], effort: [], tokenType: [], source: [] },
+      logs: { items: [{ id: 'c1:0', chatId: '11111111-2222-3333-4444-555555555555', projectId: 'Unassigned', fallbackTitle: 'No cost', isSubagent: false, ms: Date.now(), day: '2026-11-30', step: 1, model: 'Gemini', effort: 'standard', inTok: 50, cacheRead: 0, cacheWrite: 0, outTok: 50, thinkTok: 0, respTok: 50, ctx: 50, maxCtx: 1000, ctxPct: 5, cacheHitRate: 0, ttft: 0.5, stream: 1, durSec: 1.5, tps: 50, errCode: 0, errMsg: '', priced: false, costUsd: 0 }], totalMatched: 1, totalAll: 1, errorCount: 0, slowCount: 0, page: 1, pageSize: 20, totalPages: 1 }
+    }),
+    isZhUi: () => true,
+    openChat: async () => true
+  });
+  await pane.show();
+  assert.ok(root.innerHTML.includes('ag-ua-kpi-row--5'));
+  assert.ok(root.innerHTML.includes('ag-ua-log-card--nocost'));
+  assert.ok(!root.innerHTML.includes('预估费用'));
+  assert.ok(!root.innerHTML.includes('data-ua-action="currency"'));
+  assert.ok(!root.innerHTML.includes('data-ua-action="trend-metric" data-ua-value="cost"'));
+  assert.ok(!root.innerHTML.includes('data-ua-action="donut-mode" data-ua-value="model:cost"'));
+  pane.destroy();
+
+  // 55-quota-ui suppresses usage summary when MODULES.pricing === false
+  const quotaCode = fs.readFileSync(path.join(ROOT_DIR, 'core/runtime/55-quota-ui.js'), 'utf8');
+  assert.ok(quotaCode.includes('MODULES.metrics !== false && MODULES.pricing !== false && lastUsageSummary'));
 });

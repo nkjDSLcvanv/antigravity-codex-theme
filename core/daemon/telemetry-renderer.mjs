@@ -90,6 +90,7 @@ export function buildInlineTelemetryHtml({
   totalPrompt = 0,
   totalOut = 0,
   totalTokens = 0,
+  pricingEnabled = true,
   sessionCostStr = '',
   sessionCostPriced = false
 }) {
@@ -115,19 +116,22 @@ export function buildInlineTelemetryHtml({
     const ringSvg = `<svg class="ag-dock-ring" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><circle class="ag-dock-ring-track" cx="8" cy="8" r="5.6" fill="none" stroke-width="2"/><circle class="${ringFillCls}" cx="8" cy="8" r="5.6" fill="none" stroke-width="2" stroke-dasharray="${ringCirc}" stroke-dashoffset="${ringOffset}" stroke-linecap="round" transform="rotate(-90 8 8)"/></svg>`;
 
     const costText = sessionCostStr || '—';
+    const dockCostPrefix = pricingEnabled
+      ? `<span>本会话 ${escapeHtml(costText)}</span><span class="ag-dock-sep">·</span>`
+      : '';
     return (
       `<span class="ag-dock-left">` +
       statusDotHtml +
       `<span class="ag-dock-group ag-dock-speed">${speedIcon}<span>${displayTurns} 轮 ${validCount} 步</span><span class="ag-dock-sep">·</span><span>${Math.round(displayTps)} tok/s</span></span>` +
       `<span class="ag-dock-group ag-dock-tokens">${dbIcon}<span>${fmtTokUpper(resolvedTotalTokens)} tok</span><span class="ag-dock-sep">·</span><span>缓存命中 ${cacheIntPct}%</span></span>` +
-      `<span class="ag-dock-group ag-dock-cost"><span>本会话 ${escapeHtml(costText)}</span><span class="ag-dock-sep">·</span><span>输入 ${fmtTokUpper(totalIn)}</span><span class="ag-dock-sep">·</span><span>缓存 ${fmtTokUpper(cacheCombined)}</span><span class="ag-dock-sep">·</span><span>输出 ${fmtTokUpper(totalOut)}</span></span>` +
+      `<span class="ag-dock-group ag-dock-cost">${dockCostPrefix}<span>输入 ${fmtTokUpper(totalIn)}</span><span class="ag-dock-sep">·</span><span>缓存 ${fmtTokUpper(cacheCombined)}</span><span class="ag-dock-sep">·</span><span>输出 ${fmtTokUpper(totalOut)}</span></span>` +
       `</span>` +
       `<span class="ag-dock-right">${ringSvg}${ctxRightLabel}</span>`
     );
   }
 
   const costSeg =
-    sessionCostPriced && sessionCostStr
+    pricingEnabled && sessionCostPriced && sessionCostStr
       ? `<span class="ag-sep">·</span><span class="ag-inline-cost">${escapeHtml(sessionCostStr)}</span>`
       : '';
 
@@ -200,6 +204,7 @@ export function buildMetricsTooltipHtml({
   totalOut,
   totalThink,
   totalResp,
+  pricingEnabled = true,
   lastCost = null,
   turnCost = null,
   sessionCost = null,
@@ -207,11 +212,12 @@ export function buildMetricsTooltipHtml({
   currencyCfg = null,
   pricingSource = 'fallback'
 }) {
+  const showCostUi = Boolean(pricingEnabled && sessionCost);
   const fmtMoney = (usd, priced = true) => formatCost(usd, Object.assign({}, currencyCfg || {}, { priced }));
-  const hasSessionCost = Boolean(sessionCost && sessionCost.priced);
-  const sessionCostStr = sessionCost ? fmtMoney(sessionCost.totalUsd, hasSessionCost) : '—';
-  const lastCostStr = lastCost && lastCost.priced ? fmtMoney(lastCost.totalUsd, true) : '';
-  const turnCostStr = turnCost && turnCost.priced ? fmtMoney(turnCost.totalUsd, true) : '';
+  const hasSessionCost = Boolean(showCostUi && sessionCost.priced);
+  const sessionCostStr = showCostUi ? fmtMoney(sessionCost.totalUsd, hasSessionCost) : '';
+  const lastCostStr = showCostUi && lastCost && lastCost.priced ? fmtMoney(lastCost.totalUsd, true) : '';
+  const turnCostStr = showCostUi && turnCost && turnCost.priced ? fmtMoney(turnCost.totalUsd, true) : '';
   const savedStr = hasSessionCost && sessionCost.cacheSavedUsd > 0 ? fmtMoney(sessionCost.cacheSavedUsd, true) : '';
 
   const ctxLevelClass = compactedPending
@@ -316,7 +322,7 @@ export function buildMetricsTooltipHtml({
     .join(' · ');
 
   let costBreakdownHtml = '';
-  if (sessionCost) {
+  if (showCostUi) {
     const hasCostWrite = sessionCost.cacheWriteUsd > 0;
     const costPcts = hasCostWrite
       ? computeSegPcts(
@@ -368,7 +374,7 @@ export function buildMetricsTooltipHtml({
       <span class="ag-tt-hdr-right">${liveChipHtml}<span class="ag-tt-gen-chip">Gen #${genIdx}</span></span>
     </div>
     <div class="ag-tt-wait-note" id="ag-tt-wait-note"></div>
-    <div class="ag-tt-bento ag-tt-bento-4">
+    <div class="ag-tt-bento${showCostUi ? ' ag-tt-bento-4' : ''}">
       <div class="ag-tt-bento-cell">
         <div class="ag-tt-bento-lbl">生成速度</div>
         <div class="ag-tt-bento-val-row">
@@ -389,13 +395,17 @@ export function buildMetricsTooltipHtml({
         </div>
         <div class="ag-tt-bento-sub">本步 ${lastCacheRate}%</div>
       </div>
-      <div class="ag-tt-bento-cell">
+      ${
+        showCostUi
+          ? `<div class="ag-tt-bento-cell">
         <div class="ag-tt-bento-lbl">会话花费</div>
         <div class="ag-tt-bento-val-row">
           <span class="ag-tt-bento-val">${escapeHtml(sessionCostStr)}</span>
         </div>
         <div class="ag-tt-bento-sub">${escapeHtml(costBentoSub)}</div>
-      </div>
+      </div>`
+          : ''
+      }
     </div>
     <div class="ag-tt-bar-blk ag-tt-none">
       <div class="ag-tt-bar-top">
