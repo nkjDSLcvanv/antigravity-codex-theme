@@ -202,27 +202,20 @@ export async function startDaemon() {
 
   await cdpManager.sync();
   const needsPricingServices = Boolean(
-    activeConfig.modules.pricing !== false &&
+    activeConfig.modules.pricing &&
       (activeConfig.modules.metrics || activeConfig.modules.usageAnalytics || activeConfig.modules.quotaSidebar)
   );
   if (!cliOpts.runOnce && pricingService && needsPricingServices && activeConfig.pricingAutoRefresh !== false) {
     void pricingService.refreshIfStale().then((res) => {
-      if (res && res.updated) {
-        if (typeof cdpManager.refreshAllMetrics === 'function') void cdpManager.refreshAllMetrics();
-        if (typeof cdpManager.refreshAllUsageSummaries === 'function') void cdpManager.refreshAllUsageSummaries();
+      if (res && res.updated && typeof cdpManager.refreshAllMetrics === 'function') {
+        void cdpManager.refreshAllMetrics();
       }
     });
   }
-  if (
-    !cliOpts.runOnce &&
-    fxService &&
-    needsPricingServices &&
-    (activeConfig.pricingAutoRefresh !== false || activeConfig.pricingCurrency === 'CNY')
-  ) {
+  if (!cliOpts.runOnce && fxService && needsPricingServices && activeConfig.pricingAutoRefresh !== false) {
     void fxService.refreshIfStale().then((res) => {
-      if (res && res.updated) {
-        if (typeof cdpManager.refreshAllMetrics === 'function') void cdpManager.refreshAllMetrics();
-        if (typeof cdpManager.refreshAllUsageSummaries === 'function') void cdpManager.refreshAllUsageSummaries();
+      if (res && res.updated && typeof cdpManager.refreshAllMetrics === 'function') {
+        void cdpManager.refreshAllMetrics();
       }
     });
   }

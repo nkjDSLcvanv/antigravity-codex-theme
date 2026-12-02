@@ -80,7 +80,7 @@
   cursor: pointer !important;
 }
 
-/* dsh-cost-meter style bottom dock bar */
+/* Full-width bottom dock bar */
 :is(#ag-live-metrics-pill, .ag-live-metrics-pill)[data-ag-row-mode="dock"] {
   flex: 0 0 auto !important;
   align-self: stretch !important;

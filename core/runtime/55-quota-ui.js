@@ -503,7 +503,10 @@
         fetchedAtMs: snapshotAt,
         activeModel: lastModelLabel || readCurrentModelLabel()
       });
-      let lastUsageSummary = window.__ag_last_usage_summary || null;
+      if (!MODULES.pricing) {
+        window.__ag_last_usage_summary = null;
+      }
+      let lastUsageSummary = MODULES.pricing ? window.__ag_last_usage_summary || null : null;
       let fetchTimer = null;
       let tickTimer = null;
       let obsTimer = null;
@@ -620,7 +623,7 @@
         if (MODULES.usageAnalytics && typeof window.__ag_open_usage_analytics === 'function') {
           window.__ag_open_usage_analytics();
         }
-        if (MODULES.pricing !== false && typeof window.__agRequestUsageSummary === 'function') {
+        if (MODULES.pricing && typeof window.__agRequestUsageSummary === 'function') {
           try {
             window.__agRequestUsageSummary('1');
           } catch {}
@@ -1109,7 +1112,7 @@
           }
           if (others) html += '<div class="ag-quota-sep"></div>' + others;
         }
-        if (MODULES.metrics !== false && MODULES.pricing !== false && lastUsageSummary) {
+        if ((MODULES.metrics !== false || MODULES.usageAnalytics) && MODULES.pricing && lastUsageSummary) {
           html += buildUsageSummaryHtml(lastUsageSummary, isZh);
         }
         return html;
@@ -1264,7 +1267,7 @@
       };
 
       window.__ag_render_usage_summary = (summary) => {
-        if (disposed || !SIDEBAR_ON || !summary || typeof summary !== 'object') return;
+        if (disposed || !SIDEBAR_ON || !MODULES.pricing || !summary || typeof summary !== 'object') return;
         lastUsageSummary = summary;
         window.__ag_last_usage_summary = summary;
         if (lastGroups && lastGroups.length > 0) {

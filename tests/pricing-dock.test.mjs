@@ -18,7 +18,9 @@ import {
   computeGenerationCost,
   formatCost,
   createPricingService,
-  createCostContext
+  createCostContext,
+  summarizeUsageWindow,
+  writeJsonAtomic
 } from '../core/daemon/pricing.mjs';
 import {
   DEFAULT_CNY_RATE,
@@ -654,7 +656,7 @@ test('getUsageSummary aggregates rolling 24h and 7d tokens & costs across conver
     let currency = 'USD';
     const reader = createMetricsReader({
       getDatabaseSync: () => DatabaseSync,
-      getConfig: () => ({ pricingCurrency: currency, pricingExchangeRate: 7.2 })
+      getConfig: () => ({ pricingCurrency: currency, pricingExchangeRate: 7.2, modules: { pricing: true } })
     });
 
     const usd = reader.getUsageSummary(tmpDir, { nowMs, force: true });
@@ -814,9 +816,9 @@ test('55-quota-ui renders 24h and 7d usage totals below sidebar quota pools', as
       customCss: '',
       themeVars: {},
       i18nDict: {},
-      modules: { theme: false, i18n: true, metrics: true, quota: true, quotaSidebar: true, promptSuggestions: false, deadlockHealer: false, zoomShortcuts: false },
+      modules: { theme: false, i18n: true, metrics: true, pricing: true, quota: true, quotaSidebar: true, promptSuggestions: false, deadlockHealer: false, zoomShortcuts: false },
       selectors: {},
-      userConfig: { modules: { i18n: true, quota: true, metrics: true } },
+      userConfig: { modules: { i18n: true, quota: true, metrics: true, pricing: true } },
       customJs: ''
     },
     location: { pathname: '/', href: 'http://127.0.0.1/', search: '' },
@@ -1043,7 +1045,7 @@ test('createMetricsReader uses live fxService rate and invalidates cache after F
     });
     const reader = createMetricsReader({
       getDatabaseSync: () => DatabaseSync,
-      getConfig: () => ({ pricingCurrency: 'CNY', pricingExchangeRate: 7.2, telemetryLayout: 'dock' }),
+      getConfig: () => ({ pricingCurrency: 'CNY', pricingExchangeRate: 7.2, telemetryLayout: 'dock', modules: { pricing: true } }),
       fxService
     });
 
@@ -1158,7 +1160,7 @@ test('createUsageAnalyticsReader computes USD/CNY costs, cache savings, distribu
       getDatabaseSync: () => DatabaseSync,
       pricingService,
       fxService,
-      getConfig: () => ({ pricingCurrency: 'CNY', pricingExchangeRate: 7.2 })
+      getConfig: () => ({ pricingCurrency: 'CNY', pricingExchangeRate: 7.2, modules: { pricing: true } })
     });
 
     const resToday = await reader.getUsageAnalytics(tmpDir, { range: 'today', nowMs });
@@ -1188,7 +1190,7 @@ test('createUsageAnalyticsReader computes USD/CNY costs, cache savings, distribu
     assert.equal(winSummary.d7.totalTokens, res7d.kpis.totalTok);
 
     // Shared createCostContext computes identical currency, FX rate & cost
-    const ctx = createCostContext({ pricingService, fxService, getConfig: () => ({ pricingCurrency: 'CNY' }) });
+    const ctx = createCostContext({ pricingService, fxService, getConfig: () => ({ pricingCurrency: 'CNY', modules: { pricing: true } }) });
     assert.equal(ctx.currency, 'CNY');
     assert.equal(ctx.exchangeRate, 7.5);
     const c = ctx.computeCost({ modelName: 'google/gemini-4-neon', inTok: 1_000_000, outTok: 0, cacheRead: 0, cacheWrite: 0 });
@@ -1228,7 +1230,7 @@ test('68-usage-analytics renders Est. Cost KPI, Cost trend, Cost donut mode, and
   const sandbox = {
     ENABLED: true,
     IS_SWARM_PLUGIN_FRAME: false,
-    MODULES: { i18n: true, usageAnalytics: true },
+    MODULES: { i18n: true, usageAnalytics: true, pricing: true },
     window: { __ag_cleanup_fns: [] },
     document: {
       createElement: () => noopEl(),
@@ -1265,7 +1267,7 @@ test('68-usage-analytics renders Est. Cost KPI, Cost trend, Cost donut mode, and
     generatedAtMs: Date.parse('2026-11-30T10:00:00.000Z'),
     range: '7d',
     isHourly: false,
-    pricing: { currency: 'CNY', exchangeRate: 7.2, pricingSource: 'openrouter', fxSource: 'frankfurter' },
+    pricing: { enabled: true, currency: 'CNY', exchangeRate: 7.2, pricingSource: 'openrouter', fxSource: 'frankfurter' },
     window: { dayKeys: ['2026-11-29', '2026-11-30'] },
     kpis: {
       totalTok: 1010000, inTok: 100000, outTok: 10000, thinkTok: 2000, respTok: 8000,
@@ -1512,7 +1514,110 @@ test('modules.pricing = false hides all cost UI in metrics, dock, tooltip, turns
   assert.ok(!root.innerHTML.includes('data-ua-action="donut-mode" data-ua-value="model:cost"'));
   pane.destroy();
 
-  // 55-quota-ui suppresses usage summary when MODULES.pricing === false
+  // 55-quota-ui suppresses usage summary when MODULES.pricing is false and supports analytics-only + pricing
   const quotaCode = fs.readFileSync(path.join(ROOT_DIR, 'core/runtime/55-quota-ui.js'), 'utf8');
-  assert.ok(quotaCode.includes('MODULES.metrics !== false && MODULES.pricing !== false && lastUsageSummary'));
+  assert.ok(quotaCode.includes('(MODULES.metrics !== false || MODULES.usageAnalytics) && MODULES.pricing && lastUsageSummary'));
+  assert.ok(quotaCode.includes('if (!MODULES.pricing) {\n        window.__ag_last_usage_summary = null;'));
+});
+
+test('pricing defaults are opt-in, summarizeUsageWindow aggregates windows, and writeJsonAtomic secures 0o600 cache', () => {
+  const defaultCfg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'user/config.json'), 'utf8'));
+  assert.equal(defaultCfg.telemetryLayout, 'compact');
+  assert.equal(defaultCfg.modules.pricing, false);
+
+  const offCtx = createCostContext({});
+  assert.equal(offCtx.enabled, false);
+  assert.equal(offCtx.computeCost({ modelName: 'google/gemini-4-neon', inTok: 1_000_000 }).priced, false);
+
+  const onCtx = createCostContext({ getConfig: () => ({ pricingCurrency: 'USD', modules: { pricing: true } }) });
+  const nowMs = Date.parse('2026-12-02T12:00:00.000Z');
+  const win = summarizeUsageWindow(
+    [
+      { ms: nowMs - 3600_000, modelName: 'google/gemini-4-neon', inTok: 100_000, outTok: 10_000, cacheRead: 900_000, cacheWrite: 0 },
+      { ms: nowMs - 3 * 86400_000, modelName: 'google/gemini-4-neon', inTok: 200_000, outTok: 20_000, cacheRead: 800_000, cacheWrite: 0 },
+      { ms: nowMs - 10 * 86400_000, modelName: 'google/gemini-4-neon', inTok: 500_000, outTok: 0, cacheRead: 0, cacheWrite: 0 }
+    ],
+    onCtx,
+    { nowMs }
+  );
+  assert.equal(win.h24.calls, 1);
+  assert.equal(win.h24.costStr, '$0.58');
+  assert.equal(win.d7.calls, 2);
+  assert.equal(win.d7.costStr, '$1.6');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-atomic-'));
+  try {
+    const target = path.join(tmpDir, 'cache.json');
+    writeJsonAtomic(target, { ok: true });
+    assert.deepEqual(JSON.parse(fs.readFileSync(target, 'utf8')), { ok: true });
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(target).mode & 0o777, 0o600);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('68-usage-analytics shows Built-in subtitle on fallback pricing and renders sub-legend when pricing is enabled', async () => {
+  const code = fs.readFileSync(path.join(ROOT_DIR, 'core/runtime/68-usage-analytics.js'), 'utf8');
+  const noopEl = () => ({
+    tagName: 'DIV',
+    nodeType: 1,
+    children: [],
+    attrs: new Map(),
+    listeners: [],
+    style: { removeProperty() {}, setProperty() {} },
+    dataset: {},
+    classList: { contains: () => false, toggle() {}, add() {}, remove() {} },
+    appendChild(c) { this.children.push(c); c.parentNode = c.parentElement = this; return c; },
+    insertBefore(c) { return this.appendChild(c); },
+    remove() {},
+    setAttribute(k, v) { this.attrs.set(k, String(v)); },
+    getAttribute(k) { return this.attrs.get(k) ?? null; },
+    removeAttribute(k) { this.attrs.delete(k); },
+    hasAttribute(k) { return this.attrs.has(k); },
+    matches: () => false,
+    closest: () => null,
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    addEventListener(type, fn) { this.listeners.push({ type, fn }); },
+    removeEventListener(type, fn) { this.listeners = this.listeners.filter((l) => l.type !== type || l.fn !== fn); }
+  });
+  const root = noopEl();
+  const sandbox = {
+    ENABLED: true,
+    IS_SWARM_PLUGIN_FRAME: false,
+    MODULES: { i18n: true, usageAnalytics: true, pricing: true },
+    window: { __ag_cleanup_fns: [] },
+    document: { createElement: () => noopEl(), addEventListener() {}, removeEventListener() {} },
+    setTimeout, clearTimeout, requestAnimationFrame: (cb) => setTimeout(cb, 0), cancelAnimationFrame: clearTimeout,
+    Date, Math, Number, String, Array, Object, Map, Set, Promise
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(code + '\nthis.__createPane = createUsageAnalyticsPane;', sandbox);
+  const pane = sandbox.__createPane({
+    root,
+    request: async () => ({
+      ok: true,
+      sqliteAvailable: true,
+      generatedAtMs: Date.now(),
+      range: '7d',
+      isHourly: false,
+      pricing: { enabled: true, currency: 'CNY', exchangeRate: 7.2, pricingSource: 'fallback', fxSource: 'builtin' },
+      window: { dayKeys: ['2026-12-01'] },
+      kpis: { totalTok: 100, inTok: 100, outTok: 0, thinkTok: 0, respTok: 0, cacheRead: 0, cacheWrite: 0, effectiveTok: 100, calls: 1, activeChats: 1, cacheHitRate: 0, avgTps: 50, avgTtftSec: 0.5, totalCostUsd: 0.001, cacheSavedUsd: 0, pricedCalls: 1, unpricedCalls: 0 },
+      filterOptions: { models: [], projects: [], efforts: [] },
+      history: { days: [{ date: '2026-12-01', detail: { inTok: 100, cacheRead: 0, cacheWrite: 0, outTok: 0, calls: 1, costUsd: 0.001, cacheSavedUsd: 0 } }], hours: [], series: [] },
+      heatmap: { hourly: Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => ({ tok: 0, calls: 0 }))), calendar: { days: [], activeDays: 0, currentStreak: 0 } },
+      distributions: { model: [], project: [], effort: [], tokenType: [], source: [] },
+      logs: { items: [], totalMatched: 0, totalAll: 0, errorCount: 0, slowCount: 0, page: 1, pageSize: 20, totalPages: 1 }
+    }),
+    isZhUi: () => true,
+    openChat: async () => true
+  });
+  await pane.show();
+  assert.ok(root.innerHTML.includes('CNY · 内置价目'));
+  assert.ok(root.innerHTML.includes('ag-ua-ch-legend--sub'));
+  assert.ok(root.innerHTML.includes('ag-ua-ch--has-sub'));
+  pane.destroy();
 });

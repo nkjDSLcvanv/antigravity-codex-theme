@@ -210,6 +210,7 @@ async function runInstall() {
 
     fs.mkdirSync(targetUser, { recursive: true });
     for (const item of fs.readdirSync(srcUser)) {
+      if (item === 'openrouter-prices.json' || item === 'fx-rates.json') continue;
       const s = path.join(srcUser, item);
       const d = path.join(targetUser, item);
       if (syncUser || !fs.existsSync(d)) {
@@ -306,7 +307,7 @@ async function runInstall() {
   if (!fs.existsSync(path.join(targetCore, 'daemon', 'pricing.mjs'))) {
     currentCfg.modules.pricing = false;
   } else if (typeof currentCfg.modules.pricing !== 'boolean') {
-    currentCfg.modules.pricing = true;
+    currentCfg.modules.pricing = false;
   }
   if (!fs.existsSync(path.join(targetCore, 'runtime', '55-quota-ui.js'))) {
     currentCfg.modules.quota = false;

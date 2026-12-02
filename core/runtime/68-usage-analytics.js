@@ -75,7 +75,7 @@
     const compact = (n) => num(n).toLocaleString(locale(), { notation: 'compact', maximumFractionDigits: 1 });
     const exact = (n) => num(n).toLocaleString(locale(), { maximumFractionDigits: 1 });
     const intFmt = (n) => Math.round(num(n)).toLocaleString(locale());
-    const pricingOn = () => (typeof MODULES !== 'undefined' ? MODULES.pricing !== false : true) && result?.pricing?.enabled !== false;
+    const pricingOn = () => (typeof MODULES !== 'undefined' ? Boolean(MODULES.pricing) : true) && result?.pricing?.enabled === true;
     const pricingMeta = () => {
       const p = result?.pricing || {};
       const isCny = p.currency === 'CNY';
@@ -309,11 +309,12 @@
       const callsCount = num(k.calls);
       const hasPriced = pricedCount > 0 || callsCount === 0;
       const savedUsd = num(k.cacheSavedUsd);
+      const pricingSrcLabel = result?.pricing?.pricingSource === 'openrouter' ? 'OpenRouter' : t('Built-in', '内置价目');
       const costSub = savedUsd > 0
         ? t('Saved ', '缓存省 ') + formatCostVal(savedUsd, true)
         : (pricedCount > 0 && num(k.unpricedCalls) > 0
           ? intFmt(pricedCount) + '/' + intFmt(callsCount) + t(' priced', ' 已定价')
-          : (pricingMeta().isCny ? 'CNY · OpenRouter' : 'USD · OpenRouter'));
+          : ((pricingMeta().isCny ? 'CNY · ' : 'USD · ') + pricingSrcLabel));
       return '<section class="ag-ua-kpi-row' + (showCost ? '' : ' ag-ua-kpi-row--5') + ' ag-ua-num">' +
         '<div class="ag-ua-card ag-ua-kpi-card"><div class="ag-ua-kpi-hd"><span>' + t('Total tokens', '总 Token') + '</span>' +
           deltaHtml(k.totalTok, k.prevPeriodTotalTok) + '</div>' +

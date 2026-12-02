@@ -773,7 +773,7 @@ export function createCdpManager({
           if (
             !hasSqlite() ||
             !activeConfig.enabled ||
-            activeConfig.modules?.pricing === false ||
+            !activeConfig.modules?.pricing ||
             !(activeConfig.modules.metrics || activeConfig.modules.usageAnalytics) ||
             activeConfig.modules.quotaSidebar === false ||
             (!hasAnalyticsSummary && !hasLegacySummary)
@@ -1165,6 +1165,18 @@ export function createCdpManager({
               })();
               return;
             }
+            const replySettingsState = async (reqId, out) => {
+              if (ws.readyState !== WebSocket.OPEN) return;
+              const payloadJson = JSON.stringify(out)
+                .replace(/\u2028/g, '\\u2028')
+                .replace(/\u2029/g, '\\u2029');
+              try {
+                await send('Runtime.evaluate', {
+                  expression: `if (typeof window.__ag_on_settings_state === 'function') { window.__ag_on_settings_state(${JSON.stringify(reqId)}, ${payloadJson}); }`,
+                  returnByValue: false
+                });
+              } catch {}
+            };
             if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agRefreshOpenRouterPrices') {
               if (isSwarmIframe || !hostConfirmed) return;
               let req = {};
@@ -1187,17 +1199,7 @@ export function createCdpManager({
                     pricingStatus: res?.status || pricingService.getStatus()
                   };
                 }
-                if (ws.readyState === WebSocket.OPEN) {
-                  const payloadJson = JSON.stringify(out)
-                    .replace(/\u2028/g, '\\u2028')
-                    .replace(/\u2029/g, '\\u2029');
-                  try {
-                    await send('Runtime.evaluate', {
-                      expression: `if (typeof window.__ag_on_settings_state === 'function') { window.__ag_on_settings_state(${JSON.stringify(reqId)}, ${payloadJson}); }`,
-                      returnByValue: false
-                    });
-                  } catch {}
-                }
+                await replySettingsState(reqId, out);
               })();
               return;
             }
@@ -1223,17 +1225,7 @@ export function createCdpManager({
                     fxStatus: res?.status || fxService.getStatus()
                   };
                 }
-                if (ws.readyState === WebSocket.OPEN) {
-                  const payloadJson = JSON.stringify(out)
-                    .replace(/\u2028/g, '\\u2028')
-                    .replace(/\u2029/g, '\\u2029');
-                  try {
-                    await send('Runtime.evaluate', {
-                      expression: `if (typeof window.__ag_on_settings_state === 'function') { window.__ag_on_settings_state(${JSON.stringify(reqId)}, ${payloadJson}); }`,
-                      returnByValue: false
-                    });
-                  } catch {}
-                }
+                await replySettingsState(reqId, out);
               })();
               return;
             }
@@ -1358,7 +1350,7 @@ export function createCdpManager({
                   }
                   const patchKeys = Object.keys(patch || {});
                   const isActivityPrefsOnly = patchKeys.length === 1 && patchKeys[0] === 'activityView';
-                  const pricingEnabled = activeConfig.modules?.pricing !== false;
+                  const pricingEnabled = Boolean(activeConfig.modules?.pricing);
                   if (
                     pricingEnabled &&
                     (patch.pricingAutoRefresh === true || patch.modules?.pricing === true) &&
@@ -1373,7 +1365,7 @@ export function createCdpManager({
                   if (
                     pricingEnabled &&
                     (patch.pricingCurrency === 'CNY' || patch.pricingAutoRefresh === true || patch.modules?.pricing === true) &&
-                    (activeConfig.pricingAutoRefresh !== false || activeConfig.pricingCurrency === 'CNY') &&
+                    activeConfig.pricingAutoRefresh !== false &&
                     fxService &&
                     typeof fxService.refreshIfStale === 'function'
                   ) {

@@ -369,7 +369,7 @@
 
       const uiState = {
         config: {
-          telemetryLayout: bootUserCfg.telemetryLayout || boot.telemetryLayout || 'dock',
+          telemetryLayout: bootUserCfg.telemetryLayout || boot.telemetryLayout || 'compact',
           telemetryCacheMode: bootUserCfg.telemetryCacheMode || boot.telemetryCacheMode || 'session',
           pricingCurrency: bootUserCfg.pricingCurrency || boot.pricingCurrency || 'USD',
           pricingExchangeRate:
@@ -511,7 +511,7 @@
             addHostPlaceholder: '如 node032',
             addHostOk: '添加',
             layoutLbl: '底部状态栏样式',
-            layoutDesc: '紧凑/详细按宽度嵌入工具栏；完整模式按 dsh-cost-meter 样式常驻输入框下方，展示步数、速度、总 token、命中率、费用与上下文环',
+            layoutDesc: '紧凑/详细按宽度嵌入工具栏；完整模式常驻输入框下方，展示轮步数、速度、总 token、命中率、费用（开启费用后）与上下文环',
             layoutDock: '完整',
             layoutCompact: '紧凑',
             layoutDetailed: '详细',
@@ -661,7 +661,7 @@
           addHostPlaceholder: 'e.g. node032',
           addHostOk: 'Add',
           layoutLbl: 'Status Bar Style',
-          layoutDesc: 'Compact/Detailed fit inline; Full renders a dsh-cost-meter bar below the composer with steps, speed, tokens, cache, cost & context ring',
+          layoutDesc: 'Compact/Detailed fit inline; Full docks a full-width bar below the composer with turns/steps, speed, tokens, cache hit, cost (when enabled), and context ring',
           layoutDock: 'Full',
           layoutCompact: 'Compact',
           layoutDetailed: 'Detailed',
@@ -1911,7 +1911,7 @@
         const cfg = uiState.config;
         const mods = cfg.modules || {};
         const metricsOn = mods.metrics !== false;
-        const pricingOn = mods.pricing !== false;
+        const pricingOn = Boolean(mods.pricing);
         const quotaOn = mods.quota !== false;
         const analyticsOn = Boolean(mods.usageAnalytics);
         const curQuotaStyle = ['segments', 'bar', 'rings', 'gauge', 'dots', 'compact'].includes(cfg.quotaStyle)
@@ -3131,13 +3131,6 @@
         });
 
         pane.addEventListener('keydown', (ev) => {
-          const rateInp = ev.target && ev.target.closest ? ev.target.closest('#ag-s-exchange-rate') : null;
-          if (rateInp && ev.key === 'Enter') {
-            ev.preventDefault();
-            rateInp.blur();
-            return;
-          }
-
           const fTrig = ev.target && ev.target.closest ? ev.target.closest('[data-font-trigger]') : null;
           if (fTrig && ev.key === 'ArrowDown') {
             ev.preventDefault();

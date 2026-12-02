@@ -14,7 +14,6 @@ import {
 import { readRecentLsRetryInfo } from './ls-log.mjs';
 import {
   fmtTok,
-  fmtTokUpper,
   formatContextLimitLabel,
   buildInlineTelemetryHtml,
   buildMetricsTooltipHtml,
@@ -23,7 +22,8 @@ import {
 import {
   computeGenerationCost,
   formatCost,
-  createCostContext
+  createCostContext,
+  summarizeUsageWindow
 } from './pricing.mjs';
 
 export function getDbSignature(cascadeId, conversationsDir) {
@@ -709,8 +709,7 @@ export function createMetricsReader({ getDatabaseSync, getConfig, pricingService
 
     const costCtx = createCostContext({ pricingService, fxService, getConfig });
     if (!costCtx.enabled) return null;
-    const { currency: pricingCurrency, currencyCfg, pricingSource, priceSig } = costCtx;
-    const resolveGenPrice = costCtx.resolvePrice;
+    const { priceSig } = costCtx;
 
     if (
       !force &&
@@ -723,7 +722,6 @@ export function createMetricsReader({ getDatabaseSync, getConfig, pricingService
     }
 
     const cutoff7d = nowMs - 7 * 86400000;
-    const cutoff24h = nowMs - 86400000;
     let fileNames = [];
     try {
       if (!fs.existsSync(conversationsDir)) {
@@ -808,65 +806,7 @@ export function createMetricsReader({ getDatabaseSync, getConfig, pricingService
       if (!activeDbPaths.has(k)) usageFileCache.delete(k);
     }
 
-    const mkAcc = () => ({
-      calls: 0,
-      inTok: 0,
-      cacheTok: 0,
-      outTok: 0,
-      totalTokens: 0,
-      costUsd: 0,
-      pricedCount: 0
-    });
-    const h24Acc = mkAcc();
-    const d7Acc = mkAcc();
-
-    const addTo = (acc, e, cost) => {
-      acc.calls += 1;
-      acc.inTok += e.inTok;
-      acc.cacheTok += e.cacheRead + e.cacheWrite;
-      acc.outTok += e.outTok;
-      acc.totalTokens += e.inTok + e.cacheWrite + e.cacheRead + e.outTok;
-      if (cost.priced) {
-        acc.costUsd += cost.totalUsd;
-        acc.pricedCount += 1;
-      }
-    };
-
-    for (let i = 0; i < collected.length; i++) {
-      const e = collected[i];
-      if (e.tsMs < cutoff7d) continue;
-      const cost = costCtx.computeCost(e);
-      addTo(d7Acc, e, cost);
-      if (e.tsMs >= cutoff24h) {
-        addTo(h24Acc, e, cost);
-      }
-    }
-
-    const finalize = (acc) => {
-      const priced = acc.calls === 0 || acc.pricedCount > 0;
-      return {
-        calls: acc.calls,
-        inTok: acc.inTok,
-        cacheTok: acc.cacheTok,
-        outTok: acc.outTok,
-        totalTokens: acc.totalTokens,
-        totalTokensStr: fmtTokUpper(acc.totalTokens),
-        costUsd: Number(acc.costUsd.toFixed(6)),
-        costStr: formatCost(acc.costUsd, { ...currencyCfg, priced }),
-        priced
-      };
-    };
-
-    const h24 = finalize(h24Acc);
-    const d7 = finalize(d7Acc);
-    const sig = `${priceSig}|24:${h24.calls}:${h24.totalTokens}:${h24.costStr}|7d:${d7.calls}:${d7.totalTokens}:${d7.costStr}`;
-    const payload = {
-      sig,
-      currency: pricingCurrency,
-      pricingSource,
-      h24,
-      d7
-    };
+    const payload = summarizeUsageWindow(collected, costCtx, { nowMs, getTimestampMs: (e) => e.tsMs });
     lastUsageScan = { atMs: nowMs, dir: conversationsDir, sig: priceSig, payload };
     return payload;
   }

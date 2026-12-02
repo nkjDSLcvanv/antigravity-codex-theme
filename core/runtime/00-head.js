@@ -26,6 +26,7 @@
       theme: true,
       i18n: true,
       metrics: true,
+      pricing: false,
       quota: true,
       quotaSidebar: true,
       activityView: false,

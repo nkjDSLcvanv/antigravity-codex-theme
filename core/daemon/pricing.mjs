@@ -346,6 +346,24 @@ export function formatCost(usd, { currency = 'USD', exchangeRate = 7.2, priced =
   return `${symbol}${trimmed}`;
 }
 
+export function writeJsonAtomic(filePath, data) {
+  if (!filePath) return;
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    const payload = typeof data === 'string' ? data : JSON.stringify(data);
+    const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+    try {
+      fs.renameSync(tmpPath, filePath);
+    } catch {
+      fs.writeFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {}
+    }
+  } catch {}
+}
+
 export function createPricingService({
   userDir,
   fetchImpl = globalThis.fetch,
@@ -411,21 +429,7 @@ export function createPricingService({
   });
 
   const persistCache = (models, isoTs) => {
-    if (!cachePath) return;
-    try {
-      fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-      const payload = JSON.stringify({ fetchedAt: isoTs, source: 'openrouter', models });
-      const tmpPath = `${cachePath}.tmp.${process.pid}.${Date.now()}`;
-      fs.writeFileSync(tmpPath, payload, 'utf8');
-      try {
-        fs.renameSync(tmpPath, cachePath);
-      } catch {
-        fs.writeFileSync(cachePath, payload, 'utf8');
-        try {
-          fs.unlinkSync(tmpPath);
-        } catch {}
-      }
-    } catch {}
+    writeJsonAtomic(cachePath, { fetchedAt: isoTs, source: 'openrouter', models });
   };
 
   const refresh = async ({ force = false } = {}) => {
@@ -502,7 +506,7 @@ function getSharedFallbackCatalogIndex() {
 
 export function createCostContext({ pricingService = null, fxService = null, getConfig = null } = {}) {
   const cfg = (typeof getConfig === 'function' ? getConfig() : getConfig) || {};
-  const enabled = cfg.modules?.pricing !== false;
+  const enabled = Boolean(cfg.modules?.pricing);
   const currency = cfg.pricingCurrency === 'CNY' ? 'CNY' : 'USD';
   const rawRate =
     fxService && typeof fxService.getRate === 'function'
@@ -573,4 +577,72 @@ export function fmtTokUpper(n) {
   if (v < 1000) return String(Math.round(v));
   if (v >= 999500) return scaled(v / 1000000) + 'M';
   return scaled(v / 1000) + 'K';
+}
+
+export function summarizeUsageWindow(entries, costCtx, { nowMs = Date.now(), getTimestampMs = (e) => e?.tsMs ?? e?.ms ?? 0 } = {}) {
+  const cutoff7d = nowMs - 7 * 86400000;
+  const cutoff24h = nowMs - 86400000;
+  const mkAcc = () => ({
+    calls: 0,
+    inTok: 0,
+    cacheTok: 0,
+    outTok: 0,
+    totalTokens: 0,
+    costUsd: 0,
+    pricedCount: 0
+  });
+  const h24Acc = mkAcc();
+  const d7Acc = mkAcc();
+
+  const addTo = (acc, item, cost) => {
+    const inTok = item.inTok || 0;
+    const cacheTok = (item.cacheRead || 0) + (item.cacheWrite || 0);
+    const outTok = item.outTok || 0;
+    acc.calls += 1;
+    acc.inTok += inTok;
+    acc.cacheTok += cacheTok;
+    acc.outTok += outTok;
+    acc.totalTokens += inTok + cacheTok + outTok;
+    if (cost.priced) {
+      acc.costUsd += cost.totalUsd;
+      acc.pricedCount += 1;
+    }
+  };
+
+  for (let i = 0; i < entries.length; i++) {
+    const item = entries[i];
+    const ts = getTimestampMs(item);
+    if (ts < cutoff7d) continue;
+    const cost = costCtx.computeCost(item);
+    addTo(d7Acc, item, cost);
+    if (ts >= cutoff24h) {
+      addTo(h24Acc, item, cost);
+    }
+  }
+
+  const finalize = (acc) => {
+    const priced = acc.calls === 0 || acc.pricedCount > 0;
+    return {
+      calls: acc.calls,
+      inTok: acc.inTok,
+      cacheTok: acc.cacheTok,
+      outTok: acc.outTok,
+      totalTokens: acc.totalTokens,
+      totalTokensStr: fmtTokUpper(acc.totalTokens),
+      costUsd: Number(acc.costUsd.toFixed(6)),
+      costStr: formatCost(acc.costUsd, { ...costCtx.currencyCfg, priced }),
+      priced
+    };
+  };
+
+  const h24 = finalize(h24Acc);
+  const d7 = finalize(d7Acc);
+  const sig = `${costCtx.priceSig}|24:${h24.calls}:${h24.totalTokens}:${h24.costStr}|7d:${d7.calls}:${d7.totalTokens}:${d7.costStr}`;
+  return {
+    sig,
+    currency: costCtx.currency,
+    pricingSource: costCtx.pricingSource,
+    h24,
+    d7
+  };
 }

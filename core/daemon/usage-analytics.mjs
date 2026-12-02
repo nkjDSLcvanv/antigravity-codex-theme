@@ -6,8 +6,7 @@ import { setImmediate as yieldToDaemon } from 'node:timers/promises';
 import { extractStepStartMs, parseGenMetadataRow, parseProto } from './protobuf.mjs';
 import {
   createCostContext,
-  formatCost,
-  fmtTokUpper
+  summarizeUsageWindow
 } from './pricing.mjs';
 
 export const CACHE_SCHEMA_VERSION = 6;
@@ -1080,7 +1079,7 @@ export function createUsageAnalyticsReader({
     if (!DatabaseSync || !dir) return null;
     const costCtx = createCostContext({ pricingService, fxService, getConfig });
     if (!costCtx.enabled) return null;
-    const { currency, currencyCfg, pricingSource, priceSig } = costCtx;
+    const { priceSig } = costCtx;
     if (
       !force &&
       lastWindowSummary.payload &&
@@ -1091,53 +1090,16 @@ export function createUsageAnalyticsReader({
       return lastWindowSummary.payload;
     }
     const { result } = await scanDirectory(dir, nowMs);
+    const recentReqs = [];
     const cutoff7d = nowMs - 7 * 86400000;
-    const cutoff24h = nowMs - 86400000;
-    const mkAcc = () => ({ calls: 0, inTok: 0, cacheTok: 0, outTok: 0, totalTokens: 0, costUsd: 0, pricedCount: 0 });
-    const h24Acc = mkAcc();
-    const d7Acc = mkAcc();
-    const addTo = (acc, req, cost) => {
-      const inTok = req.inTok || 0;
-      const cacheTok = (req.cacheRead || 0) + (req.cacheWrite || 0);
-      const outTok = req.outTok || 0;
-      acc.calls += 1;
-      acc.inTok += inTok;
-      acc.cacheTok += cacheTok;
-      acc.outTok += outTok;
-      acc.totalTokens += inTok + cacheTok + outTok;
-      if (cost.priced) {
-        acc.costUsd += cost.totalUsd;
-        acc.pricedCount += 1;
-      }
-    };
     for (const [, entry] of result) {
       if (entry.empty || !Array.isArray(entry.requests)) continue;
       for (let i = 0; i < entry.requests.length; i++) {
         const req = entry.requests[i];
-        if (req.ms < cutoff7d) continue;
-        const cost = costCtx.computeCost(req);
-        addTo(d7Acc, req, cost);
-        if (req.ms >= cutoff24h) addTo(h24Acc, req, cost);
+        if (req.ms >= cutoff7d) recentReqs.push(req);
       }
     }
-    const finalize = (acc) => {
-      const priced = acc.calls === 0 || acc.pricedCount > 0;
-      return {
-        calls: acc.calls,
-        inTok: acc.inTok,
-        cacheTok: acc.cacheTok,
-        outTok: acc.outTok,
-        totalTokens: acc.totalTokens,
-        totalTokensStr: fmtTokUpper(acc.totalTokens),
-        costUsd: Number(acc.costUsd.toFixed(6)),
-        costStr: formatCost(acc.costUsd, { ...currencyCfg, priced }),
-        priced
-      };
-    };
-    const h24 = finalize(h24Acc);
-    const d7 = finalize(d7Acc);
-    const sig = `${priceSig}|24:${h24.calls}:${h24.totalTokens}:${h24.costStr}|7d:${d7.calls}:${d7.totalTokens}:${d7.costStr}`;
-    const payload = { sig, currency, pricingSource, h24, d7 };
+    const payload = summarizeUsageWindow(recentReqs, costCtx, { nowMs, getTimestampMs: (req) => req.ms });
     lastWindowSummary = { atMs: nowMs, dir, sig: priceSig, payload };
     return payload;
   }

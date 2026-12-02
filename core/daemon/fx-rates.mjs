@@ -1,13 +1,14 @@
 /**
  * core/daemon/fx-rates.mjs — Keyless USD->CNY Exchange Rate Sync & 24h Disk Cache
  *
- * Provider fallback chain (same architecture as antigravity-usage-monitor):
+ * Provider fallback chain:
  * 1. Primary: Frankfurter (https://api.frankfurter.dev/v1/latest?base=USD) — ECB official reference rates
  * 2. Fallback: ExchangeRate-API Open Daily (https://open.er-api.com/v6/latest/USD)
  * 3. Offline resilience: atomic disk cache (user/fx-rates.json, 24h TTL) -> built-in reference rate (7.2)
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeJsonAtomic } from './pricing.mjs';
 
 export const FRANKFURTER_USD_URL = 'https://api.frankfurter.dev/v1/latest?base=USD';
 export const ER_API_USD_URL = 'https://open.er-api.com/v6/latest/USD';
@@ -176,30 +177,16 @@ export function createFxRatesService({
   });
 
   const persistCache = (nextSource, nextRate, nextDate, isoTs, nextFetchedAtMs) => {
-    if (!cachePath) return;
-    try {
-      fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-      const payload = JSON.stringify({
-        version: 1,
-        base: 'USD',
-        source: nextSource,
-        date: nextDate,
-        fetchedAt: isoTs,
-        fetchedAtMs: nextFetchedAtMs,
-        rate: nextRate,
-        rates: { CNY: nextRate }
-      });
-      const tmpPath = `${cachePath}.tmp.${process.pid}.${Date.now()}`;
-      fs.writeFileSync(tmpPath, payload, 'utf8');
-      try {
-        fs.renameSync(tmpPath, cachePath);
-      } catch {
-        fs.writeFileSync(cachePath, payload, 'utf8');
-        try {
-          fs.unlinkSync(tmpPath);
-        } catch {}
-      }
-    } catch {}
+    writeJsonAtomic(cachePath, {
+      version: 1,
+      base: 'USD',
+      source: nextSource,
+      date: nextDate,
+      fetchedAt: isoTs,
+      fetchedAtMs: nextFetchedAtMs,
+      rate: nextRate,
+      rates: { CNY: nextRate }
+    });
   };
 
   const refresh = async ({ force = false } = {}) => {
