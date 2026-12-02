@@ -41,8 +41,14 @@ export function getDbSignature(cascadeId, conversationsDir) {
   }
 }
 
-export function createMetricsReader({ getDatabaseSync, getConfig, pricingService = null }) {
+export function createMetricsReader({ getDatabaseSync, getConfig, pricingService = null, fxService = null }) {
   const fallbackIndex = buildCatalogIndex(DEFAULT_FALLBACK_PRICES);
+  const resolveExchangeRate = (cfg) => {
+    if (fxService && typeof fxService.getRate === 'function') {
+      return fxService.getRate(cfg?.pricingExchangeRate);
+    }
+    return Number(cfg?.pricingExchangeRate) > 0 ? Number(cfg.pricingExchangeRate) : 7.2;
+  };
   const resolveGenPrice = (gen) => {
     if (!gen) return null;
     const query = { modelId: gen.modelId || '', modelName: gen.modelName || '' };
@@ -96,14 +102,15 @@ export function createMetricsReader({ getDatabaseSync, getConfig, pricingService
       cfg.telemetryLayout === 'dock' ? 'dock' : cfg.telemetryLayout === 'detailed' ? 'detailed' : 'compact';
     const telemetryCacheMode = cfg.telemetryCacheMode === 'step' ? 'step' : 'session';
     const pricingCurrency = cfg.pricingCurrency === 'CNY' ? 'CNY' : 'USD';
-    const pricingExchangeRate = Number(cfg.pricingExchangeRate) > 0 ? Number(cfg.pricingExchangeRate) : 7.2;
+    const pricingExchangeRate = resolveExchangeRate(cfg);
     const pricingVersion = pricingService && typeof pricingService.getVersion === 'function' ? pricingService.getVersion() : 0;
+    const fxVersion = fxService && typeof fxService.getVersion === 'function' ? fxService.getVersion() : 0;
     const pricingStatus = pricingService && typeof pricingService.getStatus === 'function' ? pricingService.getStatus() : null;
     const pricingSource = pricingStatus?.source || 'fallback';
     const currencyCfg = { currency: pricingCurrency, exchangeRate: pricingExchangeRate };
     const lsLogFile = extraOpts && typeof extraOpts.lsLogFile === 'string' ? extraOpts.lsLogFile : '';
     const lsSig = extraOpts && typeof extraOpts.lsSig === 'string' ? extraOpts.lsSig : '';
-    const sig = `${rawDbSig}|lim:${manualLim}:${fallbackLim}|ly:${telemetryLayout}:${telemetryCacheMode}|pr:${pricingVersion}:${pricingCurrency}:${pricingExchangeRate}${lsSig ? `|ls:${lsSig}` : ''}`;
+    const sig = `${rawDbSig}|lim:${manualLim}:${fallbackLim}|ly:${telemetryLayout}:${telemetryCacheMode}|pr:${pricingVersion}:${fxVersion}:${pricingCurrency}:${pricingExchangeRate}${lsSig ? `|ls:${lsSig}` : ''}`;
 
     const cached = metricsCache.get(dbPath);
     if (cached && cached.sig === sig) {
@@ -705,11 +712,12 @@ export function createMetricsReader({ getDatabaseSync, getConfig, pricingService
 
     const cfg = getConfig() || {};
     const pricingCurrency = cfg.pricingCurrency === 'CNY' ? 'CNY' : 'USD';
-    const pricingExchangeRate = Number(cfg.pricingExchangeRate) > 0 ? Number(cfg.pricingExchangeRate) : 7.2;
+    const pricingExchangeRate = resolveExchangeRate(cfg);
     const pricingVersion = pricingService && typeof pricingService.getVersion === 'function' ? pricingService.getVersion() : 0;
+    const fxVersion = fxService && typeof fxService.getVersion === 'function' ? fxService.getVersion() : 0;
     const pricingStatus = pricingService && typeof pricingService.getStatus === 'function' ? pricingService.getStatus() : null;
     const pricingSource = pricingStatus?.source || 'fallback';
-    const priceSig = `${pricingVersion}:${pricingCurrency}:${pricingExchangeRate}:${pricingSource}`;
+    const priceSig = `${pricingVersion}:${fxVersion}:${pricingCurrency}:${pricingExchangeRate}:${pricingSource}`;
 
     if (
       !force &&

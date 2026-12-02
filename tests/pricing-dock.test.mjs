@@ -19,6 +19,14 @@ import {
   formatCost,
   createPricingService
 } from '../core/daemon/pricing.mjs';
+import {
+  DEFAULT_CNY_RATE,
+  FRANKFURTER_USD_URL,
+  ER_API_USD_URL,
+  parseFrankfurterCnyResponse,
+  parseErApiCnyResponse,
+  createFxRatesService
+} from '../core/daemon/fx-rates.mjs';
 import { createMetricsReader } from '../core/daemon/sqlite-metrics.mjs';
 import {
   fmtTokUpper,
@@ -848,4 +856,225 @@ test('55-quota-ui renders 24h and 7d usage totals below sidebar quota pools', as
   assert.ok(quotaEl.innerHTML.includes('25M tok'));
   assert.ok(quotaEl.innerHTML.includes('¥214.2'));
   assert.ok(quotaEl.innerHTML.includes('131.1M tok'));
+});
+
+test('parseFrankfurterCnyResponse and parseErApiCnyResponse validate API payloads cleanly', () => {
+  const ff = parseFrankfurterCnyResponse({
+    amount: 1,
+    base: 'USD',
+    date: '2026-11-30',
+    rates: { CNY: 7.2456 }
+  });
+  assert.equal(ff.source, 'frankfurter');
+  assert.equal(ff.date, '2026-11-30');
+  assert.equal(ff.rate, 7.2456);
+
+  const er = parseErApiCnyResponse({
+    result: 'success',
+    time_last_update_utc: 'Mon, 30 Nov 2026 00:02:31 +0000',
+    rates: { CNY: 7.251 }
+  });
+  assert.equal(er.source, 'er-api');
+  assert.equal(er.date, '2026-11-30');
+  assert.equal(er.rate, 7.251);
+
+  assert.throws(() => parseFrankfurterCnyResponse({ rates: {} }), /Missing CNY/);
+  assert.throws(() => parseErApiCnyResponse({ result: 'error', rates: { CNY: 7.2 } }), /ExchangeRate-API error/);
+  assert.throws(() => parseErApiCnyResponse({ result: 'success', rates: { CNY: -1 } }), /Missing CNY/);
+});
+
+test('createFxRatesService syncs Frankfurter, caches to disk, falls back to ER-API, and handles offline retry backoff', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-fx-test-'));
+  try {
+    let nowMs = Date.parse('2026-11-30T06:00:00.000Z');
+    const calls = [];
+    const svc = createFxRatesService({
+      userDir: tmpDir,
+      now: () => nowMs,
+      fetchImpl: async (url) => {
+        calls.push(url);
+        if (url === FRANKFURTER_USD_URL) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ date: '2026-11-30', rates: { CNY: 7.2412 } })
+          };
+        }
+        throw new Error('unexpected fallback call');
+      }
+    });
+
+    assert.equal(svc.getStatus().source, 'builtin');
+    assert.equal(svc.getRate(), DEFAULT_CNY_RATE);
+
+    const r1 = await svc.refreshIfStale();
+    assert.equal(r1.ok, true);
+    assert.equal(r1.updated, true);
+    assert.equal(svc.getStatus().source, 'frankfurter');
+    assert.equal(svc.getStatus().date, '2026-11-30');
+    assert.equal(svc.getRate(), 7.2412);
+    assert.deepEqual(calls, [FRANKFURTER_USD_URL]);
+
+    // Within 24h TTL: refreshIfStale skips network
+    nowMs += 60 * 60 * 1000;
+    const r2 = await svc.refreshIfStale();
+    assert.equal(r2.ok, true);
+    assert.equal(r2.skipped, true);
+    assert.equal(calls.length, 1);
+
+    // Reload from disk cache in a fresh instance
+    const reloaded = createFxRatesService({
+      userDir: tmpDir,
+      now: () => nowMs,
+      fetchImpl: async () => {
+        throw new Error('offline');
+      }
+    });
+    assert.equal(reloaded.getStatus().source, 'frankfurter');
+    assert.equal(reloaded.getRate(), 7.2412);
+
+    // Primary fails -> falls back to ExchangeRate-API
+    const fallbackCalls = [];
+    const fallbackSvc = createFxRatesService({
+      userDir: path.join(tmpDir, 'fb'),
+      now: () => nowMs,
+      fetchImpl: async (url) => {
+        fallbackCalls.push(url);
+        if (url === FRANKFURTER_USD_URL) {
+          return { ok: false, status: 503 };
+        }
+        if (url === ER_API_USD_URL) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              result: 'success',
+              time_last_update_unix: Math.floor(nowMs / 1000),
+              rates: { CNY: 7.2688 }
+            })
+          };
+        }
+        throw new Error('unexpected url');
+      }
+    });
+    const fbRes = await fallbackSvc.refresh({ force: true });
+    assert.equal(fbRes.ok, true);
+    assert.equal(fallbackSvc.getStatus().source, 'er-api');
+    assert.equal(fallbackSvc.getRate(), 7.2688);
+    assert.deepEqual(fallbackCalls, [FRANKFURTER_USD_URL, ER_API_USD_URL]);
+
+    // Both fail -> preserves rate, enforces 60s cooldown, force bypasses cooldown
+    let failCount = 0;
+    const offlineSvc = createFxRatesService({
+      userDir: path.join(tmpDir, 'offline'),
+      now: () => nowMs,
+      fetchImpl: async () => {
+        failCount++;
+        throw new Error('network down');
+      }
+    });
+    const fail1 = await offlineSvc.refreshIfStale();
+    assert.equal(fail1.ok, false);
+    assert.equal(offlineSvc.getRate(), DEFAULT_CNY_RATE);
+    assert.equal(failCount, 2);
+
+    const failSkipped = await offlineSvc.refreshIfStale();
+    assert.equal(failSkipped.skipped, true);
+    assert.equal(failCount, 2);
+
+    const failForced = await offlineSvc.refresh({ force: true });
+    assert.equal(failForced.ok, false);
+    assert.equal(failCount, 4);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('createMetricsReader uses live fxService rate and invalidates cache after FX refresh', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-fx-metrics-'));
+  try {
+    const nowMs = Date.parse('2026-11-30T08:00:00.000Z');
+    const cid = '11111111-2222-3333-4444-555555555555';
+    const dbPath = path.join(tmpDir, `${cid}.db`);
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB, error_details BLOB);
+      CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER DEFAULT 0);
+    `);
+
+    const encVarint = (n) => {
+      const out = [];
+      let v = BigInt(n);
+      while (v >= 0x80n) {
+        out.push(Number((v & 0x7fn) | 0x80n));
+        v >>= 7n;
+      }
+      out.push(Number(v));
+      return Buffer.from(out);
+    };
+    const encFieldVarint = (field, val) => Buffer.concat([encVarint((field << 3) | 0), encVarint(val)]);
+    const encFieldBytes = (field, bufOrStr) => {
+      const buf = Buffer.isBuffer(bufOrStr) ? bufOrStr : Buffer.from(String(bufOrStr), 'utf8');
+      return Buffer.concat([encVarint((field << 3) | 2), encVarint(buf.length), buf]);
+    };
+
+    const stepMeta = encFieldBytes(1, encFieldVarint(1, Math.floor(nowMs / 1000)));
+    db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, ?, ?, ?)').run(0, 14, 3, stepMeta);
+    db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, ?, ?, ?)').run(1, 15, 3, stepMeta);
+
+    // gen_metadata: 1M input tokens of google/gemini-4-neon ($3/MTok => $3.00 USD)
+    const usageBuf = Buffer.concat([encFieldVarint(2, 1_000_000), encFieldVarint(3, 0), encFieldVarint(5, 0)]);
+    const chatBuf = Buffer.concat([encFieldBytes(4, usageBuf), encFieldBytes(19, 'google/gemini-4-neon')]);
+    const genRow = Buffer.concat([encFieldBytes(1, chatBuf), encFieldBytes(2, encVarint(1))]);
+    db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)').run(0, genRow);
+    db.close();
+
+    let apiRate = 7.0;
+    const fxService = createFxRatesService({
+      userDir: path.join(tmpDir, 'fx'),
+      now: () => nowMs,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ date: '2026-11-30', rates: { CNY: apiRate } })
+      })
+    });
+    const reader = createMetricsReader({
+      getDatabaseSync: () => DatabaseSync,
+      getConfig: () => ({ pricingCurrency: 'CNY', pricingExchangeRate: 7.2, telemetryLayout: 'dock' }),
+      fxService
+    });
+
+    // Before sync: built-in 7.2 => $3 * 7.2 = ¥21.6
+    const before = reader.parseConversationMetrics(cid, tmpDir);
+    assert.equal(before.stats.costStr, '¥21.6');
+    const summaryBefore = reader.getUsageSummary(tmpDir, { nowMs, force: true });
+    assert.equal(summaryBefore.h24.costStr, '¥21.6');
+
+    // Sync FX to 7.0 => $3 * 7.0 = ¥21
+    await fxService.refresh({ force: true });
+    const after1 = reader.parseConversationMetrics(cid, tmpDir);
+    assert.equal(after1.stats.costStr, '¥21');
+    const summaryAfter1 = reader.getUsageSummary(tmpDir, { nowMs });
+    assert.equal(summaryAfter1.h24.costStr, '¥21');
+
+    // Refresh FX to 7.5 => $3 * 7.5 = ¥22.5
+    apiRate = 7.5;
+    await fxService.refresh({ force: true });
+    const after2 = reader.parseConversationMetrics(cid, tmpDir);
+    assert.equal(after2.stats.costStr, '¥22.5');
+    const summaryAfter2 = reader.getUsageSummary(tmpDir, { nowMs });
+    assert.equal(summaryAfter2.h24.costStr, '¥22.5');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('75-settings-ui renders API FX rate status and refresh button in CNY mode', () => {
+  const src = fs.readFileSync(path.join(ROOT_DIR, 'core/runtime/75-settings-ui.js'), 'utf8');
+  assert.ok(src.includes('__agRefreshExchangeRate'));
+  assert.ok(src.includes('ag-s-refresh-fx'));
+  assert.ok(src.includes('Frankfurter (ECB)'));
+  assert.ok(src.includes('ExchangeRate-API'));
+  assert.ok(!src.includes('id="ag-s-exchange-rate"'));
 });

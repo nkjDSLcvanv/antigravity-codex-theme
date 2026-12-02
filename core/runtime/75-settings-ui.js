@@ -151,6 +151,7 @@
       let invalidHost = false;
       let refreshingModels = false;
       let refreshingPrices = false;
+      let refreshingFx = false;
       let refreshingAll = false;
       let activeDlg = null;
       let activeSidebar = null;
@@ -395,6 +396,18 @@
             refreshing: false,
             lastError: ''
           },
+        fxStatus:
+          (window.__ag_settings_fx_cache && Object.assign({}, window.__ag_settings_fx_cache)) || {
+            source: 'builtin',
+            rate:
+              Number(bootUserCfg.pricingExchangeRate || boot.pricingExchangeRate) > 0
+                ? Number(bootUserCfg.pricingExchangeRate || boot.pricingExchangeRate)
+                : 7.2,
+            date: '',
+            fetchedAt: '',
+            refreshing: false,
+            lastError: ''
+          },
         agyStatus: (window.__ag_settings_agy_cache && Object.assign({}, window.__ag_settings_agy_cache)) || {
           available: true,
           running: false,
@@ -512,9 +525,13 @@
             currencyUsd: 'USD ($)',
             currencyCny: 'CNY (¥)',
             exchangeRateLbl: '美元兑人民币汇率',
-            exchangeRateDesc: '用于将 OpenRouter 美元单价折算为人民币金额显示（默认 7.2）',
-            autoRefreshPricesLbl: '启动时自动更新 OpenRouter 价格',
-            autoRefreshPricesDesc: '每 6 小时自动从 openrouter.ai 拉取最新模型单价并缓存至本地',
+            exchangeRateBtn: '刷新汇率',
+            exchangeRateRefreshing: '刷新中…',
+            fxSourceBuiltin: '使用内置参考汇率',
+            fxSourceFrankfurter: 'Frankfurter (ECB)',
+            fxSourceErApi: 'ExchangeRate-API',
+            autoRefreshPricesLbl: '启动时自动更新价格与汇率',
+            autoRefreshPricesDesc: '每 6 小时自动从 openrouter.ai 同步模型单价，每 24 小时同步美元兑人民币汇率',
             openrouterPricesLbl: 'OpenRouter 模型价目',
             openrouterPricesBtn: '刷新价格',
             openrouterPricesRefreshing: '刷新中…',
@@ -654,9 +671,13 @@
           currencyUsd: 'USD ($)',
           currencyCny: 'CNY (¥)',
           exchangeRateLbl: 'USD to CNY Rate',
-          exchangeRateDesc: 'Exchange rate used when converting OpenRouter USD pricing to CNY (default 7.2)',
-          autoRefreshPricesLbl: 'Auto-update OpenRouter Prices',
-          autoRefreshPricesDesc: 'Automatically refresh model pricing from openrouter.ai every 6 hours',
+          exchangeRateBtn: 'Refresh Rate',
+          exchangeRateRefreshing: 'Refreshing…',
+          fxSourceBuiltin: 'Using built-in reference rate',
+          fxSourceFrankfurter: 'Frankfurter (ECB)',
+          fxSourceErApi: 'ExchangeRate-API',
+          autoRefreshPricesLbl: 'Auto-update Prices & FX Rate',
+          autoRefreshPricesDesc: 'Automatically refresh OpenRouter pricing every 6h and USD→CNY FX rate every 24h',
           openrouterPricesLbl: 'OpenRouter Price Catalog',
           openrouterPricesBtn: 'Refresh Prices',
           openrouterPricesRefreshing: 'Refreshing…',
@@ -797,6 +818,10 @@
         if (res.pricingStatus && typeof res.pricingStatus === 'object') {
           uiState.pricingStatus = Object.assign({}, uiState.pricingStatus, res.pricingStatus);
           window.__ag_settings_pricing_cache = Object.assign({}, uiState.pricingStatus);
+        }
+        if (res.fxStatus && typeof res.fxStatus === 'object') {
+          uiState.fxStatus = Object.assign({}, uiState.fxStatus, res.fxStatus);
+          window.__ag_settings_fx_cache = Object.assign({}, uiState.fxStatus);
         }
         if (res.agyStatus) {
           uiState.agyStatus = Object.assign({}, res.agyStatus);
@@ -988,6 +1013,31 @@
           window.__ag_settings_pricing_cache = Object.assign({}, uiState.pricingStatus);
         } else if (!res || !res.ok) {
           uiState.pricingStatus = Object.assign({}, uiState.pricingStatus, {
+            lastError: (res && res.error) || 'Network error'
+          });
+        }
+        if (res && res.ok) {
+          window.__ag_settings_saved_label = 'refreshed';
+          window.__ag_settings_saved_until = Date.now() + 2000;
+        }
+        renderPane();
+      }
+
+      async function refreshExchangeRateAction() {
+        if (refreshingFx) return;
+        refreshingFx = true;
+        const paneEl = document.getElementById('ag-settings-pane');
+        if (paneEl) window.__ag_settings_scroll_top = paneEl.scrollTop;
+        renderPane();
+
+        const res = await callDaemonBinding('__agRefreshExchangeRate', {}, 15000);
+        if (disposed) return;
+        refreshingFx = false;
+        if (res && res.fxStatus && typeof res.fxStatus === 'object') {
+          uiState.fxStatus = Object.assign({}, uiState.fxStatus, res.fxStatus);
+          window.__ag_settings_fx_cache = Object.assign({}, uiState.fxStatus);
+        } else if (!res || !res.ok) {
+          uiState.fxStatus = Object.assign({}, uiState.fxStatus, {
             lastError: (res && res.error) || 'Network error'
           });
         }
@@ -2554,16 +2604,49 @@
             const priceDescText = pStatus.lastError
               ? statusSummary + ' · ' + s.pricingErrPrefix + pStatus.lastError
               : statusSummary;
+            const fxStatus = uiState.fxStatus || {};
+            const fxRateNum =
+              Number(fxStatus.rate) > 0
+                ? Number(fxStatus.rate)
+                : Number(cfg.pricingExchangeRate) > 0
+                  ? Number(cfg.pricingExchangeRate)
+                  : 7.2;
+            const fxRateStr = fxRateNum.toFixed(4).replace(/(\.\d*?[1-9])0+$|\.0+$/, '$1');
+            const fxDateShort =
+              fxStatus.date ||
+              (fxStatus.fetchedAt ? String(fxStatus.fetchedAt).replace('T', ' ').slice(0, 16) : '');
+            const fxSourceLabel =
+              fxStatus.source === 'frankfurter'
+                ? s.fxSourceFrankfurter
+                : fxStatus.source === 'er-api'
+                  ? s.fxSourceErApi
+                  : s.fxSourceBuiltin;
+            const fxSummary =
+              '1 USD = ¥' +
+              fxRateStr +
+              ' · ' +
+              fxSourceLabel +
+              (fxStatus.source !== 'builtin' && fxDateShort ? ' · ' + s.pricingUpdatedAt + ' ' + fxDateShort : '');
+            const fxDescText = fxStatus.lastError
+              ? fxSummary + ' · ' + s.pricingErrPrefix + fxStatus.lastError
+              : fxSummary;
             const rateRowHtml = isCny
               ? '<div class="ag-s-row"><div class="ag-s-row-main">' +
-                '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-exchange-rate">' +
+                '<div class="ag-s-row-info"><div class="ag-s-row-label">' +
                 escHtml(s.exchangeRateLbl) +
-                '</label><div class="ag-s-row-desc">' +
-                escHtml(s.exchangeRateDesc) +
+                '</div><div class="ag-s-row-desc">' +
+                escHtml(fxDescText) +
                 '</div></div>' +
-                '<input id="ag-s-exchange-rate" class="ag-s-rate-input" type="number" step="0.01" min="0.01" max="10000" value="' +
-                escHtml(String(cfg.pricingExchangeRate || 7.2)) +
-                '" />' +
+                '<button type="button" id="ag-s-refresh-fx" class="ag-s-btn-secondary"' +
+                (refreshingFx ? ' disabled' : '') +
+                '>' +
+                '<svg class="' +
+                (refreshingFx ? 'ag-s-spin' : '') +
+                '" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.67M13.5 2.5v2.8h-2.8"/></svg>' +
+                '<span>' +
+                escHtml(refreshingFx ? s.exchangeRateRefreshing : s.exchangeRateBtn) +
+                '</span>' +
+                '</button>' +
                 '</div></div>'
               : '';
             return (
@@ -2825,16 +2908,6 @@
             }
             return;
           }
-          const rateInp = ev.target && ev.target.closest ? ev.target.closest('#ag-s-exchange-rate') : null;
-          if (rateInp) {
-            const val = Number(rateInp.value);
-            if (Number.isFinite(val) && val >= 0.01 && val <= 10000) {
-              commitPatch({ pricingExchangeRate: Number(val.toFixed(4)) });
-            } else {
-              rateInp.value = String(uiState.config.pricingExchangeRate || 7.2);
-            }
-            return;
-          }
           const sw = ev.target && ev.target.closest ? ev.target.closest('input.ag-s-switch[data-bind-mod]') : null;
           if (!sw) return;
           const mod = sw.getAttribute('data-bind-mod');
@@ -2889,6 +2962,14 @@
             ev.preventDefault();
             ev.stopPropagation();
             toggleModelMenu(trigger, ev.detail === 0);
+            return;
+          }
+
+          const refFx = ev.target && ev.target.closest ? ev.target.closest('#ag-s-refresh-fx') : null;
+          if (refFx) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            refreshExchangeRateAction();
             return;
           }
 

@@ -7,3 +7,4 @@ node_modules/
 *.pid
 *.tmp
 user/openrouter-prices.json
+user/fx-rates.json
