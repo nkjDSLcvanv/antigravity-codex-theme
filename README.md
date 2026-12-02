@@ -14,7 +14,7 @@
 </p>
 
 <p>
-  不修改安装包，通过本地 CDP 实时注入，覆盖 42 个独立模块与 183 项单元测试。<br>
+  不修改安装包，通过本地 CDP 实时注入，覆盖 44 个独立模块与 202 项单元测试。<br>
   支持 <code>--only</code> 按需安装、设置面板内一键热更新与 <code>user/</code> 个人配置热重载。
 </p>
 
@@ -43,9 +43,10 @@ https://github.com/user-attachments/assets/0d52e37f-f599-410b-8b21-d03185572e04
 | :--- | :--- | :--- |
 | **Codex 昼夜主题与自定义字体** | 纯白（`codex-pure-white`）/ 炭灰（`codex-dark`）自动随外观切换；本地扫描系统字体，支持全局或 UI / 对话 / 代码分区设置 | 默认开启 |
 | **模型额度（面板 + 侧栏）** | 展示 `5h` / `7d` 剩余额度与重置时间（周限额用完时保留暂停态 `5h`），面板底部和侧栏可分别开关，提供 **6 × 6** 样式组合；开启用量分析后单击侧栏可直接跳转 | 默认开启 |
-| **本地用量与分析** | 在设置页查看本地用量统计：按时间、模型、项目、推理强度和来源筛选，包含 Token 汇总、配额条、趋势与速度图、分时/日历热力图、分布占比和逐次请求明细 | **默认关闭**（按需开启） |
+| **本地用量与分析** | 在设置页查看本地用量统计：按时间、模型、项目、推理强度和来源筛选，包含 Token 汇总、配额条、趋势与速度图、分时/日历热力图、分布占比和逐次请求明细；开启费用统计后同步提供预估费用、缓存节省、费用趋势/占比与 `$ / ¥` 快捷切换 | **默认关闭**（按需开启） |
+| **模型价格与费用统计** | 独立总开关控制；支持同步 OpenRouter 模型价目与美元/人民币实时汇率（内置离线兜底价目与本地缓存），统一估算状态栏、每轮明细、侧栏 `24h / 7d` 汇总与用量分析页的费用；关闭时隐藏全部费用组件且零外网请求 | **默认关闭**（按需开启） |
 | **原生设置面板与热更新** | 嵌入 **设置 → Codex 主题**，按使用场景分组，关闭主开关时自动收起从属项，支持面板内打开用量分析和一键热更新 | 默认内置 |
-| **实时会话状态与用量统计** | 底部四态圆点、一/二级用量面板与每轮统计；支持宽/窄自适应换行、**分屏多对话独立统计**、旁路提问与可选 **SSH Remote** | 默认开启（SSH 可选） |
+| **实时会话状态与用量统计** | 底部四态圆点、一/二级用量面板与每轮统计；支持 `compact` / `detailed` 宽窄自适应换行、常驻底部的 `dock` 完整状态栏、**分屏多对话独立统计**、旁路提问与可选 **SSH Remote** | 默认开启（SSH / 费用可选） |
 | **中文界面与右键菜单汉化** | 内置 `2,100+` 词条，覆盖主界面、Swarm 看板和 **Electron 原生右键菜单**，原地替换文本并避免误翻项目、分组和分支名 | 默认开启 |
 | **侧栏活动视图（Activity View）** | 按 `⌥⌘U` / `Ctrl+Alt+U` 切换，将待处理、失败、未读和运行中的会话置顶，其余按日期分组，附带两行回复预览与状态筛选 | **默认关闭**（按需开启） |
 | **输入框下一句预测** | 回复结束后在空输入框显示 Ghost Text，`Tab` / `→` 补全；多窗格状态相互独立，内置 `agy models` 二级级联模型选择器 | **默认关闭**（按需开启） |
@@ -117,7 +118,7 @@ node install.mjs install --only i18n,metrics
 | `node --disable-warning=ExperimentalWarning install.mjs doctor` | 检查 Node 版本、CDP 状态、`core/manifest.json` 哈希及页面挂载状态 |
 | `node --disable-warning=ExperimentalWarning install.mjs verify [--safe-mode]` | 单次注入并校验；`--safe-mode` 跳过 `user/` 自定义脚本以便排障 |
 | `node install.mjs rollback` / `uninstall` | 回滚至上一份 `core/` 备份 / 停止服务并还原英文界面与原生样式 |
-| `npm run check` / `npm test` | 校验全部 `.mjs` 与拼接后的前端脚本语法，运行 183 项 `node:test` 单元测试 |
+| `npm run check` / `npm test` | 校验全部 `.mjs` 与拼接后的前端脚本语法，运行 202 项 `node:test` 单元测试 |
 
 </details>
 
@@ -127,7 +128,7 @@ node install.mjs install --only i18n,metrics
 
 在 Antigravity 原生设置弹窗（`内置浏览器` 下方）嵌入 **Codex 主题** 页签，修改实时写入 `user/config.json` 并热重载，关闭汉化后设置页同步切回英文：
 
-- **按使用场景分组**：分为「外观与语言」「额度与用量分析」「实时状态栏与统计」「效率增强」「版本与更新」5 组；各模块可单独开关，关闭底部状态栏会自动收起对应的 4 项子设置，字体支持折叠摘要，用量分析可在面板内直接打开。
+- **按使用场景分组**：分为「外观与语言」「额度与用量分析」「模型价格与费用」「实时状态栏与统计」「效率增强」「版本与更新」6 组；各模块可单独开关，关闭主开关（如费用统计、底部状态栏）会自动收起从属设置，字体支持折叠摘要，用量分析可在面板内直接打开。
 - **手动刷新与面板内更新**：顶部点 `↻` 可立即重载配置，底部「版本与更新」支持检查 Release 或 `main` 分支差异并一键更新，更新前自动备份 `core.prev/` 并保留 `user/`，无需重启 Antigravity。
 
 ![原生嵌入式 Codex 主题设置面板与二级模型选择器](assets/settings-panel.png)
@@ -137,7 +138,7 @@ node install.mjs install --only i18n,metrics
 采用克制的墨色配色（常规炭墨 / `≤25%` 暖金 / `≤10%` 砖红，随昼夜切换），实时显示各模型池的 `5h` / `7d` 剩余额度与重置时间，周限额用完时以置灰样式保留暂停中的 `5h` 窗口：
 
 - **6 × 6 样式组合与独立开关**：当前池支持 `分段格`（默认）、`细线`、`双环`、`仪表`、`点阵`、`紧凑`，其他池支持 `标签细线`、`纯文字`、`迷你分段`、`迷你环`、`两行`、`不显示`；侧栏与统计面板底部可分别独立开关，分屏时按各窗格模型自动匹配对应池子。
-- **自动刷新与单击跳转**：启动先出缓存并在后台拉取最新额度，窗口切回或倒计时归零自动刷新，也会复用原生「查看用量」的结果；开启「用量与分析」后，单击侧栏额度块直接打开分析页，未开启时单击手动刷新。
+- **自动刷新与单击跳转**：启动先出缓存并在后台拉取最新额度，窗口切回或倒计时归零自动刷新，也会复用原生「查看用量」的结果；开启「用量与分析」后，单击侧栏额度块直接打开分析页，未开启时单击手动刷新。开启「模型价格与费用」后，侧栏额度卡片底部还会展示全部会话近 `24h / 7d` 的费用与 Token 汇总。
 
 ![模型额度显示：6 种当前模型池、其他池自由组合与统计面板底部额度栏](assets/quota-display.png)
 
@@ -148,8 +149,17 @@ node install.mjs install --only i18n,metrics
 - **筛选与用量总览**：支持按时间范围（`今天 / 本周 / 本月 / 24H / 7D / 30D / 90D`）以及模型、项目、推理强度、来源（主对话/子代理）筛选；顶部汇总总 Token、输入/输出（含思考占比）、缓存用量与命中率（附均速和首字耗时），下方并排显示两组模型池的当前配额。
 - **趋势、热力图与分布占比**：趋势图可切换 `Token`（缓存 / 输入 / 输出堆叠）、`调用`、`命中率` 和 `速度（tok/s）`，选 `今天 / 24H` 时自动切到按小时展示；热力图提供 7×24 分时和 26 周日历两种视图（点日期可直接筛选当天）；下方的模型、项目、推理强度和 Token 构成环形图同样支持点击图例筛选。
 - **逐次请求明细**：支持按对话、模型、项目或报错关键词搜索，可按 `全部 / 仅异常 / 慢请求` 过滤，并支持页码、每页条数和跳页。点开任意一行可查看首字与流式耗时拆分、思考/回复字数、上下文占比、报错信息，或直接跳转到对应对话；本地保留 182 天记录，自动处理分叉去重与子代理归并。
+- **可选费用维度集成**：开启 **模型价格与费用** 后，顶部新增第 6 张 **预估费用** KPI 卡（展示缓存节省金额与环比）及 `$ / ¥` 币种快捷切换；趋势图与四张环形分布图均新增「费用」维度（开启费用时自动将 Token 堆叠图例移至标题下方避免切 Tab 跳动）；明细表新增费用列，展开行附带输入 / 缓存读 / 缓存写 / 输出 / 缓存节省费用拆分条。
 
 ![本地用量与分析：用量总览、趋势与速度图、活跃热力图与逐次请求明细](assets/usage-analytics.png)
+
+### 3.1 模型价格与费用统计（可选，默认关闭）
+
+在 **设置 → Codex 主题 → 模型价格与费用** 中打开「开启费用统计与模型定价」（`modules.pricing: true`）后生效；关闭时所有界面隐藏费用组件，且**不会发起任何外部价格或汇率网络请求**：
+
+- **OpenRouter 价目同步与离线兜底**：默认每 `6h` 自动拉取 `https://openrouter.ai/api/v1/models` 价格目录（支持设置页手动刷新与关闭自动同步），本地以 `0o600` 权限缓存至 `user/openrouter-prices.json`，并内置 29 个常用模型的离线参考价与长上下文阶梯定价。
+- **美元 / 人民币实时汇率**：支持 `USD ($)` 与 `CNY (¥)` 切换，每 `24h` 依次通过无密钥的 Frankfurter（ECB）与 ExchangeRate-API 同步汇率，缓存至 `user/fx-rates.json`（离线兜底 `7.2`）。
+- **全界面统一估算**：共享同一套上下文与汇率计算，覆盖底部状态栏、一/二级悬浮面板（含分模型花费与缓存节省）、每轮底部标签与悬浮卡、侧栏 `24h / 7d` 汇总及「用量与分析」页面。
 
 ### 4. 自定义本机字体（全局 / 分区）
 
@@ -164,7 +174,7 @@ node install.mjs install --only i18n,metrics
 
 在输入框底部工具栏嵌入实时指标与四态圆点，悬停预览一级面板、单击固定/展开二级详情，每轮回复左下角附带单轮统计与悬浮详情卡。
 
-- **自适应换行与分屏独立监听**：`compact`（默认）与 `detailed` 两种密度按输入框宽度在工具栏居中与底部居中虚线行间自动切换；分屏多对话时每个窗格独立监听所属 UUID 并刷新各自统计与面板。
+- **三种状态栏样式与分屏独立监听**：`compact`（默认）与 `detailed` 按输入框宽度在工具栏居中与底部居中虚线行间自动切换；新增 `dock`（完整）样式常驻输入框卡片下方，横向展示轮步数、速度、总 Token、缓存命中率、会话费用（开启费用后）、输入/缓存/输出拆分与右侧上下文进度环；分屏多对话时每个窗格独立监听所属 UUID 并刷新各自统计与面板。
 
 ![状态栏四种自适应与分屏形态](assets/telemetry-layouts.png)
 
@@ -227,12 +237,15 @@ node install.mjs install --only i18n,metrics
 - [user/config.json](user/config.json)：核心配置项。
   - `preset`：`"codex-pure-white"` 或 `"codex-dark"`
   - `themeVars`：覆盖 `--background`、`--sidebar`、`--primary`、`--ag-composer-*`、`--ag-dark-*` 等变量
-  - `telemetryLayout`：`"compact"`（默认）或 `"detailed"`（均动态换行）
+  - `telemetryLayout`：`"compact"`（默认）、`"detailed"`（动态换行）或 `"dock"`（常驻输入框底部完整栏）
   - `telemetryCacheMode`：`"session"`（会话累计）或 `"step"`（单步）
+  - `pricingCurrency`：`"USD"`（默认）或 `"CNY"`
+  - `pricingExchangeRate`：离线兜底汇率（默认 `7.2`，联网时优先使用实时同步汇率）
+  - `pricingAutoRefresh`：`true`（默认，仅在 `modules.pricing` 开启时生效，按 TTL 自动更新 OpenRouter 价目与汇率）
   - `quotaStyle`：`"segments"`（默认）| `"bar"` | `"rings"` | `"gauge"` | `"dots"` | `"compact"`
   - `quotaOtherStyle`：`"lines"`（默认）| `"text"` | `"segments"` | `"rings"` | `"rows"` | `"hidden"`
   - `fonts`：`{ mode: "global" | "split", global, ui, chat, code }`，留空跟随 Codex 主题
-  - `modules`：`theme`、`i18n`、`metrics`、`quota`、`quotaSidebar`、`activityView`、`usageAnalytics`、`sshRemote`、`promptSuggestions`、`deadlockHealer`、`zoomShortcuts`、`cdpAutoRelaunch`、`customCss`、`customJs`
+  - `modules`：`theme`、`i18n`、`metrics`、`pricing`（默认 `false`）、`quota`、`quotaSidebar`、`activityView`、`usageAnalytics`、`sshRemote`、`promptSuggestions`、`deadlockHealer`、`zoomShortcuts`、`cdpAutoRelaunch`、`customCss`、`customJs`
   - `activityView`：`{ showPriority, showPinned, showScheduled, unreadOnly }`（侧栏活动视图筛选偏好）
   - `promptSuggestionModel`（默认 `"gemini-3.8-flash-low"`）、`sshHosts`（显式主机白名单）
 - [user/i18n.override.json](user/i18n.override.json)：追加或覆盖翻译词条。
@@ -241,13 +254,14 @@ node install.mjs install --only i18n,metrics
 </details>
 
 <details>
-<summary>展开：源码模块结构（core/ 42 模块与 183 项单元测试）与本地构建</summary>
+<summary>展开：源码模块结构（core/ 44 模块与 202 项单元测试）与本地构建</summary>
 
 | 定制方向 | 对应文件 |
 | :--- | :--- |
 | 昼夜主题配色与布局 | [core/styles/00-base.css](core/styles/00-base.css)、[10-light-codex.css](core/styles/10-light-codex.css)、[20-dark-codex.css](core/styles/20-dark-codex.css) |
 | 原生设置面板与自更新 | [core/runtime/75-settings-ui.js](core/runtime/75-settings-ui.js)、[core/styles/45-settings-ui.css](core/styles/45-settings-ui.css)、[core/daemon/updater.mjs](core/daemon/updater.mjs) |
 | 状态机与用量统计面板 | [core/runtime/40-status-machine.js](core/runtime/40-status-machine.js)、[core/runtime/50-telemetry-ui.js](core/runtime/50-telemetry-ui.js)、[core/daemon/telemetry-renderer.mjs](core/daemon/telemetry-renderer.mjs)、[core/styles/30-telemetry.css](core/styles/30-telemetry.css) |
+| 模型定价与实时汇率 | [core/daemon/pricing.mjs](core/daemon/pricing.mjs)、[core/daemon/fx-rates.mjs](core/daemon/fx-rates.mjs) |
 | 模型额度显示（5h / 7d） | [core/runtime/55-quota-ui.js](core/runtime/55-quota-ui.js)、[core/styles/35-quota.css](core/styles/35-quota.css) |
 | 侧栏活动视图（Activity View） | [core/runtime/65-activity-view.js](core/runtime/65-activity-view.js)、[core/styles/38-activity-view.css](core/styles/38-activity-view.css)、[core/daemon/activity-previews.mjs](core/daemon/activity-previews.mjs) |
 | 本地用量分析 | [core/runtime/68-usage-analytics.js](core/runtime/68-usage-analytics.js)、[core/styles/42-usage-analytics.css](core/styles/42-usage-analytics.css)、[core/daemon/usage-analytics.mjs](core/daemon/usage-analytics.mjs) |
@@ -264,7 +278,7 @@ node install.mjs build-manifest && npm run check && npm test && node install.mjs
 antigravity-codex-theme/
 ├── assets/         # README 展示图
 ├── core/           # daemon/ · runtime/ · styles/ · installer/ · daemon.mjs · shared.mjs · i18n.json · manifest.json
-├── tests/          # 183 项 node:test 单元测试
+├── tests/          # 202 项 node:test 单元测试
 ├── user/           # 个人配置与热重载目录
 ├── install.mjs     # 安装、更新、重启与运维 CLI
 ├── SKILL.md        # AI Agent 操作指南
@@ -298,4 +312,4 @@ antigravity-codex-theme/
 
 `antigravity-codex-theme` brings Codex light & dark themes, custom local fonts (local font discovery for global or split UI / Chat / Code scopes), Chinese UI / Swarm Board / Electron native context menu localization (`2,100+` entries), and `5h`/`7d` model quota display (independent sidebar and panel toggles, 6×6 styles, paused `5h` display, and single-click jump to analytics) to Google Antigravity (`2.30.x` – `2.37.0+`) without modifying the application bundle.
 
-It also includes an embedded **Settings → Codex Theme** panel with live self-updates, multi-pane live session telemetry (adaptive wrapping, split-screen tracking, and optional read-only SSH Remote), plus optional **Usage & Analytics** (local usage summary, trend & `tok/s` speed charts, 7×24 / 26w heatmaps, breakdown charts, and paginated per-request logs), **Sidebar Activity View** (`Opt+Cmd+U` / `Ctrl+Alt+U`), and **Prompt Suggestions**. Built as 42 modules with 183 `node:test` unit tests (Node.js `>= 22.13.0`, macOS / Windows / Linux, MIT License).
+It also includes an embedded **Settings → Codex Theme** panel with live self-updates, multi-pane live session telemetry (adaptive wrapping, full-width `dock` status bar, split-screen tracking, and optional read-only SSH Remote), plus optional **Model Pricing & Cost Tracking** (opt-in `modules.pricing` master switch with OpenRouter pricing catalog + keyless USD/CNY FX sync, offline fallbacks, and zero outbound requests when disabled), **Usage & Analytics** (local usage summary, trend & `tok/s` speed charts, 7×24 / 26w heatmaps, breakdown charts, paginated per-request logs, and integrated cost views), **Sidebar Activity View** (`Opt+Cmd+U` / `Ctrl+Alt+U`), and **Prompt Suggestions**. Built as 44 modules with 202 `node:test` unit tests (Node.js `>= 22.13.0`, macOS / Windows / Linux, MIT License).
