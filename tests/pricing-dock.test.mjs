@@ -28,6 +28,7 @@ import {
   createFxRatesService
 } from '../core/daemon/fx-rates.mjs';
 import { createMetricsReader } from '../core/daemon/sqlite-metrics.mjs';
+import { createUsageAnalyticsReader } from '../core/daemon/usage-analytics.mjs';
 import {
   fmtTokUpper,
   buildInlineTelemetryHtml,
@@ -298,8 +299,8 @@ test('buildInlineTelemetryHtml renders dsh-cost-meter dock style and appends pri
         thinkTok: 2000,
         respTok: 8000,
         ttft: 0.8,
-        stream: 5.0,
-        totDur: 5.8
+        stream: 12.5,
+        totDur: 13.3
       }
     ],
     [1],
@@ -316,7 +317,7 @@ test('buildInlineTelemetryHtml renders dsh-cost-meter dock style and appends pri
   assert.equal(turns[0].costStr, '$0.58');
   assert.equal(turns[0].inStr, '100k');
   assert.equal(turns[0].cacheStr, '900k');
-  assert.ok(turns[0].badgeText.includes('$0.58 · 输入 100k · 缓存 900k (90.0%) · 输出 10k · 2000 tok/s'));
+  assert.ok(turns[0].badgeText.includes('$0.58 · 输入 100k · 缓存 900k (90.0%) · 输出 10k · 800 tok/s'));
   assert.ok(turns[0].badgeHtml.includes('ag-turn-cost'));
   assert.ok(turns[0].badgeHtml.includes('输入 100k'));
   assert.ok(turns[0].badgeHtml.includes('缓存 900k (90.0%)'));
@@ -327,7 +328,7 @@ test('buildInlineTelemetryHtml renders dsh-cost-meter dock style and appends pri
     streamTps: 100,
     e2eTps: 80,
     streamTpsValid: true,
-    last: { inTok: 100000, outTok: 10000, cacheWrite: 0, cacheRead: 900000, ctx: 1000000, thinkTok: 2000, respTok: 8000, ttft: 0.8, stream: 5.0, totDur: 5.8 },
+    last: { inTok: 100000, outTok: 10000, cacheWrite: 0, cacheRead: 900000, ctx: 1000000, thinkTok: 2000, respTok: 8000, ttft: 0.8, stream: 12.5, totDur: 13.3 },
     lastCacheRate: '90.0',
     ctxPct: 50,
     contextLimitTokens: 2000000,
@@ -1077,4 +1078,245 @@ test('75-settings-ui renders API FX rate status and refresh button in CNY mode',
   assert.ok(src.includes('Frankfurter (ECB)'));
   assert.ok(src.includes('ExchangeRate-API'));
   assert.ok(!src.includes('id="ag-s-exchange-rate"'));
+});
+
+test('createUsageAnalyticsReader computes USD/CNY costs, cache savings, distributions, and log cost fields', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ua-cost-'));
+  try {
+    const nowMs = Date.parse('2026-11-30T10:00:00.000Z');
+    const prevMs = nowMs - 2 * 86400000;
+    const cid = '22222222-3333-4444-5555-666666666666';
+    const dbPath = path.join(tmpDir, `${cid}.db`);
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB, error_details BLOB);
+      CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER DEFAULT 0);
+      CREATE TABLE trajectory_metadata_blob (data BLOB);
+    `);
+
+    const encVarint = (n) => {
+      const out = [];
+      let v = BigInt(n);
+      while (v >= 0x80n) {
+        out.push(Number((v & 0x7fn) | 0x80n));
+        v >>= 7n;
+      }
+      out.push(Number(v));
+      return Buffer.from(out);
+    };
+    const encFieldVarint = (field, val) => Buffer.concat([encVarint((field << 3) | 0), encVarint(val)]);
+    const encFieldBytes = (field, bufOrStr) => {
+      const buf = Buffer.isBuffer(bufOrStr) ? bufOrStr : Buffer.from(String(bufOrStr), 'utf8');
+      return Buffer.concat([encVarint((field << 3) | 2), encVarint(buf.length), buf]);
+    };
+
+    const metaNow = encFieldBytes(1, encFieldVarint(1, Math.floor(nowMs / 1000)));
+    const metaPrev = encFieldBytes(1, encFieldVarint(1, Math.floor(prevMs / 1000)));
+    db.prepare('INSERT INTO trajectory_metadata_blob (data) VALUES (?)').run(
+      encFieldBytes(2, encFieldVarint(1, Math.floor(prevMs / 1000)))
+    );
+    db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, ?, ?, ?)').run(0, 14, 3, metaPrev);
+    db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, ?, ?, ?)').run(1, 15, 3, metaPrev);
+    db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, ?, ?, ?)').run(2, 14, 3, metaNow);
+    db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, ?, ?, ?)').run(3, 15, 3, metaNow);
+
+    // gen 0 (prev day): 1M input tokens of google/gemini-4-neon ($3/MTok => $3.00)
+    const usage0 = Buffer.concat([encFieldVarint(2, 1_000_000), encFieldVarint(3, 0), encFieldVarint(5, 0)]);
+    const chat0 = Buffer.concat([encFieldBytes(4, usage0), encFieldBytes(19, 'google/gemini-4-neon')]);
+    db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)').run(
+      0,
+      Buffer.concat([encFieldBytes(1, chat0), encFieldBytes(2, encVarint(1))])
+    );
+
+    // gen 1 (today): 100k in ($0.30) + 900k cacheRead ($0.135, saved $2.565) + 10k out ($0.15) = $0.585
+    const usage1 = Buffer.concat([
+      encFieldVarint(2, 100_000),
+      encFieldVarint(3, 10_000),
+      encFieldVarint(5, 900_000)
+    ]);
+    const chat1 = Buffer.concat([encFieldBytes(4, usage1), encFieldBytes(19, 'google/gemini-4-neon')]);
+    db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)').run(
+      1,
+      Buffer.concat([encFieldBytes(1, chat1), encFieldBytes(2, encVarint(3))])
+    );
+    db.close();
+
+    const fxService = createFxRatesService({
+      userDir: path.join(tmpDir, 'fx'),
+      now: () => nowMs,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ date: '2026-11-30', rates: { CNY: 7.5 } })
+      })
+    });
+    await fxService.refresh({ force: true });
+    const pricingService = createPricingService({ userDir: path.join(tmpDir, 'pricing') });
+
+    const reader = createUsageAnalyticsReader({
+      getDatabaseSync: () => DatabaseSync,
+      pricingService,
+      fxService,
+      getConfig: () => ({ pricingCurrency: 'CNY', pricingExchangeRate: 7.2 })
+    });
+
+    const resToday = await reader.getUsageAnalytics(tmpDir, { range: 'today', nowMs });
+    assert.equal(resToday.pricing.currency, 'CNY');
+    assert.equal(resToday.pricing.exchangeRate, 7.5);
+    assert.equal(resToday.kpis.totalCostUsd, 0.585);
+    assert.equal(resToday.kpis.cacheSavedUsd, 2.565);
+    assert.equal(resToday.kpis.pricedCalls, 1);
+    assert.equal(resToday.logs.items.length, 1);
+    assert.equal(resToday.logs.items[0].priced, true);
+    assert.equal(resToday.logs.items[0].costUsd, 0.585);
+    assert.equal(resToday.distributions.model[0].costUsd, 0.585);
+    assert.equal(resToday.distributions.model[0].shareCost, 100);
+
+    const res7d = await reader.getUsageAnalytics(tmpDir, { days: 7, nowMs });
+    assert.equal(res7d.kpis.totalCostUsd, 3.585);
+    assert.equal(res7d.kpis.cacheSavedUsd, 2.565);
+    assert.equal(res7d.kpis.pricedCalls, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('68-usage-analytics renders Est. Cost KPI, Cost trend, Cost donut mode, and log cost breakdown', async () => {
+  const code = fs.readFileSync(path.join(ROOT_DIR, 'core/runtime/68-usage-analytics.js'), 'utf8');
+  const noopEl = () => ({
+    tagName: 'DIV',
+    nodeType: 1,
+    children: [],
+    attrs: new Map(),
+    listeners: [],
+    style: { removeProperty() {}, setProperty() {} },
+    dataset: {},
+    classList: { contains: () => false, toggle() {}, add() {}, remove() {} },
+    appendChild(c) { this.children.push(c); c.parentNode = c.parentElement = this; return c; },
+    insertBefore(c) { return this.appendChild(c); },
+    remove() {},
+    setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === 'id') this.id = String(v); },
+    getAttribute(k) { return k === 'id' ? this.id : this.attrs.get(k) ?? null; },
+    removeAttribute(k) { this.attrs.delete(k); },
+    hasAttribute(k) { return this.attrs.has(k); },
+    matches: () => false,
+    closest: () => null,
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    addEventListener(type, fn) { this.listeners.push({ type, fn }); },
+    removeEventListener(type, fn) { this.listeners = this.listeners.filter((l) => l.type !== type || l.fn !== fn); }
+  });
+  const root = noopEl();
+  const docListeners = new Map();
+  const sandbox = {
+    ENABLED: true,
+    IS_SWARM_PLUGIN_FRAME: false,
+    MODULES: { i18n: true, usageAnalytics: true },
+    window: { __ag_cleanup_fns: [] },
+    document: {
+      createElement: () => noopEl(),
+      addEventListener: (t, fn) => {
+        if (!docListeners.has(t)) docListeners.set(t, []);
+        docListeners.get(t).push(fn);
+      },
+      removeEventListener: (t, fn) => {
+        docListeners.set(t, (docListeners.get(t) || []).filter((f) => f !== fn));
+      }
+    },
+    CustomEvent: class CustomEvent { constructor(type) { this.type = type; } },
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: (cb) => setTimeout(cb, 0),
+    cancelAnimationFrame: clearTimeout,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Map,
+    Set,
+    Promise
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(code + '\nthis.__createPane = createUsageAnalyticsPane;', sandbox);
+
+  let reqCount = 0;
+  const payload = {
+    ok: true,
+    sqliteAvailable: true,
+    generatedAtMs: Date.parse('2026-11-30T10:00:00.000Z'),
+    range: '7d',
+    isHourly: false,
+    pricing: { currency: 'CNY', exchangeRate: 7.2, pricingSource: 'openrouter', fxSource: 'frankfurter' },
+    window: { dayKeys: ['2026-11-29', '2026-11-30'] },
+    kpis: {
+      totalTok: 1010000, inTok: 100000, outTok: 10000, thinkTok: 2000, respTok: 8000,
+      cacheRead: 900000, cacheWrite: 0, effectiveTok: 110000, calls: 1, activeChats: 1,
+      cacheHitRate: 90, avgTps: 100, avgTtftSec: 0.8,
+      totalCostUsd: 0.585, cacheSavedUsd: 2.565, pricedCalls: 1, unpricedCalls: 0, prevPeriodCostUsd: 0.5
+    },
+    filterOptions: { models: ['Gemini 4 Neon'], projects: [], efforts: ['high'] },
+    history: {
+      days: [
+        { date: '2026-11-29', detail: { inTok: 0, cacheRead: 0, cacheWrite: 0, outTok: 0, calls: 0, costUsd: 0, cacheSavedUsd: 0 } },
+        { date: '2026-11-30', detail: { inTok: 100000, cacheRead: 900000, cacheWrite: 0, outTok: 10000, calls: 1, costUsd: 0.585, cacheSavedUsd: 2.565 } }
+      ],
+      hours: [],
+      series: []
+    },
+    heatmap: { hourly: Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => ({ tok: 0, calls: 0, costUsd: 0 }))), calendar: { days: [], activeDays: 1, currentStreak: 1 } },
+    distributions: {
+      model: [{ key: 'Gemini 4 Neon', label: 'Gemini 4 Neon', totalTok: 1010000, calls: 1, costUsd: 0.585, shareTok: 100, shareCalls: 100, shareCost: 100 }],
+      project: [],
+      effort: [],
+      tokenType: [{ key: 'cacheRead', label: 'cacheRead', totalTok: 900000, calls: 0, costUsd: 0.135, shareTok: 89.1, shareCalls: 0, shareCost: 23.1 }],
+      source: []
+    },
+    logs: {
+      items: [{
+        id: 'c1:0', chatId: '11111111-2222-3333-4444-555555555555', projectId: 'Unassigned', fallbackTitle: 'Cost check',
+        isSubagent: false, ms: Date.parse('2026-11-30T10:00:00.000Z'), day: '2026-11-30', step: 1,
+        model: 'Gemini 4 Neon', fullModel: 'Gemini 4 Neon (High)', effort: 'high',
+        inTok: 100000, cacheRead: 900000, cacheWrite: 0, outTok: 10000, thinkTok: 2000, respTok: 8000,
+        ctx: 1000000, maxCtx: 1000000, ctxPct: 100, cacheHitRate: 90, ttft: 0.8, stream: 12.5, durSec: 13.3, tps: 800,
+        errCode: 0, errMsg: '', priced: true, costUsd: 0.585, inputUsd: 0.3, cacheReadUsd: 0.135, cacheWriteUsd: 0, outputUsd: 0.15, cacheSavedUsd: 2.565
+      }],
+      totalMatched: 1, totalAll: 1, errorCount: 0, slowCount: 0, page: 1, pageSize: 20, totalPages: 1
+    }
+  };
+
+  const pane = sandbox.__createPane({
+    root,
+    request: async () => { reqCount++; return payload; },
+    isZhUi: () => true,
+    openChat: async () => true
+  });
+  await pane.show();
+
+  // 0.585 * 7.2 = 4.212 -> ¥4.21; saved 2.565 * 7.2 = 18.468 -> ¥18.47
+  assert.ok(root.innerHTML.includes('预估费用'));
+  assert.ok(root.innerHTML.includes('¥4.21'));
+  assert.ok(root.innerHTML.includes('缓存省 ¥18.47'));
+  assert.ok(root.innerHTML.includes('data-ua-action="trend-metric" data-ua-value="cost"'));
+  assert.ok(root.innerHTML.includes('data-ua-action="donut-mode" data-ua-value="model:cost"'));
+
+  const clickHandler = root.listeners.find((l) => l.type === 'click').fn;
+  clickHandler({ target: { closest: () => ({ disabled: false, getAttribute: (k) => k === 'data-ua-action' ? 'trend-metric' : 'cost' }) } });
+  assert.ok(root.innerHTML.includes('data-ua-value="cost" aria-pressed="true"'));
+
+  clickHandler({ target: { closest: () => ({ disabled: false, getAttribute: (k) => k === 'data-ua-action' ? 'donut-mode' : 'model:cost' }) } });
+  assert.ok(root.innerHTML.includes('data-ua-value="model:cost" aria-pressed="true"'));
+
+  clickHandler({ target: { closest: () => ({ disabled: false, getAttribute: (k) => k === 'data-ua-action' ? 'expand-log' : 'c1:0' }) } });
+  assert.ok(root.innerHTML.includes('ag-ua-cost-strip'));
+  assert.ok(root.innerHTML.includes('缓存节省 ¥18.47'));
+
+  // ag-pricing-updated triggers refresh
+  for (const fn of docListeners.get('ag-pricing-updated') || []) fn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(reqCount, 2);
+
+  pane.destroy();
+  assert.equal((docListeners.get('ag-pricing-updated') || []).length, 0);
 });

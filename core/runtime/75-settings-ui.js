@@ -1019,6 +1019,7 @@
         if (res && res.ok) {
           window.__ag_settings_saved_label = 'refreshed';
           window.__ag_settings_saved_until = Date.now() + 2000;
+          if (typeof CustomEvent === 'function') document.dispatchEvent(new CustomEvent('ag-pricing-updated'));
         }
         renderPane();
       }
@@ -1044,6 +1045,7 @@
         if (res && res.ok) {
           window.__ag_settings_saved_label = 'refreshed';
           window.__ag_settings_saved_until = Date.now() + 2000;
+          if (typeof CustomEvent === 'function') document.dispatchEvent(new CustomEvent('ag-pricing-updated'));
         }
         renderPane();
       }
@@ -1104,6 +1106,9 @@
         const res = await callDaemonBinding('__agUpdateSettings', { patch });
         if (!disposed && res) {
           applyRemoteState(res, true);
+          if ((patch.pricingCurrency || patch.pricingExchangeRate) && typeof CustomEvent === 'function') {
+            document.dispatchEvent(new CustomEvent('ag-pricing-updated'));
+          }
         }
       }
 

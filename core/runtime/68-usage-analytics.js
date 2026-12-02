@@ -75,6 +75,34 @@
     const compact = (n) => num(n).toLocaleString(locale(), { notation: 'compact', maximumFractionDigits: 1 });
     const exact = (n) => num(n).toLocaleString(locale(), { maximumFractionDigits: 1 });
     const intFmt = (n) => Math.round(num(n)).toLocaleString(locale());
+    const pricingMeta = () => {
+      const p = result?.pricing || {};
+      const isCny = p.currency === 'CNY';
+      const rate = isCny && Number(p.exchangeRate) > 0 ? Number(p.exchangeRate) : 1;
+      return { isCny, sym: isCny ? '¥' : '$', rate };
+    };
+    const scaledCost = (usd) => Math.max(0, num(usd)) * pricingMeta().rate;
+    const formatCostVal = (usd, priced = true) => {
+      if (!priced) return '—';
+      const { sym, rate } = pricingMeta();
+      const raw = Math.max(0, num(usd)) * rate;
+      if (raw === 0) return sym + '0';
+      let dec = 2;
+      if (raw < 0.0001) dec = 6;
+      else if (raw < 0.01) dec = 4;
+      const fixed = raw.toFixed(dec);
+      return sym + (fixed.includes('.') ? fixed.replace(/(\.\d*?[1-9])0+$|\.0+$/, '$1') : fixed);
+    };
+    const formatAxisCost = (displayVal) => {
+      const { sym } = pricingMeta();
+      const v = Math.max(0, num(displayVal));
+      if (v === 0) return sym + '0';
+      let dec = 2;
+      if (v >= 100) dec = 0;
+      else if (v >= 10) dec = 1;
+      else if (v < 0.01) dec = 4;
+      return sym + v.toFixed(dec).replace(/(\.\d*?[1-9])0+$|\.0+$/, '$1');
+    };
     const D_COL = ['var(--ag-ua-d1)', 'var(--ag-ua-d2)', 'var(--ag-ua-d3)', 'var(--ag-ua-d4)', 'var(--ag-ua-d6)'];
     const TOK_COL = {
       cacheRead: 'var(--ag-ua-d1)',
@@ -261,6 +289,15 @@
       const outSubShort = thinking > 0
         ? (isZhUi() ? '含思考 ' + compact(thinking) + ' (' + thinkPct + '%)' : 'Think ' + compact(thinking) + ' (' + thinkPct + '%)')
         : (outTok > 0 ? t('Reply output only', '纯回复输出') : t('No output yet', '暂无输出'));
+      const pricedCount = num(k.pricedCalls);
+      const callsCount = num(k.calls);
+      const hasPriced = pricedCount > 0 || callsCount === 0;
+      const savedUsd = num(k.cacheSavedUsd);
+      const costSub = savedUsd > 0
+        ? t('Saved ', '缓存省 ') + formatCostVal(savedUsd, true)
+        : (pricedCount > 0 && num(k.unpricedCalls) > 0
+          ? intFmt(pricedCount) + '/' + intFmt(callsCount) + t(' priced', ' 已定价')
+          : (pricingMeta().isCny ? 'CNY · OpenRouter' : 'USD · OpenRouter'));
       return '<section class="ag-ua-kpi-row ag-ua-num">' +
         '<div class="ag-ua-card ag-ua-kpi-card"><div class="ag-ua-kpi-hd"><span>' + t('Total tokens', '总 Token') + '</span>' +
           deltaHtml(k.totalTok, k.prevPeriodTotalTok) + '</div>' +
@@ -282,6 +319,10 @@
           deltaHtml(k.cacheHitRate, k.prevPeriodCacheHitRate, true) + '</div>' +
           '<div class="ag-ua-kpi-val">' + esc(usageAnalyticsShare(hitPct)) + '</div>' +
           '<div class="ag-ua-kpi-sub">' + esc(intFmt(Math.round(num(k.avgTps)))) + ' tok/s · ' + t('TTFT ', '首字 ') + esc(exact(k.avgTtftSec)) + 's</div></div>' +
+        '<div class="ag-ua-card ag-ua-kpi-card"><div class="ag-ua-kpi-hd"><span>' + t('Est. Cost', '预估费用') + '</span>' +
+          deltaHtml(k.totalCostUsd, k.prevPeriodCostUsd) + '</div>' +
+          '<div class="ag-ua-kpi-val">' + esc(formatCostVal(k.totalCostUsd, hasPriced)) + '</div>' +
+          '<div class="ag-ua-kpi-sub">' + esc(costSub) + '</div></div>' +
         '</section>';
     }
 
@@ -341,6 +382,8 @@
             cacheRead: num(item.cacheRead),
             totalTok: num(item.totalTok),
             calls: num(item.calls),
+            costUsd: num(item.costUsd),
+            cacheSavedUsd: num(item.cacheSavedUsd),
             hit: num(item.cacheHitRate),
             tps: num(item.avgTps)
           };
@@ -361,6 +404,8 @@
           cacheRead: cacheR,
           totalTok: inp + cacheR + outT,
           calls: num(d.calls),
+          costUsd: num(d.costUsd),
+          cacheSavedUsd: num(d.cacheSavedUsd),
           hit: denom > 0 ? 100 * cacheR / denom : 0,
           tps
         };
@@ -419,26 +464,34 @@
               '</g>';
           });
         } else {
-          const vals = items.map((it) => metric === 'calls' ? it.calls : it.totalTok);
-          const ceil = niceChartCeiling(Math.max(...vals, 1), metric === 'calls' ? 'calls' : 'totalTok');
+          const isCost = metric === 'cost';
+          const isCalls = metric === 'calls';
+          const vals = items.map((it) => isCost ? scaledCost(it.costUsd) : isCalls ? it.calls : it.totalTok);
+          const maxRaw = Math.max(...vals, isCost ? 0.003 : 1);
+          const ceil = niceChartCeiling(maxRaw, isCost ? 'cost' : isCalls ? 'calls' : 'totalTok');
           const bw = Math.min(28, Math.max(3, st * (items.length <= 12 ? 0.56 : 0.72)));
           [0, ceil / 2, ceil].forEach((val) => {
             const y = padT + ch * (1 - val / ceil);
-            const lbl = val === 0 ? '0' : compact(val);
+            const lbl = isCost ? formatAxisCost(val) : (val === 0 ? '0' : compact(val));
             marks += '<line class="ag-ua-gridline" x1="' + padL + '" x2="' + (W - padR) + '" y1="' + y.toFixed(1) + '" y2="' + y.toFixed(1) + '"/>' +
               '<text class="ag-ua-tick" text-anchor="end" x="' + (padL - 7) + '" y="' + (y + 3.5).toFixed(1) + '">' + esc(lbl) + '</text>';
           });
           items.forEach((it, idx) => {
             const cx = padL + st * (idx + 0.5);
             const selected = Boolean(it.day && state.selectedDay === it.day);
-            const tip = metric === 'calls'
-              ? it.label + ' · ' + intFmt(it.calls) + t(' calls', ' 次调用')
-              : it.label + ' · ' + t('Total ', '总计 ') + compact(it.totalTok) + '\n' + t('Cache ', '缓存 ') + compact(it.cacheRead) + ' · ' + t('In ', '输入 ') + compact(it.inTok) + ' · ' + t('Out ', '输出 ') + compact(it.outTok);
+            const tip = isCost
+              ? it.label + ' · ' + formatCostVal(it.costUsd, true) + (it.cacheSavedUsd > 0 ? ' (' + t('saved ', '省 ') + formatCostVal(it.cacheSavedUsd, true) + ')' : '') +
+                '\n' + t('Total ', '总计 ') + compact(it.totalTok) + ' · ' + intFmt(it.calls) + t(' calls', ' 次调用')
+              : isCalls
+                ? it.label + ' · ' + intFmt(it.calls) + t(' calls', ' 次调用')
+                : it.label + ' · ' + t('Total ', '总计 ') + compact(it.totalTok) + (it.costUsd > 0 ? ' · ' + formatCostVal(it.costUsd, true) : '') +
+                  '\n' + t('Cache ', '缓存 ') + compact(it.cacheRead) + ' · ' + t('In ', '输入 ') + compact(it.inTok) + ' · ' + t('Out ', '输出 ') + compact(it.outTok);
             marks += '<g' + (it.day ? ' role="button" tabindex="0" data-ua-action="day" data-ua-value="' + esc(it.day) + '" aria-pressed="' + selected + '"' : ' tabindex="0"') +
               ' data-ua-tip="' + esc(tip) + '" aria-label="' + esc(tip) + '">' +
               '<rect class="ag-ua-hit" fill="transparent" x="' + (cx - st / 2).toFixed(1) + '" y="' + padT + '" width="' + st.toFixed(1) + '" height="' + ch + '"/>';
-            if (metric === 'calls') {
-              const bh = ch * it.calls / ceil;
+            if (isCost || isCalls) {
+              const v = isCost ? scaledCost(it.costUsd) : it.calls;
+              const bh = ch * v / ceil;
               if (bh > 0.4) {
                 marks += '<rect x="' + (cx - bw / 2).toFixed(1) + '" y="' + (padT + ch - bh).toFixed(1) + '" width="' + bw.toFixed(1) +
                   '" height="' + Math.max(1.5, bh).toFixed(1) + '" rx="2" fill="var(--ag-ua-acc)" opacity="0.88"/>';
@@ -483,7 +536,7 @@
             '</span><span><i style="background:var(--ag-ua-bar-cache)"></i>' + t('Cache', '缓存') + '</span></div>'
           : '') +
         '</div><div class="ag-ua-seg">' +
-        [['tok', 'Token'], ['calls', t('Calls', '调用')], ['hit', t('Hit %', '命中率')], ['tps', t('Speed', '速度')]].map(([k, lbl]) =>
+        [['tok', 'Token'], ['cost', t('Cost', '费用')], ['calls', t('Calls', '调用')], ['hit', t('Hit %', '命中率')], ['tps', t('Speed', '速度')]].map(([k, lbl]) =>
           '<button type="button" data-ua-action="trend-metric" data-ua-value="' + k + '" aria-pressed="' + (metric === k) + '">' + esc(lbl) + '</button>'
         ).join('') + '</div></div>' + svgHtml + '</div>';
     }
@@ -594,7 +647,8 @@
       const activeGroup = isSourceMode ? 'source' : groupKey;
       const items = Array.isArray(dist[activeGroup]) ? dist[activeGroup] : [];
       const useCalls = mode === 'calls';
-      const total = items.reduce((s, it) => s + num(useCalls ? it.calls : it.totalTok), 0);
+      const useCost = mode === 'cost';
+      const total = items.reduce((s, it) => s + num(useCost ? it.costUsd : useCalls ? it.calls : it.totalTok), 0);
       const colorFor = (key, idx) => {
         if (activeGroup === 'tokenType' && Object.hasOwn(TOK_COL, key)) return TOK_COL[key];
         if (key === 'Other') return 'var(--ag-ua-d6)';
@@ -602,14 +656,15 @@
       };
       let acc = 0;
       const circles = items.map((it, idx) => {
-        const pct = useCalls ? num(it.shareCalls) : num(it.shareTok);
+        const pct = useCost ? num(it.shareCost) : useCalls ? num(it.shareCalls) : num(it.shareTok);
         if (pct <= 0) return '';
         const dash = Math.max(0.6, pct - 0.8);
         const offset = -acc;
         acc += pct;
         const lbl = distItemLabel(activeGroup, it.key, it.label, store);
-        const val = useCalls ? it.calls : it.totalTok;
-        const tip = lbl + ' · ' + intFmt(val) + ' (' + usageAnalyticsShare(pct) + ')';
+        const val = useCost ? it.costUsd : useCalls ? it.calls : it.totalTok;
+        const valFmt = useCost ? formatCostVal(val, true) : intFmt(val);
+        const tip = lbl + ' · ' + valFmt + ' (' + usageAnalyticsShare(pct) + ')';
         return '<circle cx="46" cy="46" r="35" fill="none" stroke="' + colorFor(it.key, idx) + '" stroke-width="10" pathLength="100" stroke-dasharray="' +
           dash.toFixed(2) + ' 100" stroke-dashoffset="' + offset.toFixed(2) + '" transform="rotate(-90 46 46)" data-ua-tip="' + esc(tip) + '"/>';
       }).join('');
@@ -617,32 +672,35 @@
       const filterKey = filterMap[activeGroup] || '';
       const rows = items.map((it, idx) => {
         const lbl = distItemLabel(activeGroup, it.key, it.label, store);
-        const val = useCalls ? it.calls : it.totalTok;
-        const pct = useCalls ? num(it.shareCalls) : num(it.shareTok);
+        const val = useCost ? it.costUsd : useCalls ? it.calls : it.totalTok;
+        const pct = useCost ? num(it.shareCost) : useCalls ? num(it.shareCalls) : num(it.shareTok);
         const canFilter = Boolean(filterKey && it.key !== 'Other');
         const active = canFilter && state.filters[filterKey] === it.key;
-        const valText = useCalls ? intFmt(val) : compact(val);
+        const valText = useCost ? formatCostVal(val, true) : useCalls ? intFmt(val) : compact(val);
+        const titleAttr = useCost ? valText : intFmt(val);
         const inner = '<span class="ag-ua-d-l"><i class="ag-ua-d-dot" style="background:' + colorFor(it.key, idx) + '"></i>' +
           '<span class="ag-ua-ellipsis" title="' + esc(lbl) + '">' + esc(lbl) + '</span></span>' +
-          '<span class="ag-ua-d-r"><span title="' + esc(intFmt(val)) + '">' + esc(valText) + '</span><b>' + esc(usageAnalyticsShare(pct)) + '</b></span>';
+          '<span class="ag-ua-d-r"><span title="' + esc(titleAttr) + '">' + esc(valText) + '</span><b>' + esc(usageAnalyticsShare(pct)) + '</b></span>';
         if (canFilter) {
           return '<button type="button" class="ag-ua-d-row" data-ua-action="toggle-filter" data-ua-value="' + esc(filterKey + ':' + it.key) +
             '" aria-pressed="' + active + '">' + inner + '</button>';
         }
         return '<div class="ag-ua-d-row">' + inner + '</div>';
       }).join('');
-      const centerSub = isSourceMode ? t('Calls', '请求') : (useCalls ? t('Calls', '调用') : 'Token');
+      const centerSub = isSourceMode ? t('Calls', '请求') : useCost ? t('Cost', '费用') : (useCalls ? t('Calls', '调用') : 'Token');
+      const centerTotal = useCost ? formatCostVal(total, true) : compact(total);
       const altBtnLabel = groupKey === 'tokenType' ? t('Source', '来源') : t('Calls', '调用');
       return '<div class="ag-ua-card"><div class="ag-ua-ch"><div class="ag-ua-ch-l">' + iconSvg(iconName) + '<h4>' + esc(title) + '</h4></div>' +
         '<div class="ag-ua-seg">' +
         '<button type="button" data-ua-action="donut-mode" data-ua-value="' + groupKey + ':tok" aria-pressed="' + (mode === 'tok') + '">Token</button>' +
+        '<button type="button" data-ua-action="donut-mode" data-ua-value="' + groupKey + ':cost" aria-pressed="' + (mode === 'cost') + '">' + t('Cost', '费用') + '</button>' +
         '<button type="button" data-ua-action="donut-mode" data-ua-value="' + groupKey + ':calls" aria-pressed="' + (mode === 'calls') + '">' + esc(altBtnLabel) + '</button>' +
         '</div></div>' +
         (!items.length
           ? '<div class="ag-ua-empty">' + t('No data in this period.', '此周期内暂无数据。') + '</div>'
           : '<div class="ag-ua-donut-body ag-ua-num"><div class="ag-ua-donut-ring"><svg width="92" height="92" viewBox="0 0 92 92" style="display:block">' +
             '<circle cx="46" cy="46" r="35" fill="none" stroke="var(--ag-ua-sub)" stroke-width="10"/>' + circles +
-            '</svg><div class="ag-ua-donut-mid"><span>' + esc(centerSub) + '</span><strong>' + esc(compact(total)) + '</strong></div></div>' +
+            '</svg><div class="ag-ua-donut-mid"><span>' + esc(centerSub) + '</span><strong>' + esc(centerTotal) + '</strong></div></div>' +
             '<div class="ag-ua-donut-rows">' + rows + '</div></div>') +
         '</div>';
     }
@@ -652,6 +710,16 @@
       const ttftPct = dur > 0 ? Math.min(100, Math.max(0, num(item.ttft) / dur * 100)) : 100;
       const isErr = Boolean(item.errCode || item.errMsg);
       const ctxPct = Math.min(100, num(item.ctxPct));
+      const costStripHtml = item.priced
+        ? '<div class="ag-ua-cost-strip">' +
+            '<span>' + t('Cost', '费用') + ' <strong>' + esc(formatCostVal(item.costUsd, true)) + '</strong></span>' +
+            '<span>' + t('Input', '输入') + ' ' + esc(formatCostVal(item.inputUsd, true)) + '</span>' +
+            '<span>' + t('Cache read', '缓存读') + ' ' + esc(formatCostVal(item.cacheReadUsd, true)) + '</span>' +
+            (num(item.cacheWriteUsd) > 0 ? '<span>' + t('Cache write', '缓存写') + ' ' + esc(formatCostVal(item.cacheWriteUsd, true)) + '</span>' : '') +
+            '<span>' + t('Output', '输出') + ' ' + esc(formatCostVal(item.outputUsd, true)) + '</span>' +
+            (num(item.cacheSavedUsd) > 0 ? '<span class="ag-ua-cost-saved">' + t('Saved ', '缓存节省 ') + esc(formatCostVal(item.cacheSavedUsd, true)) + '</span>' : '') +
+          '</div>'
+        : '';
       return '<div class="ag-ua-log-detail ag-ua-num">' +
         (isErr
           ? '<div class="ag-ua-err-note"><strong>ERROR ' + esc(item.errCode || '') + '</strong><span class="ag-ua-mono">' + esc(item.errMsg || t('Request failed', '请求失败')) + '</span></div>'
@@ -676,6 +744,7 @@
             '<div class="ag-ua-ld-v">' + (item.isSubagent ? t('Subagent call', '子代理调用') : t('Main chat call', '主对话调用')) + ' · #' + esc(item.step) + '</div>' +
             '<div class="ag-ua-ld-sub ag-ua-ellipsis" title="' + esc(chatTitle) + '">' + esc(chatTitle) + '</div></div>' +
         '</div>' +
+        costStripHtml +
         '<div class="ag-ua-detail-foot"><span>' + t('Project: ', '项目：') + esc(wsLabel) + ' · ' + t('Effort: ', '推理强度：') + esc(effortLabel(item.effort)) + '</span>' +
           '<span class="ag-ua-detail-acts">' +
           '<button type="button" class="is-acc" data-ua-action="filter-chat" data-ua-value="' + esc(item.chatId) + '">' +
@@ -715,6 +784,7 @@
             '<span class="r" style="font-weight:550">' + (isErr ? '—' : esc(intFmt(item.outTok))) + '</span>' +
             '<span class="r" style="color:var(--ag-ua-muted)">' + esc(intFmt(item.cacheRead)) + '</span>' +
             '<span class="r ' + hitCls + '" style="font-weight:500">' + esc(usageAnalyticsShare(hit)) + '</span>' +
+            '<span class="r" style="font-weight:550">' + esc(formatCostVal(item.costUsd, item.priced !== false && num(item.costUsd) >= 0 && Boolean(item.priced))) + '</span>' +
             '<span class="r">' + (isErr ? '<span class="ag-ua-tag-err">' + esc(item.errCode || 'ERR') + '</span>' : '<span' + (dur >= 15 ? ' class="is-warn"' : '') + '>' + esc(exact(dur)) + 's</span>') + '</span>' +
           '</button>' + (open ? logDetailHtml(item, info.title, ws) : '') + '</div>';
       }).join('');
@@ -751,7 +821,7 @@
         '<div class="ag-ua-card ag-ua-log-card"><div class="ag-ua-log-cols">' +
           '<span>' + t('Time ↓', '时间 ↓') + '</span><span>' + t('Model', '模型') + '</span><span>' + t('Project / Chat', '项目 / 对话') + '</span>' +
           '<span class="r">' + t('Input', '输入 TOKEN') + '</span><span class="r">' + t('Output', '输出 TOKEN') + '</span><span class="r">' + t('Cache', '缓存 TOKEN') + '</span>' +
-          '<span class="r">' + t('Hit %', '命中率') + '</span><span class="r">' + t('Latency', '耗时 / 状态') + '</span>' +
+          '<span class="r">' + t('Hit %', '命中率') + '</span><span class="r">' + t('Cost', '费用') + '</span><span class="r">' + t('Latency', '耗时 / 状态') + '</span>' +
         '</div>' +
         (rows || '<div class="ag-ua-empty">' + t('No matching requests.', '没有匹配的请求记录。') + '</div>') +
         '<div class="ag-ua-log-pager ag-ua-num"><span>' + t('Page ', '第 ') + logs.page + ' / ' + logs.totalPages + t('', ' 页') + '</span>' +
@@ -1111,6 +1181,7 @@
     }
 
     function onQuota() { if (!destroyed) render(); }
+    function onPricingUpdated() { if (!destroyed && result) refresh(); }
 
     const handlers = {
       click: onClick,
@@ -1126,6 +1197,7 @@
     };
     for (const [name, fn] of Object.entries(handlers)) root.addEventListener(name, fn);
     document.addEventListener('ag-quota-updated', onQuota);
+    document.addEventListener('ag-pricing-updated', onPricingUpdated);
     return {
       show,
       refresh,
@@ -1137,6 +1209,7 @@
         searchTimer = null;
         hideTooltip();
         document.removeEventListener('ag-quota-updated', onQuota);
+        document.removeEventListener('ag-pricing-updated', onPricingUpdated);
         for (const [name, fn] of Object.entries(handlers)) root.removeEventListener(name, fn);
         root.innerHTML = '';
       }

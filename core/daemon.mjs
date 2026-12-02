@@ -102,7 +102,10 @@ const activityPreviewReader = activityPreviewsMod
 const usageAnalyticsReader = usageAnalyticsMod
   ? usageAnalyticsMod.createUsageAnalyticsReader({
       getDatabaseSync: () => DatabaseSync,
-      cacheFile: path.join(os.homedir(), '.gemini', 'antigravity', 'cache', 'codex-theme', 'usage-analytics.json')
+      cacheFile: path.join(os.homedir(), '.gemini', 'antigravity', 'cache', 'codex-theme', 'usage-analytics.json'),
+      pricingService,
+      fxService,
+      getConfig: () => bundleCtrl.getState().activeConfig
     })
   : null;
 
@@ -198,22 +201,27 @@ export async function startDaemon() {
   );
 
   await cdpManager.sync();
-  if (!cliOpts.runOnce && pricingService && activeConfig.modules.metrics && activeConfig.pricingAutoRefresh !== false) {
+  const needsPricingServices = Boolean(
+    activeConfig.modules.metrics || activeConfig.modules.usageAnalytics || activeConfig.modules.quotaSidebar
+  );
+  if (!cliOpts.runOnce && pricingService && needsPricingServices && activeConfig.pricingAutoRefresh !== false) {
     void pricingService.refreshIfStale().then((res) => {
-      if (res && res.updated && typeof cdpManager.refreshAllMetrics === 'function') {
-        void cdpManager.refreshAllMetrics();
+      if (res && res.updated) {
+        if (typeof cdpManager.refreshAllMetrics === 'function') void cdpManager.refreshAllMetrics();
+        if (typeof cdpManager.refreshAllUsageSummaries === 'function') void cdpManager.refreshAllUsageSummaries();
       }
     });
   }
   if (
     !cliOpts.runOnce &&
     fxService &&
-    activeConfig.modules.metrics &&
+    needsPricingServices &&
     (activeConfig.pricingAutoRefresh !== false || activeConfig.pricingCurrency === 'CNY')
   ) {
     void fxService.refreshIfStale().then((res) => {
-      if (res && res.updated && typeof cdpManager.refreshAllMetrics === 'function') {
-        void cdpManager.refreshAllMetrics();
+      if (res && res.updated) {
+        if (typeof cdpManager.refreshAllMetrics === 'function') void cdpManager.refreshAllMetrics();
+        if (typeof cdpManager.refreshAllUsageSummaries === 'function') void cdpManager.refreshAllUsageSummaries();
       }
     });
   }

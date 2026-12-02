@@ -4,6 +4,12 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setImmediate as yieldToDaemon } from 'node:timers/promises';
 import { extractStepStartMs, parseGenMetadataRow, parseProto } from './protobuf.mjs';
+import {
+  DEFAULT_FALLBACK_PRICES,
+  buildCatalogIndex,
+  resolveModelPrice,
+  computeGenerationCost
+} from './pricing.mjs';
 
 export const CACHE_SCHEMA_VERSION = 6;
 export const REQUEST_RETENTION_DAYS = 182;
@@ -363,23 +369,25 @@ function hasActivity(day) {
   return day.calls > 0 || STEP_FIELDS.some(field => day[field] > 0);
 }
 
-function rankDistribution(map, totalTok, totalCalls, maxItems = 4) {
+function rankDistribution(map, totalTok, totalCalls, maxItems = 4, totalCostUsd = 0) {
   const entries = [...map.entries()].sort((a, b) => b[1].tok - a[1].tok || b[1].calls - a[1].calls || a[0].localeCompare(b[0]));
   if (entries.length > maxItems + 1) {
     const otherIdx = entries.findIndex(([k]) => k === 'Other');
     const existingOther = otherIdx >= 0 ? entries.splice(otherIdx, 1) : [];
     const tail = entries.splice(maxItems).concat(existingOther);
-    let tok = 0, calls = 0;
-    for (const [, v] of tail) { tok += v.tok; calls += v.calls; }
-    entries.push(['Other', { tok, calls }]);
+    let tok = 0, calls = 0, costUsd = 0;
+    for (const [, v] of tail) { tok += v.tok; calls += v.calls; costUsd += v.costUsd || 0; }
+    entries.push(['Other', { tok, calls, costUsd }]);
   }
   return entries.map(([key, v]) => ({
     key,
     label: key,
     totalTok: v.tok,
     calls: v.calls,
+    costUsd: Number((v.costUsd || 0).toFixed(6)),
     shareTok: percent(v.tok, totalTok),
-    shareCalls: percent(v.calls, totalCalls)
+    shareCalls: percent(v.calls, totalCalls),
+    shareCost: percent(v.costUsd || 0, totalCostUsd)
   }));
 }
 
@@ -414,7 +422,13 @@ function requestTotalsPayload(req) {
   };
 }
 
-function summarize(entries, opts, sqliteAvailable, scanStats) {
+let defaultFallbackIndex = null;
+function getDefaultFallbackIndex() {
+  if (!defaultFallbackIndex) defaultFallbackIndex = buildCatalogIndex(DEFAULT_FALLBACK_PRICES);
+  return defaultFallbackIndex;
+}
+
+function summarize(entries, opts, sqliteAvailable, scanStats, costCtx = {}) {
   const nowMs = Number.isFinite(opts.nowMs) && !Number.isNaN(new Date(opts.nowMs).getTime()) ? opts.nowMs : Date.now();
   const rw = resolveRangeWindow(nowMs, opts);
   const { window, previous, range, isHourly, startMs, endMs, prevStartMs, prevEndMs } = rw;
@@ -430,10 +444,44 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
   const selectedDay = opts.selectedDay && /^\d{4}-\d{2}-\d{2}$/.test(opts.selectedDay) ? opts.selectedDay : null;
   const selectedInWindow = selectedDay && window.dayKeys.includes(selectedDay) ? selectedDay : null;
 
+  const cfg = typeof costCtx.getConfig === 'function' ? costCtx.getConfig() || {} : {};
+  const pricingService = costCtx.pricingService || null;
+  const fxService = costCtx.fxService || null;
+  const currency = cfg.pricingCurrency === 'CNY' ? 'CNY' : 'USD';
+  const rawRate = fxService && typeof fxService.getRate === 'function'
+    ? fxService.getRate(cfg.pricingExchangeRate)
+    : Number(cfg.pricingExchangeRate);
+  const exchangeRate = Number.isFinite(rawRate) && rawRate > 0 ? rawRate : 7.2;
+  const pricingStatus = pricingService && typeof pricingService.getStatus === 'function' ? pricingService.getStatus() : null;
+  const fxStatus = fxService && typeof fxService.getStatus === 'function' ? fxService.getStatus() : null;
+  const priceLookupCache = new Map();
+  const resolveModelCostEntry = (modelName) => {
+    const key = String(modelName || '');
+    if (priceLookupCache.has(key)) return priceLookupCache.get(key);
+    const hit = pricingService
+      ? pricingService.resolve({ modelName: key })
+      : resolveModelPrice({ modelName: key }, getDefaultFallbackIndex());
+    const entry = hit && hit.entry ? hit.entry : null;
+    priceLookupCache.set(key, entry);
+    return entry;
+  };
+  const costTotals = {
+    totalCostUsd: 0,
+    inputCostUsd: 0,
+    cacheReadCostUsd: 0,
+    cacheWriteCostUsd: 0,
+    outputCostUsd: 0,
+    cacheSavedUsd: 0,
+    pricedCalls: 0,
+    unpricedCalls: 0
+  };
+  let prevCostUsd = 0;
+  const chatCostMap = new Map();
+
   const totals = blankDay();
   const prev = blankTotals();
   const buckets = new Map(window.dayKeys.map(date => [date, { date, total: 0, breakdown: dict(),
-    detail: { ...zeros(DETAIL_FIELDS), chats: 0 } }]));
+    detail: { ...zeros(DETAIL_FIELDS), chats: 0, costUsd: 0, cacheSavedUsd: 0 } }]));
   const seriesTotals = dict();
   const byId = new Map(entries);
   const chats = new Map();
@@ -443,16 +491,16 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
   let chatDenominator = 0;
 
   // V7 observability accumulators
-  const hourlyHeatmap = Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => ({ tok: 0, calls: 0 })));
+  const hourlyHeatmap = Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => ({ tok: 0, calls: 0, costUsd: 0 })));
   const calWindow = calendarWindow(nowMs, 182, 0);
-  const calMap = new Map(calWindow.dayKeys.map(date => [date, { date, tok: 0, calls: 0 }]));
+  const calMap = new Map(calWindow.dayKeys.map(date => [date, { date, tok: 0, calls: 0, costUsd: 0 }]));
   const filterModels = new Map();
   const filterProjects = new Map();
   const filterEfforts = new Map();
   const distModel = new Map();
   const distProject = new Map();
   const distEffort = new Map();
-  const distSource = new Map([['main', { tok: 0, calls: 0 }], ['subagent', { tok: 0, calls: 0 }]]);
+  const distSource = new Map([['main', { tok: 0, calls: 0, costUsd: 0 }], ['subagent', { tok: 0, calls: 0, costUsd: 0 }]]);
   const scopedLogs = [];
   const filteredActiveOwners = new Set();
   const filteredSubagents = new Set();
@@ -483,16 +531,19 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
         streamSum: 0,
         streamOutTok: 0,
         cacheHitRate: 0,
-        avgTps: 0
+        avgTps: 0,
+        costUsd: 0,
+        cacheSavedUsd: 0
       });
     }
   }
 
-  function addMapStat(map, key, tok, calls) {
+  function addMapStat(map, key, tok, calls, costUsd = 0) {
     let cur = map.get(key);
-    if (!cur) { cur = { tok: 0, calls: 0 }; map.set(key, cur); }
+    if (!cur) { cur = { tok: 0, calls: 0, costUsd: 0 }; map.set(key, cur); }
     cur.tok += tok;
     cur.calls += calls;
+    cur.costUsd += costUsd;
   }
 
   const baseModelCache = new Map();
@@ -592,33 +643,51 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
 
       if (!matchesFilters(req, reqBaseModel, projectId, isSubagent)) continue;
 
+      const reqCost = computeGenerationCost(req, resolveModelCostEntry(req.model));
       const calCell = calMap.get(reqDay);
       if (calCell) {
         calCell.tok += reqTok;
         calCell.calls += 1;
+        calCell.costUsd += reqCost.totalUsd;
       }
 
-      if (inPrevRange && useRequestAggregation) {
-        addTotals(prev, requestTotalsPayload(req));
+      if (inPrevRange) {
+        prevCostUsd += reqCost.totalUsd;
+        if (useRequestAggregation) {
+          addTotals(prev, requestTotalsPayload(req));
+        }
       }
 
       if (!inCurrentRange) {
         // If calendar selectedDay lies outside current range, still include its requests in logs
         if (selectedDay && reqDay === selectedDay) {
-          scopedLogs.push({ req, reqDay, reqBaseModel, ownerId: ownerId || id, projectId, fallbackTitle, isSubagent });
+          scopedLogs.push({ req, reqDay, reqBaseModel, reqCost, ownerId: ownerId || id, projectId, fallbackTitle, isSubagent });
         }
         continue;
+      }
+
+      costTotals.totalCostUsd += reqCost.totalUsd;
+      costTotals.inputCostUsd += reqCost.inputUsd;
+      costTotals.cacheReadCostUsd += reqCost.cacheReadUsd;
+      costTotals.cacheWriteCostUsd += reqCost.cacheWriteUsd;
+      costTotals.outputCostUsd += reqCost.outputUsd;
+      costTotals.cacheSavedUsd += reqCost.cacheSavedUsd;
+      if (reqCost.priced) costTotals.pricedCalls += 1;
+      else costTotals.unpricedCalls += 1;
+      if (ownerId) {
+        chatCostMap.set(ownerId, (chatCostMap.get(ownerId) || 0) + reqCost.totalUsd);
       }
 
       const dObj = new Date(req.ms);
       const hCell = hourlyHeatmap[dObj.getDay()][dObj.getHours()];
       hCell.tok += reqTok;
       hCell.calls += 1;
+      hCell.costUsd += reqCost.totalUsd;
 
-      addMapStat(distModel, reqBaseModel, reqTok, 1);
-      addMapStat(distProject, projectId, reqTok, 1);
-      addMapStat(distEffort, req.effort, reqTok, 1);
-      addMapStat(distSource, isSubagent ? 'subagent' : 'main', reqTok, 1);
+      addMapStat(distModel, reqBaseModel, reqTok, 1, reqCost.totalUsd);
+      addMapStat(distProject, projectId, reqTok, 1, reqCost.totalUsd);
+      addMapStat(distEffort, req.effort, reqTok, 1, reqCost.totalUsd);
+      addMapStat(distSource, isSubagent ? 'subagent' : 'main', reqTok, 1, reqCost.totalUsd);
 
       const reqPayload = (isHourly || useRequestAggregation) ? requestTotalsPayload(req) : null;
       if (isHourly) {
@@ -635,7 +704,15 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
           hb.durSec += reqPayload.durSec;
           hb.streamSum += reqPayload.streamSum;
           hb.streamOutTok += reqPayload.streamOutTok;
+          hb.costUsd += reqCost.totalUsd;
+          hb.cacheSavedUsd += reqCost.cacheSavedUsd;
         }
+      }
+
+      const dayBucket = buckets.get(reqDay);
+      if (dayBucket) {
+        dayBucket.detail.costUsd += reqCost.totalUsd;
+        dayBucket.detail.cacheSavedUsd += reqCost.cacheSavedUsd;
       }
 
       if (useRequestAggregation) {
@@ -645,21 +722,20 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
           filteredActiveOwners.add(ownerId);
           if (isSubagent) filteredSubagents.add(id);
         }
-        const bucket = buckets.get(reqDay);
-        if (bucket) {
-          bucket.total += payload[metric];
-          addFields(bucket.detail, payload, DETAIL_FIELDS);
+        if (dayBucket) {
+          dayBucket.total += payload[metric];
+          addFields(dayBucket.detail, payload, DETAIL_FIELDS);
           if (ownerId) dailyOwners.get(reqDay).add(ownerId);
           const bKey = opts.breakdown === 'project' ? projectId
             : opts.breakdown === 'effort' ? req.effort
             : req.model;
-          bucket.breakdown[bKey] = (bucket.breakdown[bKey] || 0) + payload[metric];
+          dayBucket.breakdown[bKey] = (dayBucket.breakdown[bKey] || 0) + payload[metric];
           seriesTotals[bKey] = (seriesTotals[bKey] || 0) + payload[metric];
         }
       }
 
       if (!selectedDay || reqDay === selectedDay) {
-        scopedLogs.push({ req, reqDay, reqBaseModel, ownerId: ownerId || id, projectId, fallbackTitle, isSubagent });
+        scopedLogs.push({ req, reqDay, reqBaseModel, reqCost, ownerId: ownerId || id, projectId, fallbackTitle, isSubagent });
       }
     }
   }
@@ -668,11 +744,15 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
   for (const day of buckets.values()) {
     const d = day.detail;
     d.avgTps = d.streamSum > 0 ? d.streamOutTok / d.streamSum : (d.durSec > 0 ? d.outTok / d.durSec : 0);
+    d.costUsd = Number((d.costUsd || 0).toFixed(6));
+    d.cacheSavedUsd = Number((d.cacheSavedUsd || 0).toFixed(6));
   }
   for (const hb of hourBuckets) {
     const inp = hb.inTok + hb.cacheWrite + hb.cacheRead;
     hb.cacheHitRate = percent(hb.cacheRead, inp);
     hb.avgTps = hb.streamSum > 0 ? hb.streamOutTok / hb.streamSum : (hb.durSec > 0 ? hb.outTok / hb.durSec : 0);
+    hb.costUsd = Number((hb.costUsd || 0).toFixed(6));
+    hb.cacheSavedUsd = Number((hb.cacheSavedUsd || 0).toFixed(6));
   }
 
   const grandTotal = totals[metric];
@@ -694,7 +774,12 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
   }
   const series = ranked.map(([key, total]) => ({ key, label: key, total, share: percent(total, grandTotal) }));
   const topChats = [...chats.values()].sort((a, b) => b[metric] - a[metric] || b.lastActiveMs - a.lastActiveMs || a.id.localeCompare(b.id))
-    .slice(0, 50).map(chat => ({ ...chat, ...derived(chat), sharePct: percent(chat[metric], chatDenominator) }));
+    .slice(0, 50).map(chat => ({
+      ...chat,
+      ...derived(chat),
+      costUsd: Number((chatCostMap.get(chat.id) || 0).toFixed(6)),
+      sharePct: percent(chat[metric], chatDenominator)
+    }));
 
   const prevDerived = derived(prev);
   const kpis = {
@@ -709,7 +794,16 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
     prevPeriodCacheRead: prev.cacheRead,
     prevPeriodCacheHitRate: prevDerived.cacheHitRate,
     prevPeriodCalls: prev.calls,
-    prevPeriodDurSec: prev.durSec
+    prevPeriodDurSec: prev.durSec,
+    totalCostUsd: Number(costTotals.totalCostUsd.toFixed(6)),
+    inputCostUsd: Number(costTotals.inputCostUsd.toFixed(6)),
+    cacheReadCostUsd: Number(costTotals.cacheReadCostUsd.toFixed(6)),
+    cacheWriteCostUsd: Number(costTotals.cacheWriteCostUsd.toFixed(6)),
+    outputCostUsd: Number(costTotals.outputCostUsd.toFixed(6)),
+    cacheSavedUsd: Number(costTotals.cacheSavedUsd.toFixed(6)),
+    pricedCalls: costTotals.pricedCalls,
+    unpricedCalls: costTotals.unpricedCalls,
+    prevPeriodCostUsd: Number(prevCostUsd.toFixed(6))
   };
 
   // Calendar streak statistics
@@ -734,28 +828,34 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
   // Distributions (4 Donut cards)
   const distTotalTok = totals.totalTok;
   const distTotalCalls = totals.calls;
+  const distTotalCostUsd = costTotals.totalCostUsd;
   const thinkingTok = Math.min(totals.thinkTok, totals.outTok);
   const responseTok = Math.max(0, totals.outTok - thinkingTok);
+  const outPartsTotal = responseTok + thinkingTok;
+  const respCostUsd = outPartsTotal > 0 ? costTotals.outputCostUsd * (responseTok / outPartsTotal) : 0;
+  const thinkCostUsd = outPartsTotal > 0 ? costTotals.outputCostUsd * (thinkingTok / outPartsTotal) : 0;
   const tokPartsTotal = totals.cacheRead + totals.cacheWrite + totals.inTok + responseTok + thinkingTok;
   const distributions = {
-    model: rankDistribution(distModel, distTotalTok, distTotalCalls, 4),
-    project: rankDistribution(distProject, distTotalTok, distTotalCalls, 4),
-    effort: rankDistribution(distEffort, distTotalTok, distTotalCalls, 5),
+    model: rankDistribution(distModel, distTotalTok, distTotalCalls, 4, distTotalCostUsd),
+    project: rankDistribution(distProject, distTotalTok, distTotalCalls, 4, distTotalCostUsd),
+    effort: rankDistribution(distEffort, distTotalTok, distTotalCalls, 5, distTotalCostUsd),
     tokenType: [
-      ['cacheRead', totals.cacheRead],
-      ['cacheWrite', totals.cacheWrite],
-      ['inTok', totals.inTok],
-      ['respTok', responseTok],
-      ['thinkTok', thinkingTok]
-    ].filter(([, v]) => v > 0).map(([key, totalTok]) => ({
+      ['cacheRead', totals.cacheRead, costTotals.cacheReadCostUsd],
+      ['cacheWrite', totals.cacheWrite, costTotals.cacheWriteCostUsd],
+      ['inTok', totals.inTok, costTotals.inputCostUsd],
+      ['respTok', responseTok, respCostUsd],
+      ['thinkTok', thinkingTok, thinkCostUsd]
+    ].filter(([, v]) => v > 0).map(([key, totalTok, costVal]) => ({
       key,
       label: key,
       totalTok,
       calls: 0,
+      costUsd: Number((costVal || 0).toFixed(6)),
       shareTok: percent(totalTok, tokPartsTotal),
-      shareCalls: 0
+      shareCalls: 0,
+      shareCost: percent(costVal || 0, distTotalCostUsd)
     })),
-    source: rankDistribution(distSource, distTotalTok, distTotalCalls, 2).filter(item => item.calls > 0)
+    source: rankDistribution(distSource, distTotalTok, distTotalCalls, 2, distTotalCostUsd).filter(item => item.calls > 0)
   };
 
   // Paginated per-request logs
@@ -786,7 +886,7 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
   const totalPages = Math.max(1, Math.ceil(totalMatched / pageSize));
   const page = Math.min(totalPages, Math.max(1, Number(opts.logPage) || 1));
   const offset = (page - 1) * pageSize;
-  const logItems = filteredLogs.slice(offset, offset + pageSize).map(({ req, reqDay, reqBaseModel, ownerId, projectId, fallbackTitle, isSubagent }) => {
+  const logItems = filteredLogs.slice(offset, offset + pageSize).map(({ req, reqDay, reqBaseModel, reqCost, ownerId, projectId, fallbackTitle, isSubagent }) => {
     const inTok = req.inTok || 0;
     const cacheRead = req.cacheRead || 0;
     const cacheWrite = req.cacheWrite || 0;
@@ -794,6 +894,7 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
     const thinkTok = req.thinkTok || 0;
     const respTok = req.respTok || 0;
     const ctx = inTok + cacheWrite + cacheRead;
+    const cInfo = reqCost || computeGenerationCost(req, resolveModelCostEntry(req.model));
     return {
       id: ownerId + ':' + req.idx,
       chatId: ownerId,
@@ -821,7 +922,14 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
       durSec: Math.round(((req.ttft || 0) + (req.stream || 0)) * 100) / 100,
       tps: req.tps || 0,
       errCode: req.errCode || 0,
-      errMsg: req.errMsg || ''
+      errMsg: req.errMsg || '',
+      priced: Boolean(cInfo.priced),
+      costUsd: Number((cInfo.totalUsd || 0).toFixed(6)),
+      inputUsd: Number((cInfo.inputUsd || 0).toFixed(6)),
+      cacheReadUsd: Number((cInfo.cacheReadUsd || 0).toFixed(6)),
+      cacheWriteUsd: Number((cInfo.cacheWriteUsd || 0).toFixed(6)),
+      outputUsd: Number((cInfo.outputUsd || 0).toFixed(6)),
+      cacheSavedUsd: Number((cInfo.cacheSavedUsd || 0).toFixed(6))
     };
   });
 
@@ -835,6 +943,12 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
     range,
     isHourly,
     window,
+    pricing: {
+      currency,
+      exchangeRate,
+      pricingSource: pricingStatus?.source || 'fallback',
+      fxSource: fxStatus?.source || 'builtin'
+    },
     kpis,
     filterOptions: {
       models: sortKeys(filterModels),
@@ -871,7 +985,13 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
   };
 }
 
-export function createUsageAnalyticsReader({ getDatabaseSync, cacheFile = null }) {
+export function createUsageAnalyticsReader({
+  getDatabaseSync,
+  cacheFile = null,
+  pricingService = null,
+  fxService = null,
+  getConfig = null
+}) {
   let entries;
   let cacheTimezone;
   let dirty = false;
@@ -970,7 +1090,7 @@ export function createUsageAnalyticsReader({ getDatabaseSync, cacheFile = null }
       await save();
     }
     stats.scanMs = Date.now() - start;
-    return summarize(result, opts, Boolean(DatabaseSync), stats);
+    return summarize(result, opts, Boolean(DatabaseSync), stats, { pricingService, fxService, getConfig });
   }
   return {
     getUsageAnalytics(dir, opts = {}) {

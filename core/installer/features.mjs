@@ -146,6 +146,8 @@ export const FEATURE_GROUPS = Object.freeze({
       '/core/styles/42-usage-analytics.css',
       '/core/runtime/55-quota-ui.js',
       '/core/runtime/68-usage-analytics.js',
+      '/core/daemon/fx-rates.mjs',
+      '/core/daemon/pricing.mjs',
       '/core/daemon/protobuf.mjs',
       '/core/daemon/usage-analytics.mjs'
     ],
@@ -154,6 +156,8 @@ export const FEATURE_GROUPS = Object.freeze({
       'styles/42-usage-analytics.css',
       'runtime/55-quota-ui.js',
       'runtime/68-usage-analytics.js',
+      'daemon/fx-rates.mjs',
+      'daemon/pricing.mjs',
       'daemon/protobuf.mjs',
       'daemon/usage-analytics.mjs'
     ],
