@@ -125,8 +125,8 @@
       "bytes": 94647
     },
     "runtime/68-usage-analytics.js": {
-      "sha256": "e690ab006b78a4feb5a4bf17c34367cd173513b51642ad14ecabc9271866f36b",
-      "bytes": 80772
+      "sha256": "2d62e75a8222f6ec8ecd6785ac7f35da6eeb139cd327be6a4af23c6e0e78ee5e",
+      "bytes": 80958
     },
     "runtime/70-prompt-suggestions.js": {
       "sha256": "3c79b0f052fb910e48032839b136f50921e433cc334573dba0000ac6eee5e75e",
@@ -173,8 +173,8 @@
       "bytes": 2817
     },
     "styles/42-usage-analytics.css": {
-      "sha256": "b3fd16c64eb71835c6c2483518f70309f54a2d700786b1ac516445eaa3faadca",
-      "bytes": 33150
+      "sha256": "7216317bca414bcd00bc7891a129bd9b6e832b5fe46adc0d933bcfc6055c79be",
+      "bytes": 33309
     },
     "styles/45-settings-ui.css": {
       "sha256": "4ebba65c612d9e0828abd4c1547f27e73560b8842d1d47defd7c4cefbee2ef58",

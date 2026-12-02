@@ -1318,6 +1318,7 @@ test('68-usage-analytics renders Est. Cost KPI, Cost trend, Cost donut mode, and
   assert.ok(root.innerHTML.includes('¥4.21'));
   assert.ok(root.innerHTML.includes('缓存省 ¥18.47'));
   assert.ok(root.innerHTML.includes('data-ua-action="trend-metric" data-ua-value="cost"'));
+  assert.ok(root.innerHTML.includes('ag-ua-ch-legend ag-ua-ch-legend--sub'));
   assert.ok(root.innerHTML.includes('data-ua-action="donut-mode" data-ua-value="model:cost"'));
   assert.ok(root.innerHTML.includes('data-ua-action="currency" data-ua-value="CNY" aria-pressed="true"'));
 

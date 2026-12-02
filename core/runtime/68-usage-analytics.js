@@ -547,20 +547,21 @@
         }
         svgHtml = '<div class="ag-ua-chart-wrap"><svg class="ag-ua-chart" viewBox="0 0 ' + W + ' ' + H + '" role="group" aria-label="' + t('Usage trend', '用量趋势') + '">' + marks + '</svg></div>';
       }
-      return '<div class="ag-ua-card"><div class="ag-ua-ch"><div class="ag-ua-ch-l">' + iconSvg('trend') +
+      const legendHtml = metric === 'tok'
+        ? '<div class="ag-ua-ch-legend' + (showCost ? ' ag-ua-ch-legend--sub' : '') + '"><span><i style="background:var(--ag-ua-bar-out)"></i>' + t('Out', '输出') +
+          '</span><span><i style="background:var(--ag-ua-bar-in)"></i>' + t('In', '输入') +
+          '</span><span><i style="background:var(--ag-ua-bar-cache)"></i>' + t('Cache', '缓存') + '</span></div>'
+        : '';
+      return '<div class="ag-ua-card"><div class="ag-ua-ch' + (showCost && legendHtml ? ' ag-ua-ch--has-sub' : '') + '"><div class="ag-ua-ch-l">' + iconSvg('trend') +
         '<h4>' + (isHourly ? t('Hourly trend', '小时趋势') : t('Daily trend', '每日趋势')) + '</h4>' +
-        (metric === 'tok'
-          ? '<div class="ag-ua-ch-legend"><span><i style="background:var(--ag-ua-bar-out)"></i>' + t('Out', '输出') +
-            '</span><span><i style="background:var(--ag-ua-bar-in)"></i>' + t('In', '输入') +
-            '</span><span><i style="background:var(--ag-ua-bar-cache)"></i>' + t('Cache', '缓存') + '</span></div>'
-          : '') +
+        (!showCost ? legendHtml : '') +
         '</div><div class="ag-ua-seg">' +
         (showCost
           ? [['tok', 'Token'], ['cost', t('Cost', '费用')], ['calls', t('Calls', '调用')], ['hit', t('Hit %', '命中率')], ['tps', t('Speed', '速度')]]
           : [['tok', 'Token'], ['calls', t('Calls', '调用')], ['hit', t('Hit %', '命中率')], ['tps', t('Speed', '速度')]]
         ).map(([k, lbl]) =>
           '<button type="button" data-ua-action="trend-metric" data-ua-value="' + k + '" aria-pressed="' + (metric === k) + '">' + esc(lbl) + '</button>'
-        ).join('') + '</div></div>' + svgHtml + '</div>';
+        ).join('') + '</div></div>' + (showCost ? legendHtml : '') + svgHtml + '</div>';
     }
 
     function heatmapCard() {
