@@ -122,12 +122,201 @@ test('createFileActionHandler validates existence and dispatches spawnFn cleanly
   assert.deepEqual(calls[1], { exe: 'open', args: ['-R', '/tmp/demo.txt'] });
 });
 
-test('runtime 72-file-context-menu.js and styles 43-file-context-menu.css exist and wire cleanup', () => {
-  const js = fs.readFileSync(path.join(ROOT_DIR, 'core/runtime/72-file-context-menu.js'), 'utf8');
+test('runtime 72-file-context-menu.js executes cleanly in assembled bundle, opens menu & submenu, and cleans up', async () => {
+  const vm = await import('node:vm');
+  const head = fs.readFileSync(path.join(ROOT_DIR, 'core/runtime/00-head.js'), 'utf8');
+  const mod = fs.readFileSync(path.join(ROOT_DIR, 'core/runtime/72-file-context-menu.js'), 'utf8');
+  const tail = fs.readFileSync(path.join(ROOT_DIR, 'core/runtime/90-tail.js'), 'utf8');
   const css = fs.readFileSync(path.join(ROOT_DIR, 'core/styles/43-file-context-menu.css'), 'utf8');
-  assert.match(js, /MODULES\.fileContextMenu !== false/);
-  assert.match(js, /__agFileContextAction/);
-  assert.match(js, /registerCleanup\(/);
   assert.match(css, /#ag-file-ctx-menu/);
   assert.match(css, /#ag-file-ctx-submenu/);
+
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const appendedNodes = [];
+  const bindingCalls = [];
+
+  function makeEl(tag) {
+    const el = {
+      tagName: tag.toUpperCase(),
+      id: '',
+      className: '',
+      textContent: '',
+      innerHTML: '',
+      style: {
+        setProperty(k, v) { this[k] = v; },
+        removeProperty(k) { delete this[k]; }
+      },
+      children: [],
+      attrs: {},
+      classList: {
+        _set: new Set(),
+        add(c) { this._set.add(c); },
+        remove(c) { this._set.delete(c); },
+        contains(c) { return this._set.has(c); }
+      },
+      _listeners: new Map(),
+      addEventListener(type, fn) {
+        if (!this._listeners.has(type)) this._listeners.set(type, []);
+        this._listeners.get(type).push(fn);
+      },
+      removeEventListener() {},
+      dispatchEvent(ev) {
+        for (const fn of this._listeners.get(ev.type) || []) fn(ev);
+      },
+      appendChild(child) {
+        child.parentElement = this;
+        this.children.push(child);
+        return child;
+      },
+      insertAdjacentHTML() {},
+      remove() {
+        const idx = appendedNodes.indexOf(this);
+        if (idx >= 0) appendedNodes.splice(idx, 1);
+      },
+      contains(other) {
+        if (other === this) return true;
+        return this.children.some((c) => c.contains?.(other));
+      },
+      getAttribute(k) { return this.attrs[k] ?? null; },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      removeAttribute(k) { delete this.attrs[k]; },
+      getBoundingClientRect() { return { left: 100, top: 100, right: 260, bottom: 220, width: 160, height: 120 }; },
+      closest() { return null; }
+    };
+    return el;
+  }
+
+  const headEl = makeEl('head');
+  const bodyEl = makeEl('body');
+  bodyEl.appendChild = (child) => {
+    appendedNodes.push(child);
+    bodyEl.children.push(child);
+    return child;
+  };
+  const docEl = makeEl('html');
+
+  const mockDocument = {
+    documentElement: docEl,
+    head: headEl,
+    body: bodyEl,
+    readyState: 'complete',
+    createElement: makeEl,
+    getElementById: (id) => appendedNodes.find((n) => n.id === id) || null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: (type, fn) => {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    removeEventListener: (type, fn) => {
+      const arr = docListeners.get(type) || [];
+      const i = arr.indexOf(fn);
+      if (i >= 0) arr.splice(i, 1);
+    },
+    execCommand: () => true
+  };
+
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Promise,
+    Map,
+    Set,
+    WeakMap,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    JSON,
+    Math,
+    Date,
+    RegExp,
+    Error,
+    decodeURIComponent,
+    document: mockDocument,
+    navigator: { clipboard: { writeText: async () => {} } },
+    MutationObserver: class { observe() {} disconnect() {} },
+    innerWidth: 1280,
+    innerHeight: 800,
+    location: { protocol: 'https:', hostname: '127.0.0.1', href: 'https://127.0.0.1:10195/' },
+    addEventListener: (type, fn) => {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener: (type, fn) => {
+      const arr = winListeners.get(type) || [];
+      const i = arr.indexOf(fn);
+      if (i >= 0) arr.splice(i, 1);
+    },
+    __agFileContextAction: (raw) => {
+      const req = JSON.parse(raw);
+      bindingCalls.push(req);
+      if (req.action === 'listApps' && typeof sandbox.__ag_on_file_context_result === 'function') {
+        sandbox.__ag_on_file_context_result(req.reqId, { ok: true, apps: [{ id: 'vscode', label: 'VS Code' }] });
+      } else if (typeof sandbox.__ag_on_file_context_result === 'function') {
+        sandbox.__ag_on_file_context_result(req.reqId, { ok: true });
+      }
+    }
+  };
+  sandbox.window = sandbox;
+  sandbox.top = sandbox;
+  sandbox.self = sandbox;
+
+  const bootPayload = {
+    version: '1.5.8-test',
+    platform: 'win32',
+    enabled: true,
+    modules: {
+      theme: false,
+      i18n: true,
+      metrics: false,
+      quota: false,
+      quotaSidebar: false,
+      activityView: false,
+      usageAnalytics: false,
+      fileContextMenu: true,
+      promptSuggestions: false,
+      deadlockHealer: false,
+      zoomShortcuts: false,
+      customCss: false,
+      customJs: false
+    }
+  };
+
+  const script = `${head}\n${mod}\n${tail}`.replace(
+    '})(__AG_BOOT_PAYLOAD__);',
+    `})(${JSON.stringify(bootPayload)});`
+  );
+  vm.runInNewContext(script, sandbox);
+
+  assert.ok(bindingCalls.some((c) => c.action === 'listApps'));
+  assert.ok(Array.isArray(sandbox.__ag_cleanup_fns) && sandbox.__ag_cleanup_fns.length >= 1);
+
+  const pill = makeEl('button');
+  pill.setAttribute('title', 'D:\\project\\demo.txt');
+  pill.closest = (sel) => (sel.includes('inline-pill') ? pill : null);
+
+  let prevented = false;
+  for (const fn of docListeners.get('contextmenu') || []) {
+    fn({ target: pill, clientX: 120, clientY: 140, preventDefault: () => { prevented = true; }, stopPropagation: () => {} });
+  }
+  assert.equal(prevented, true);
+
+  const menu = mockDocument.getElementById('ag-file-ctx-menu');
+  assert.ok(menu, 'Context menu should mount');
+  assert.equal(menu.children.length, 5); // Open File, Open With, Sep, Copy Path, Reveal
+
+  // Trigger Reveal in Explorer click
+  const revealBtn = menu.children[4];
+  revealBtn.dispatchEvent({ type: 'click', preventDefault() {}, stopPropagation() {} });
+  assert.ok(bindingCalls.some((c) => c.action === 'reveal' && c.path === 'D:\\project\\demo.txt'));
+
+  // Run cleanup
+  for (const fn of sandbox.__ag_cleanup_fns) fn();
+  assert.equal((docListeners.get('contextmenu') || []).length, 0);
 });

@@ -454,20 +454,22 @@
     window.addEventListener('blur', onBlur);
     window.addEventListener('resize', onBlur);
 
-    registerCleanup(() => {
-      closeMenus();
-      for (const [, entry] of pendingReqs) {
-        clearTimeout(entry.timer);
-      }
-      pendingReqs.clear();
-      if (toastEl) {
-        toastEl.remove();
-        toastEl = null;
-      }
-      document.removeEventListener('contextmenu', onContextMenu, true);
-      document.removeEventListener('mousedown', onMouseDown, true);
-      document.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('blur', onBlur);
-      window.removeEventListener('resize', onBlur);
-    });
+    if (Array.isArray(window.__ag_cleanup_fns)) {
+      window.__ag_cleanup_fns.push(() => {
+        closeMenus();
+        for (const [, entry] of pendingReqs) {
+          clearTimeout(entry.timer);
+        }
+        pendingReqs.clear();
+        if (toastEl) {
+          toastEl.remove();
+          toastEl = null;
+        }
+        document.removeEventListener('contextmenu', onContextMenu, true);
+        document.removeEventListener('mousedown', onMouseDown, true);
+        document.removeEventListener('keydown', onKeyDown, true);
+        window.removeEventListener('blur', onBlur);
+        window.removeEventListener('resize', onBlur);
+      });
+    }
   }

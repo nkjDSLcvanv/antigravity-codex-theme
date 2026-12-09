@@ -2304,18 +2304,6 @@
           '</div>' +
           '<div class="ag-s-card">' +
           '<div class="ag-s-row"><div class="ag-s-row-main">' +
-          '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-file-context-menu">' +
-          escHtml(s.modFileContextMenu) +
-          '</label><div class="ag-s-row-desc">' +
-          escHtml(s.modFileContextMenuDesc) +
-          '</div></div>' +
-          '<input id="ag-s-sw-file-context-menu" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-mod="fileContextMenu" aria-label="' +
-          escHtml(s.modFileContextMenu) +
-          '" ' +
-          (mods.fileContextMenu !== false ? 'checked' : '') +
-          ' />' +
-          '</div></div>' +
-          '<div class="ag-s-row"><div class="ag-s-row-main">' +
           '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-quota-sidebar">' +
           escHtml(s.quotaSidebarLbl) +
           '</label><div class="ag-s-row-desc">' +
@@ -2390,18 +2378,6 @@
           '</span>' +
           '</div>' +
           '<div class="ag-s-card">' +
-          '<div class="ag-s-row"><div class="ag-s-row-main">' +
-          '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-file-context-menu">' +
-          escHtml(s.modFileContextMenu) +
-          '</label><div class="ag-s-row-desc">' +
-          escHtml(s.modFileContextMenuDesc) +
-          '</div></div>' +
-          '<input id="ag-s-sw-file-context-menu" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-mod="fileContextMenu" aria-label="' +
-          escHtml(s.modFileContextMenu) +
-          '" ' +
-          (mods.fileContextMenu !== false ? 'checked' : '') +
-          ' />' +
-          '</div></div>' +
           '<div class="ag-s-row"><div class="ag-s-row-main">' +
           '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-metrics">' +
           escHtml(s.modMetrics) +
