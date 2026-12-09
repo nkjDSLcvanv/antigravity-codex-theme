@@ -27,7 +27,8 @@ test('parseFeatureSelection resolves --only and --without flags cleanly', () => 
     fixes: true,
     suggest: false,
     activity: false,
-    analytics: true
+    analytics: true,
+    filemenu: true
   });
 
   const onlyI18n = parseFeatureSelection({ onlyArg: 'i18n,metrics' });
@@ -39,7 +40,8 @@ test('parseFeatureSelection resolves --only and --without flags cleanly', () => 
     fixes: false,
     suggest: false,
     activity: false,
-    analytics: false
+    analytics: false,
+    filemenu: false
   });
   assert.deepEqual(onlyI18n.modulesPatch, {
     theme: false,
@@ -49,7 +51,8 @@ test('parseFeatureSelection resolves --only and --without flags cleanly', () => 
     zoomShortcuts: false,
     promptSuggestions: false,
     activityView: false,
-    usageAnalytics: false
+    usageAnalytics: false,
+    fileContextMenu: false
   });
 
   const onlySuggest = parseFeatureSelection({ onlyArg: 'i18n,suggest' });
@@ -71,7 +74,8 @@ test('parseFeatureSelection resolves --only and --without flags cleanly', () => 
     fixes: false,
     suggest: false,
     activity: false,
-    analytics: true
+    analytics: true,
+    filemenu: true
   });
 
   assert.throws(() => parseFeatureSelection({ onlyArg: 'nonexistent' }), /Unknown feature/);

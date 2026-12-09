@@ -153,6 +153,22 @@ export const FEATURE_GROUPS = Object.freeze({
       'daemon/usage-analytics.mjs'
     ],
     aliases: ['analytics', 'usageanalytics', 'usage-analytics']
+  },
+  filemenu: {
+    id: 'filemenu',
+    label: '文件右键增强菜单（打开文件 / 打开方式 / 复制路径 / 资源管理器定位）',
+    configKeys: ['fileContextMenu'],
+    sparsePaths: [
+      '/core/styles/43-file-context-menu.css',
+      '/core/runtime/72-file-context-menu.js',
+      '/core/daemon/file-actions.mjs'
+    ],
+    coreRelPaths: [
+      'styles/43-file-context-menu.css',
+      'runtime/72-file-context-menu.js',
+      'daemon/file-actions.mjs'
+    ],
+    aliases: ['filemenu', 'file-menu', 'filecontextmenu', 'file-context-menu', 'contextmenu']
   }
 });
 

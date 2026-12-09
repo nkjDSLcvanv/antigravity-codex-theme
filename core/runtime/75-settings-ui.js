@@ -414,6 +414,8 @@
             openAnalyticsBtn: '打开 ↗',
             modActivityView: '侧栏活动视图（Activity View）',
             modActivityViewDesc: '在顶部栏增加活动视图按钮与 ⌥⌘U / Ctrl+Alt+U 快捷键，支持优先/日期分组、两行最新回复预览与筛选',
+            modFileContextMenu: '文件右键增强菜单',
+            modFileContextMenuDesc: '右键对话中的输出文件可快捷执行打开文件、打开方式（含子菜单）、复制路径与在资源管理器/访达中打开',
             quotaStyleLbl: '当前模型池',
             quotaStyleHint: '正在使用的池子，显示具体数值与重置时间',
             quotaOtherLbl: '其他模型池',
@@ -558,6 +560,8 @@
           openAnalyticsBtn: 'Open ↗',
           modActivityView: 'Sidebar Activity View',
           modActivityViewDesc: 'Adds the Activity view toggle button and ⌥⌘U / Ctrl+Alt+U shortcut with Priority & daily grouping, 2-line previews, and filters',
+          modFileContextMenu: 'File Context Menu',
+          modFileContextMenuDesc: 'Enhances right-click on chat file links with Open File, Open With submenu, Copy Path, and Reveal in Explorer/Finder',
           quotaStyleLbl: 'Active Pool',
           quotaStyleHint: 'The pool in use, with exact values and reset time',
           quotaOtherLbl: 'Other Pools',
@@ -2300,6 +2304,18 @@
           '</div>' +
           '<div class="ag-s-card">' +
           '<div class="ag-s-row"><div class="ag-s-row-main">' +
+          '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-file-context-menu">' +
+          escHtml(s.modFileContextMenu) +
+          '</label><div class="ag-s-row-desc">' +
+          escHtml(s.modFileContextMenuDesc) +
+          '</div></div>' +
+          '<input id="ag-s-sw-file-context-menu" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-mod="fileContextMenu" aria-label="' +
+          escHtml(s.modFileContextMenu) +
+          '" ' +
+          (mods.fileContextMenu !== false ? 'checked' : '') +
+          ' />' +
+          '</div></div>' +
+          '<div class="ag-s-row"><div class="ag-s-row-main">' +
           '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-quota-sidebar">' +
           escHtml(s.quotaSidebarLbl) +
           '</label><div class="ag-s-row-desc">' +
@@ -2374,6 +2390,18 @@
           '</span>' +
           '</div>' +
           '<div class="ag-s-card">' +
+          '<div class="ag-s-row"><div class="ag-s-row-main">' +
+          '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-file-context-menu">' +
+          escHtml(s.modFileContextMenu) +
+          '</label><div class="ag-s-row-desc">' +
+          escHtml(s.modFileContextMenuDesc) +
+          '</div></div>' +
+          '<input id="ag-s-sw-file-context-menu" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-mod="fileContextMenu" aria-label="' +
+          escHtml(s.modFileContextMenu) +
+          '" ' +
+          (mods.fileContextMenu !== false ? 'checked' : '') +
+          ' />' +
+          '</div></div>' +
           '<div class="ag-s-row"><div class="ag-s-row-main">' +
           '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-metrics">' +
           escHtml(s.modMetrics) +
@@ -2485,6 +2513,18 @@
           '</span>' +
           '</div>' +
           '<div class="ag-s-card">' +
+          '<div class="ag-s-row"><div class="ag-s-row-main">' +
+          '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-file-context-menu">' +
+          escHtml(s.modFileContextMenu) +
+          '</label><div class="ag-s-row-desc">' +
+          escHtml(s.modFileContextMenuDesc) +
+          '</div></div>' +
+          '<input id="ag-s-sw-file-context-menu" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-mod="fileContextMenu" aria-label="' +
+          escHtml(s.modFileContextMenu) +
+          '" ' +
+          (mods.fileContextMenu !== false ? 'checked' : '') +
+          ' />' +
+          '</div></div>' +
           '<div class="ag-s-row"><div class="ag-s-row-main">' +
           '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-activity-view">' +
           escHtml(s.modActivityView) +

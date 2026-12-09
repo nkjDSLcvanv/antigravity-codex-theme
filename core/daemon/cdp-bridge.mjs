@@ -393,6 +393,7 @@ export function createCdpManager({
   activityPreviewReader = null,
   cdpRelaunchCtrl: customRelaunchCtrl = null,
   usageAnalyticsReader = null,
+  fileActionHandler = null,
   hasSqlite,
   runOnce = false,
   safeMode = false,
@@ -922,6 +923,7 @@ export function createCdpManager({
             await send('Runtime.addBinding', { name: '__agGetSettingsState' });
             await send('Runtime.addBinding', { name: '__agUpdateSettings' });
             await send('Runtime.addBinding', { name: '__agOpenExternalUrl' });
+            await send('Runtime.addBinding', { name: '__agFileContextAction' });
             await send('Runtime.addBinding', { name: '__agCheckPluginUpdate' });
             await send('Runtime.addBinding', { name: '__agApplyPluginUpdate' });
           }
@@ -1140,6 +1142,29 @@ export function createCdpManager({
               } catch {}
               const key = String(req?.key || '').trim();
               if (key) openAllowlistedExternalLink(key);
+              return;
+            }
+            if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agFileContextAction') {
+              if (isSwarmIframe || !hostConfirmed) return;
+              let req = {};
+              try {
+                req = msg.params.payload ? JSON.parse(String(msg.params.payload)) : {};
+              } catch {}
+              const reqId = String(req?.reqId || '');
+              const { activeConfig } = bundleCtrl.getState();
+              const out =
+                !fileActionHandler || !activeConfig.enabled || activeConfig.modules?.fileContextMenu === false
+                  ? { ok: false, error: 'File context menu module disabled' }
+                  : fileActionHandler.handleFileAction(req);
+              if (ws.readyState === WebSocket.OPEN) {
+                const payloadJson = JSON.stringify(out)
+                  .replace(/\u2028/g, '\\u2028')
+                  .replace(/\u2029/g, '\\u2029');
+                void send('Runtime.evaluate', {
+                  expression: `if (typeof window.__ag_on_file_context_result === 'function') { window.__ag_on_file_context_result(${JSON.stringify(reqId)}, ${payloadJson}); }`,
+                  returnByValue: false
+                }).catch(() => {});
+              }
               return;
             }
             if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agCheckPluginUpdate') {

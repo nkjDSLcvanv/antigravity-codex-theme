@@ -1,0 +1,123 @@
+/*
+ * antigravity-codex-theme · File Context Menu Styles
+ */
+
+#ag-file-ctx-menu,
+#ag-file-ctx-submenu {
+  position: fixed;
+  z-index: 2147483647;
+  min-width: 196px;
+  padding: 5px;
+  border-radius: 10px;
+  font-family: var(--ag-font-ui, system-ui, -apple-system, "Segoe UI", sans-serif);
+  font-size: 13px;
+  line-height: 1.4;
+  user-select: none;
+  box-sizing: border-box;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  background: rgba(255, 255, 255, 0.96);
+  color: #18181b;
+  border: 1px solid rgba(24, 24, 27, 0.1);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.14), 0 2px 8px rgba(0, 0, 0, 0.06);
+}
+
+html[data-ag-theme-mode="dark"] #ag-file-ctx-menu,
+html[data-ag-theme-mode="dark"] #ag-file-ctx-submenu,
+html.dark #ag-file-ctx-menu,
+html.dark #ag-file-ctx-submenu {
+  background: rgba(28, 28, 31, 0.96);
+  color: #f4f4f5;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.48), 0 2px 10px rgba(0, 0, 0, 0.28);
+}
+
+.ag-ctx-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  outline: none;
+  transition: background-color 0.1s ease;
+}
+
+.ag-ctx-item:hover,
+.ag-ctx-item.is-active {
+  background: rgba(24, 24, 27, 0.08);
+}
+
+html[data-ag-theme-mode="dark"] .ag-ctx-item:hover,
+html[data-ag-theme-mode="dark"] .ag-ctx-item.is-active,
+html.dark .ag-ctx-item:hover,
+html.dark .ag-ctx-item.is-active {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.ag-ctx-item-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ag-ctx-icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  opacity: 0.78;
+}
+
+.ag-ctx-arrow {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  opacity: 0.6;
+}
+
+.ag-ctx-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: rgba(24, 24, 27, 0.1);
+}
+
+html[data-ag-theme-mode="dark"] .ag-ctx-sep,
+html.dark .ag-ctx-sep {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+#ag-file-ctx-toast {
+  position: fixed;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2147483647;
+  padding: 7px 14px;
+  border-radius: 8px;
+  font-family: var(--ag-font-ui, system-ui, -apple-system, "Segoe UI", sans-serif);
+  font-size: 12.5px;
+  background: #18181b;
+  color: #fafafa;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+html[data-ag-theme-mode="dark"] #ag-file-ctx-toast,
+html.dark #ag-file-ctx-toast {
+  background: #f4f4f5;
+  color: #18181b;
+}
+
+#ag-file-ctx-toast.is-visible {
+  opacity: 1;
+}

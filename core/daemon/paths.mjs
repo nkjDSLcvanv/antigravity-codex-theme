@@ -158,6 +158,7 @@ const EDITABLE_MODULE_KEYS = new Set([
   'quotaSidebar',
   'activityView',
   'usageAnalytics',
+  'fileContextMenu',
   'promptSuggestions',
   'sshRemote',
   'deadlockHealer',
@@ -389,6 +390,7 @@ export function createBundleController({
         quotaSidebar: true,
         activityView: false,
         usageAnalytics: true,
+        fileContextMenu: true,
         sshRemote: false,
         promptSuggestions: false,
         deadlockHealer: true,
@@ -418,6 +420,9 @@ export function createBundleController({
     const hasPromptSuggestFiles =
       fs.existsSync(path.join(RUNTIME_DIR, '70-prompt-suggestions.js')) &&
       fs.existsSync(path.join(CORE_DIR, 'daemon', 'prompt-suggest.mjs'));
+    const hasFileContextMenuFiles =
+      fs.existsSync(path.join(RUNTIME_DIR, '72-file-context-menu.js')) &&
+      fs.existsSync(path.join(CORE_DIR, 'daemon', 'file-actions.mjs'));
     const hasGuardsFile = fs.existsSync(path.join(RUNTIME_DIR, '10-guards.js'));
     if (!hasThemeFiles) modules.theme = false;
     if (!hasI18nFiles) modules.i18n = false;
@@ -432,6 +437,7 @@ export function createBundleController({
     if (!hasActivityViewFiles) modules.activityView = false;
     if (!hasUsageAnalyticsFiles) modules.usageAnalytics = false;
     if (!hasPromptSuggestFiles) modules.promptSuggestions = false;
+    if (!hasFileContextMenuFiles) modules.fileContextMenu = false;
     if (!hasGuardsFile) {
       modules.deadlockHealer = false;
       modules.zoomShortcuts = false;
