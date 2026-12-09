@@ -21,8 +21,8 @@
       "bytes": 17032
     },
     "daemon/file-actions.mjs": {
-      "sha256": "0bf0e87b779f4d4be44dfd98464e69cf9ee5106450e8f3e5ecbf5c6c788f9e34",
-      "bytes": 9435
+      "sha256": "76ab242d61fb98abfda1761f872290d621f7b32e9aa7c0e4ee13ff743f1c90bf",
+      "bytes": 9740
     },
     "daemon/ls-log.mjs": {
       "sha256": "bc81e76d861392490903eede432ecc64913acb8617835cc7aa01b74fb0509834",

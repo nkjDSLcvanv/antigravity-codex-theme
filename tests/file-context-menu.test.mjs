@@ -42,7 +42,7 @@ test('buildPlatformCommand produces accurate OS commands for win32, darwin, and 
   );
   assert.deepEqual(
     buildPlatformCommand({ action: 'reveal', targetPath: 'D:\\docs\\a.txt', isDir: false }, 'win32'),
-    { exe: 'explorer.exe', args: ['/select,D:\\docs\\a.txt'] }
+    { exe: 'explorer.exe', args: ['/select,"D:\\docs\\a.txt"'], windowsVerbatimArguments: true }
   );
   assert.deepEqual(
     buildPlatformCommand(

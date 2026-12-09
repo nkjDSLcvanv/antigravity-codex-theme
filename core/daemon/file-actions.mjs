@@ -175,9 +175,10 @@ export function buildPlatformCommand({ action, targetPath, isDir = false, app = 
         : { exe: 'cmd.exe', args: ['/c', 'start', '', targetPath] };
     }
     if (action === 'reveal') {
+      const safePath = targetPath.replace(/"/g, '');
       return isDir
-        ? { exe: 'explorer.exe', args: [targetPath] }
-        : { exe: 'explorer.exe', args: [`/select,${targetPath}`] };
+        ? { exe: 'explorer.exe', args: [`"${safePath}"`], windowsVerbatimArguments: true }
+        : { exe: 'explorer.exe', args: [`/select,"${safePath}"`], windowsVerbatimArguments: true };
     }
     if (action === 'openWith') {
       if (appId === 'default') {
@@ -223,11 +224,13 @@ export function buildPlatformCommand({ action, targetPath, isDir = false, app = 
   return null;
 }
 
-function defaultSpawnDetached(exe, args) {
+function defaultSpawnDetached(exe, args, options = {}) {
+  const isConsoleWrapper = /(?:^|[\\/])cmd\.exe$/i.test(exe);
   const child = spawn(exe, args, {
     detached: true,
     stdio: 'ignore',
-    windowsHide: true
+    windowsHide: isConsoleWrapper,
+    ...options
   });
   child.unref();
 }
@@ -277,7 +280,7 @@ export function createFileActionHandler({
     }
 
     try {
-      spawnFn(cmd.exe, cmd.args);
+      spawnFn(cmd.exe, cmd.args, cmd.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : undefined);
       return { ok: true, path: targetPath, action, appId: appId || undefined };
     } catch (err) {
       return { ok: false, error: err?.message || 'Failed to launch process' };
