@@ -1424,7 +1424,7 @@ test('75-settings-ui renders neutral standby pill without polling when worker sl
   assert.match(html, /class="ag-s-worker-pill" data-status="standby">[\s\S]*?按需待命/);
   assert.doesNotMatch(html, /预热中…/);
   assert.ok(html.includes('复用当前账号额度'), 'ZH subtitle should disclose account quota reuse');
-  assert.ok(html.includes('按需启动'), 'ZH subtitle should disclose lazy start');
+  assert.ok(html.includes('发送或生成时提前预热'), 'ZH subtitle should disclose pre-warming on send/generation');
   assert.ok(html.includes('闲置 12 分钟自动休眠'), 'ZH subtitle should disclose 12-min idle sleep');
   assert.equal(zhIntervals, 0, 'Must NOT keep 1.5s status polling running while in standby');
 
@@ -1497,7 +1497,7 @@ test('75-settings-ui renders neutral standby pill without polling when worker sl
   html = hEn.getPaneHtml();
   assert.match(html, /class="ag-s-worker-pill" data-status="standby">[\s\S]*?Standby/);
   assert.ok(html.includes('current account quota'), 'EN subtitle should disclose account quota reuse');
-  assert.ok(html.includes('on demand'), 'EN subtitle should disclose lazy start');
+  assert.ok(html.includes('on send/generation'), 'EN subtitle should disclose pre-warming on send/generation');
   assert.ok(html.includes('12 min idle'), 'EN subtitle should disclose 12-min idle sleep');
   assert.equal(enIntervals, 0, 'Optimistic toggle ON must stay in standby without starting polling');
   hEn.cleanup();

@@ -1,6 +1,6 @@
 ---
 name: antigravity-codex-theme
-description: Deploy, selectively install, relaunch with CDP opt-in (Antigravity 2.33.0+), diagnose, configure, or troubleshoot antigravity-codex-theme (Codex pure-white/charcoal-dark theme, Chinese UI localization, 4-state session status indicator, expandable L1/L2 usage panels, and per-turn footer stats) on macOS, Windows, and Linux.
+description: Deploy, selectively install, relaunch with CDP opt-in (Antigravity 2.33.0+), diagnose, configure, or troubleshoot antigravity-codex-theme (Codex light/dark themes, custom local fonts, Chinese UI & native menu localization, 5h/7d quota display, Usage & Analytics, Activity View, prompt suggestions, and live session telemetry) on macOS, Windows, and Linux.
 ---
 
 # Agent Operations Guide: antigravity-codex-theme
@@ -34,8 +34,8 @@ Users can install all features or only the modules they request:
 | `i18n` | `modules.i18n` | 2,400+ Chinese UI & Electron native right-click context menu localization entries (`core/i18n.json`, `60-i18n-engine.js`, preserving English model names & project/branch/group names) |
 | `metrics` | `modules.metrics`, `modules.quota`, `modules.quotaSidebar`, `modules.sshRemote` | 4-state session status indicator (`会话状态`), L1/L2 expandable usage panels, Ink 5h/7d model quota display with live refresh & passive sync, split-screen multi-conversation stats, Side Question pane, and opt-in in-memory SSH Remote telemetry via `sshHosts` |
 | `fixes` | `modules.deadlockHealer`, `modules.zoomShortcuts` | Settings modal router deadlock fix & `Cmd/Ctrl + -/=/0` zoom shortcuts (`10-guards.js`) |
-| `suggest` | `modules.promptSuggestions` | Opt-in (default `false`) Claude Code-style Ghost Text + `Tab`/`→` prompt suggestions via on-demand background `agy` worker with strict `--settings` tool lockdown and 12m idle sleep (`prompt-suggest.mjs`, `70-prompt-suggestions.js`, `40-prompt-suggestions.css`) |
-| `activity` | `modules.activityView` | Opt-in (default `false`) Codex-style Sidebar Activity View (`⌥⌘U` / `Ctrl+Alt+U`) with 5-state attention grouping, daily timeline, 2-line read-only SQLite previews, and filters (`activity-previews.mjs`, `65-activity-view.js`, `38-activity-view.css`) |
+| `suggest` | `modules.promptSuggestions` | Opt-in (default `false`) Ghost Text + `Tab`/`→` prompt suggestions via background `agy` worker pre-warmed on message send/generation, with per-model in-memory cache & in-flight preservation across session switches, strict `--settings` tool lockdown, and 12m idle sleep (`prompt-suggest.mjs`, `70-prompt-suggestions.js`, `40-prompt-suggestions.css`) |
+| `activity` | `modules.activityView` | Opt-in (default `false`) Codex-style Sidebar Activity View (`⌥⌘U` / `Ctrl+Alt+U`) with priority and daily grouping, intra-section drag reordering, inline rename, 2-line read-only SQLite previews, and filters (`activity-previews.mjs`, `65-activity-view.js`, `38-activity-view.css`) |
 | `analytics` | `modules.usageAnalytics` | Standalone Usage & Analytics multi-chart dashboard in Settings (default `true`, local & configured SSH host) with trends, speed curve, 7×24 & 26w heatmaps, 4 distribution donuts, and paginated per-request trace logs (`usage-analytics.mjs`, `68-usage-analytics.js`, `42-usage-analytics.css`) |
 
 ## 3. Standard & Selective Workflows
@@ -94,7 +94,7 @@ If `--safe-mode` works cleanly, inspect `~/.gemini/antigravity/codex-theme/user/
 ### Configuration Tweaks (Embedded Settings UI or Hot-Reloaded `user/config.json`)
 Users can toggle modules, pick prompt-suggestion models, edit `sshHosts`, trigger manual reload, and check/apply plugin updates visually inside Antigravity under **Settings → Codex Theme** (`设置 → Codex 主题`), or edit `~/.gemini/antigravity/codex-theme/user/config.json`:
 - **Toggle individual modules**: `"modules": { "theme": true, "i18n": true, "metrics": true, "quota": true, "quotaSidebar": true, "usageAnalytics": true, "activityView": false, "sshRemote": false, "promptSuggestions": false, "deadlockHealer": true, "zoomShortcuts": true, "cdpAutoRelaunch": true }`
-- **Enable opt-in prompt suggestions** (zero overhead / no `agy` process when disabled): set `"modules": { "promptSuggestions": true }` (optional `"promptSuggestionModel": "gemini-3.8-flash-low"`)
+- **Enable opt-in prompt suggestions** (zero overhead / no `agy` process when disabled): set `"modules": { "promptSuggestions": true }` (optional `"promptSuggestionModel": "gemini-4-hydrogen-low"`)
 - **Enable opt-in SSH Remote telemetry** (reads remote SQLite via read-only `python3` over `ssh`, strips all conversation text remotely, zero local `.db` copy): set `"modules": { "sshRemote": true }` and `"sshHosts": ["your-ssh-host"]`
 - **Switch status bar density**: `"telemetryLayout": "detailed"` (`"compact"` is default)
 - **Switch cache metric mode**: `"telemetryCacheMode": "step"` (`"session"` is default)
