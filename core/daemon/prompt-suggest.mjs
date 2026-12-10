@@ -236,7 +236,7 @@ export const PROMPT_SUGGEST_SYSTEM_INSTRUCTION = [
   '严格遵守以下规则：',
   '1. 【严格跨会话隔离】每条用户消息都是彼此完全隔离的独立快照。你必须彻底忽略本工作进程中之前所有轮次的对话内容、项目背景、文件路径、任务和预测结果，严禁将之前任何会话的内容带入当前预测。',
   '2. 只输出预测的那一句话本身，不要任何前缀、引号、解释、编号、Markdown 标记或换行。',
-  '3. 保持与当前快照用户语言一致，控制在 4~28 个字以内，具体且可直接执行。',
+  '3. 保持与当前快照用户语言一致（中文控制在 4~28 字以内，英文控制在 3~14 词以内），具体且可直接执行。',
   '4. 如果当前快照中的对话已经结束、助手回复已经是一个完整句号、或仅凭当前快照没有明显高把握的下一步动作，直接输出 NONE（严禁借用之前轮次的上下文硬编）。',
   '5. 绝对不要调用任何工具，直接输出文本。'
 ].join('\n');
@@ -273,7 +273,7 @@ export function buildPromptSuggestionPrompt({
     safeUser ? `用户：${safeUser}` : '',
     `助手：${safeAssistant}`,
     '</independent_dialogue_snapshot>',
-    '仅基于上方 <independent_dialogue_snapshot> 输出用户下一步最可能发的简短指令（4~28字，无解释无引号，若无高把握输出 NONE）：'
+    '仅基于上方 <independent_dialogue_snapshot> 输出用户下一步最可能发的简短指令（中文 4~28 字 / 英文 3~14 词，无解释无引号，若无高把握输出 NONE）：'
   ]
     .filter(Boolean)
     .join('\n');
@@ -296,7 +296,7 @@ export function cleanPromptSuggestionText(raw) {
   }
   const nonSpaceLen = text.replace(/\s+/g, '').length;
   const asciiNonSpace = (text.match(/[\x21-\x7e]/g) || []).length;
-  const maxLen = !CJK_CHAR_RE.test(text) && nonSpaceLen > 0 && asciiNonSpace / nonSpaceLen >= 0.85 ? 90 : 60;
+  const maxLen = !CJK_CHAR_RE.test(text) && nonSpaceLen > 0 && asciiNonSpace / nonSpaceLen >= 0.85 ? 150 : 100;
   if (text.length > maxLen) {
     return '';
   }
@@ -1362,6 +1362,15 @@ export function createPromptSuggestionEngine({
     return true;
   }
 
+  function warmup() {
+    if (!isEnabled()) return false;
+    const ok = ensureStarted();
+    if (ok && warmed && !pending) {
+      resetIdleTimer();
+    }
+    return ok;
+  }
+
   function syncState({ refreshBin = false, resetError = false, eagerStart } = {}) {
     if (!isEnabled()) {
       clearWorkerError();
@@ -1550,6 +1559,7 @@ export function createPromptSuggestionEngine({
 
   return {
     syncState,
+    warmup,
     suggest,
     suggestWithMeta,
     stop,

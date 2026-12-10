@@ -1020,6 +1020,21 @@ export function createCdpManager({
                 }
                 return;
               }
+              if (req?.warmupOnly) {
+                let started = false;
+                try {
+                  if (typeof promptSuggester.warmup === 'function') {
+                    started = Boolean(promptSuggester.warmup());
+                  } else if (typeof promptSuggester.syncState === 'function') {
+                    promptSuggester.syncState({ eagerStart: true });
+                    started = true;
+                  }
+                } catch {}
+                if (reqId) {
+                  void replyPromptSuggestion({ ok: true, completed: started, warmup: true, suggestion: '' });
+                }
+                return;
+              }
               const fingerprint = String(req?.fingerprint || '').trim();
               const conversationId = String(req?.conversationId || '').trim().slice(0, 128);
               const scopeId = conversationId || (target && target.id ? `target:${target.id}` : '');

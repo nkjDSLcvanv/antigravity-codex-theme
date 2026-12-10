@@ -18,9 +18,43 @@
     }
   }
 
+  function clearPersistedPromptSuggestions() {
+    try {
+      delete window.__ag_ps_persist;
+    } catch {
+      window.__ag_ps_persist = null;
+    }
+  }
+
+  function getPersistedPromptSuggestions(modelKey) {
+    const existing = window.__ag_ps_persist;
+    if (
+      existing &&
+      existing.modelKey === modelKey &&
+      existing.suggestions instanceof Map &&
+      existing.scopeSuggestions instanceof Map &&
+      existing.dismissed instanceof Set &&
+      existing.dismissedAssistants instanceof Set
+    ) {
+      return existing;
+    }
+    const fresh = {
+      modelKey,
+      suggestions: new Map(),
+      scopeSuggestions: new Map(),
+      dismissed: new Set(),
+      dismissedAssistants: new Set()
+    };
+    window.__ag_ps_persist = fresh;
+    return fresh;
+  }
+
   function mountPromptSuggestions() {
     cleanupPromptSuggestionsDom();
-    if (IS_SWARM_PLUGIN_FRAME || !ENABLED || !MODULES.promptSuggestions) return;
+    if (IS_SWARM_PLUGIN_FRAME || !ENABLED || !MODULES.promptSuggestions) {
+      clearPersistedPromptSuggestions();
+      return;
+    }
     if (!document.body) return;
     (function initPromptSuggestions() {
       const OVERLAY_CLASS = 'ag-prompt-ghost-overlay';
@@ -35,7 +69,16 @@
       const CONV_VIEW_SELECTOR = '[data-testid="conversation-view"]';
       const USER_MSG_SELECTOR = '[data-testid="user-message-content"], .agy-user-bubble';
       const MAX_DISMISSED_CACHE = 64;
+      const MAX_SUGGESTION_CACHE = 64;
       const MAX_BG_GENERATING_CACHE = 32;
+      const activeModelKey =
+        typeof boot !== 'undefined' &&
+        boot &&
+        boot.userConfig &&
+        typeof boot.userConfig.promptSuggestionModel === 'string'
+          ? boot.userConfig.promptSuggestionModel.trim()
+          : '';
+      const persisted = getPersistedPromptSuggestions(activeModelKey);
       const ASSISTANT_MAX_CHARS = 1400;
       const ASSISTANT_HEAD_CHARS = 400;
       const ASSISTANT_TAIL_CHARS = 1000;
@@ -44,6 +87,12 @@
         /^(?:ok|okay|done|sure|got it|understood|noted|thanks|thank you|thx|好的|好哒|收到|明白|明白了|了解|知道了|完成|已完成|搞定|已搞定|谢谢|感谢|嗯|嗯嗯)$/i;
       const INFLIGHT_TIMEOUT_MS = 90000;
       const RETRY_BACKOFF_MS = 2500;
+      const MAX_TICK_WAIT_MS = 600;
+      const CANCEL_SETTLE_DELAY_MS = 50;
+      const SUBMIT_PROBE_DELAY_MS = 30;
+      const WARMUP_EDGE_COOLDOWN_MS = 5000;
+      const WARMUP_KEEPALIVE_MS = 60000;
+      const CANCEL_OBSERVED_ATTRS = new Set(['data-testid', 'data-tooltip-id', 'aria-label']);
       const CASCADE_PLACEHOLDER_RE =
         /^(?:conversation|new|draft|empty|none|null|undefined|unknown|placeholder|default|pending)$/i;
       const CASCADE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -54,10 +103,18 @@
       let isComposing = false;
       let isAccepting = false;
       let scanTimer = null;
+      let scanFirstScheduledAt = 0;
+      let scanUrgentDueAt = 0;
+      let lastWarmupPingAt = 0;
       let fastReconcileRafId = null;
       const paneStates = new Map();
       const backgroundGenerating = new Map();
-      const dismissedFingerprints = new Set();
+      const suggestionCache = persisted.suggestions;
+      const scopeSuggestionCache = persisted.scopeSuggestions;
+      const dismissedFingerprints = persisted.dismissed;
+      const dismissedAssistants = persisted.dismissedAssistants;
+      const armedFingerprints = new Set();
+      const inflightRequests = new Map();
       const createdOverlays = new Set();
       const pendingRafs = new Set();
 
@@ -67,13 +124,136 @@
         return CASCADE_UUID_RE.test(s) || CASCADE_ID_RE.test(s);
       }
 
-      function markDismissed(fp) {
+      function lruSet(map, key, value, limit) {
+        if (!key) return;
+        map.delete(key);
+        map.set(key, value);
+        if (map.size > limit) {
+          const oldest = map.keys().next().value;
+          map.delete(oldest);
+        }
+      }
+
+      function lruAdd(set, key, limit) {
+        if (!key) return;
+        set.delete(key);
+        set.add(key);
+        if (set.size > limit) {
+          const oldest = set.values().next().value;
+          set.delete(oldest);
+        }
+      }
+
+      function getScopeAssistantKey(scopeKey, assistantTailHash, hasValidScope) {
+        if (!hasValidScope || !scopeKey || !assistantTailHash) return '';
+        return `${scopeKey}||${assistantTailHash}`;
+      }
+
+      function isTurnDismissed(pane, turn) {
+        if (!turn || !turn.fingerprint) return false;
+        if (dismissedFingerprints.has(turn.fingerprint)) return true;
+        if (!turn.lastUser) {
+          const saKey = getScopeAssistantKey(
+            pane && pane.scopeKey,
+            turn.assistantTailHash,
+            Boolean(getBackgroundGeneratingKey(pane))
+          );
+          if (saKey && dismissedAssistants.has(saKey)) return true;
+        }
+        return false;
+      }
+
+      function markDismissed(fp, scopeKey = '', assistantTailHash = '', hasValidScope = false) {
         if (!fp) return;
-        dismissedFingerprints.delete(fp);
-        dismissedFingerprints.add(fp);
-        if (dismissedFingerprints.size > MAX_DISMISSED_CACHE) {
-          const oldest = dismissedFingerprints.values().next().value;
-          dismissedFingerprints.delete(oldest);
+        lruAdd(dismissedFingerprints, fp, MAX_DISMISSED_CACHE);
+        suggestionCache.delete(fp);
+        armedFingerprints.delete(fp);
+        if (hasValidScope && scopeKey) {
+          const scoped = scopeSuggestionCache.get(scopeKey);
+          if (scoped && (!assistantTailHash || scoped.assistantTailHash === assistantTailHash)) {
+            if (scoped.fp && scoped.fp !== fp) {
+              lruAdd(dismissedFingerprints, scoped.fp, MAX_DISMISSED_CACHE);
+              suggestionCache.delete(scoped.fp);
+              armedFingerprints.delete(scoped.fp);
+            }
+            scopeSuggestionCache.delete(scopeKey);
+          }
+          const saKey = getScopeAssistantKey(scopeKey, assistantTailHash, true);
+          if (saKey) lruAdd(dismissedAssistants, saKey, MAX_DISMISSED_CACHE);
+        }
+      }
+
+      function cacheSuggestion(meta, text) {
+        if (!meta || !meta.fingerprint) return;
+        armedFingerprints.delete(meta.fingerprint);
+        lruSet(suggestionCache, meta.fingerprint, text, MAX_SUGGESTION_CACHE);
+        if (meta.hasValidScope && meta.scopeKey && meta.assistantTailHash) {
+          lruSet(
+            scopeSuggestionCache,
+            meta.scopeKey,
+            { fp: meta.fingerprint, assistantTailHash: meta.assistantTailHash, text },
+            MAX_SUGGESTION_CACHE
+          );
+        }
+      }
+
+      function findCachedSuggestion(pane, turn) {
+        if (!turn || !turn.fingerprint || isTurnDismissed(pane, turn)) return null;
+        if (suggestionCache.has(turn.fingerprint)) {
+          const text = suggestionCache.get(turn.fingerprint);
+          lruSet(suggestionCache, turn.fingerprint, text, MAX_SUGGESTION_CACHE);
+          return { text };
+        }
+        // Fallback only when virtual scrolling omits the user message within a confirmed cascade scope
+        if (!turn.lastUser && getBackgroundGeneratingKey(pane)) {
+          const scoped = scopeSuggestionCache.get(pane.scopeKey);
+          if (
+            scoped &&
+            scoped.assistantTailHash === turn.assistantTailHash &&
+            !dismissedFingerprints.has(scoped.fp)
+          ) {
+            lruSet(scopeSuggestionCache, pane.scopeKey, scoped, MAX_SUGGESTION_CACHE);
+            return { text: scoped.text };
+          }
+        }
+        return null;
+      }
+
+      function doesTurnMatchMeta(pane, turn, meta) {
+        if (!pane || !turn || !meta) return false;
+        if (turn.fingerprint === meta.fingerprint) return true;
+        return Boolean(
+          !turn.lastUser &&
+            meta.hasValidScope &&
+            getBackgroundGeneratingKey(pane) &&
+            pane.scopeKey === meta.scopeKey &&
+            turn.assistantTailHash &&
+            turn.assistantTailHash === meta.assistantTailHash
+        );
+      }
+
+      function findInflightForTurn(pane, turn) {
+        for (const meta of inflightRequests.values()) {
+          if (doesTurnMatchMeta(pane, turn, meta)) return meta;
+        }
+        return null;
+      }
+
+      function takeInflightRequest(reqId) {
+        const meta = inflightRequests.get(reqId);
+        if (!meta) return null;
+        inflightRequests.delete(reqId);
+        if (meta.timer) {
+          clearTimeout(meta.timer);
+          meta.timer = null;
+        }
+        return meta;
+      }
+
+      function cancelInflightRequests(predicate) {
+        for (const [reqId, meta] of Array.from(inflightRequests.entries())) {
+          if (!predicate(meta)) continue;
+          takeInflightRequest(reqId);
         }
       }
 
@@ -92,6 +272,20 @@
         if (backgroundGenerating.size > MAX_BG_GENERATING_CACHE) {
           const oldest = backgroundGenerating.keys().next().value;
           backgroundGenerating.delete(oldest);
+        }
+      }
+
+      function maybePrewarmDaemon(isRisingEdge = false) {
+        if (disposed || typeof window.__agRequestPromptSuggestion !== 'function') return false;
+        const now = Date.now();
+        const minInterval = isRisingEdge ? WARMUP_EDGE_COOLDOWN_MS : WARMUP_KEEPALIVE_MS;
+        if (lastWarmupPingAt > 0 && now - lastWarmupPingAt < minInterval) return false;
+        lastWarmupPingAt = now;
+        try {
+          window.__agRequestPromptSuggestion(JSON.stringify({ warmupOnly: true }));
+          return true;
+        } catch {
+          return false;
         }
       }
 
@@ -655,6 +849,64 @@
         return true;
       }
 
+      function isPaneFiberGenerating(pane) {
+        try {
+          if (!pane || !pane.editor) return false;
+          if (
+            pane.kind === 'side' &&
+            !pane.cascadeId &&
+            pane.container &&
+            pane.container.querySelector &&
+            pane.container.querySelector('[data-testid="side-question-tab-empty"]')
+          ) {
+            return false;
+          }
+          const boundaryEl = pane.kind === 'side' || pane.kind === 'subagent' ? pane.container : null;
+          const fk = Object.keys(pane.editor).find(
+            (k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')
+          );
+          let cur = fk ? pane.editor[fk] : null;
+          for (let i = 0; i < 40 && cur; i++, cur = cur.return) {
+            if (
+              boundaryEl &&
+              cur.stateNode &&
+              cur.stateNode.nodeType === 1 &&
+              cur.stateNode !== boundaryEl &&
+              (!boundaryEl.contains || !boundaryEl.contains(cur.stateNode))
+            ) {
+              break;
+            }
+            const props = cur.memoizedProps;
+            if (!props) continue;
+            const val = props.value;
+            const asp =
+              val &&
+              ((val.cascadeContext && val.cascadeContext.state && val.cascadeContext.state.agentStateProvider) ||
+                val.agentStateProvider);
+            if (asp && typeof asp.getState === 'function') {
+              const st = asp.getState();
+              const providerCid = st && st.conversationId ? String(st.conversationId).trim() : '';
+              if (pane.cascadeId && isValidCascadeId(providerCid) && providerCid !== pane.cascadeId) {
+                return false;
+              }
+              const aspStatus = Number((st && st.status) || 0);
+              const execLoopStatus = Number((st && st.executorLoopStatus) || 0);
+              const effRunStatus =
+                st && st.executorLoopStatus !== undefined && execLoopStatus !== 0 ? execLoopStatus : aspStatus;
+              const execCase =
+                st &&
+                st.executionStatus &&
+                st.executionStatus.status &&
+                st.executionStatus.status.case
+                  ? String(st.executionStatus.status.case)
+                  : '';
+              return effRunStatus === 2 || execCase === 'modelRequest';
+            }
+          }
+        } catch {}
+        return false;
+      }
+
       function isPaneGenerating(pane) {
         if (!pane || !pane.container || !pane.container.querySelectorAll) return false;
         const buttons = pane.container.querySelectorAll(CANCEL_BTN_SELECTOR);
@@ -662,7 +914,7 @@
           const btn = buttons[i];
           if (belongsToPane(btn, pane) && !isElementHidden(btn)) return true;
         }
-        return false;
+        return isPaneFiberGenerating(pane);
       }
 
       function hasOpenPopupMenu() {
@@ -734,9 +986,12 @@
         }
 
         const lastUser = lastUserEl ? getNodeText(lastUserEl) : '';
-        const fingerprint = `${hashText(pane.scopeKey)}_${hashText(lastUser.slice(-200) + '||' + lastAssistant.slice(-300))}`;
+        const assistantTail = lastAssistant.slice(-300);
+        const assistantTailHash = hashText(assistantTail);
+        const fingerprint = `${hashText(pane.scopeKey)}_${hashText(lastUser.slice(-200) + '||' + assistantTail)}`;
         return {
           fingerprint,
+          assistantTailHash,
           conversationId: pane.conversationId,
           scopeKey: pane.scopeKey,
           lastUser: lastUser.slice(-600),
@@ -760,14 +1015,21 @@
 
         const bgKey = getBackgroundGeneratingKey(pane);
         if (pane.generating) {
-          if (bgKey && backgroundGenerating.has(bgKey) && !state.seenIdleFingerprint) {
-            state.seenIdleFingerprint = backgroundGenerating.get(bgKey);
+          const wasAlreadyGenerating = state.wasGenerating;
+          if (bgKey) {
+            scopeSuggestionCache.delete(bgKey);
+            cancelInflightRequests((meta) => meta.hasValidScope && meta.scopeKey === bgKey);
+            if (backgroundGenerating.has(bgKey) && !state.seenIdleFingerprint) {
+              state.seenIdleFingerprint = backgroundGenerating.get(bgKey);
+            }
           }
           trackBackgroundGenerating(bgKey, state.seenIdleFingerprint);
           state.wasGenerating = true;
           state.awaitingReply = false;
+          if (state.armedFingerprint) armedFingerprints.delete(state.armedFingerprint);
           state.armedFingerprint = '';
           clearPaneState(state, { clearInflight: true });
+          maybePrewarmDaemon(!wasAlreadyGenerating);
           return;
         }
 
@@ -789,16 +1051,21 @@
           backgroundGenerating.delete(bgKey);
         }
 
+        const prevIdleFp = state.seenIdleFingerprint;
+        const hadActiveArmOrInflight = Boolean(
+          !scopeChanged &&
+            prevIdleFp &&
+            turn.fingerprint !== prevIdleFp &&
+            (state.armedFingerprint === prevIdleFp || state.inflightFingerprint === prevIdleFp)
+        );
         const shouldArm =
-          (justFinished && turn.fingerprint !== state.seenIdleFingerprint) ||
+          (justFinished && turn.fingerprint !== prevIdleFp) ||
           (hadBgGenerating && turn.fingerprint !== bgBaseline) ||
-          (state.awaitingReply && turn.fingerprint !== state.seenIdleFingerprint);
+          (state.awaitingReply && turn.fingerprint !== prevIdleFp) ||
+          hadActiveArmOrInflight;
 
         state.seenIdleFingerprint = turn.fingerprint;
         state.awaitingReply = false;
-        if (shouldArm) {
-          state.armedFingerprint = turn.fingerprint;
-        }
 
         if (state.currentFingerprint && state.currentFingerprint !== turn.fingerprint) {
           clearPaneState(state, { clearInflight: false });
@@ -809,10 +1076,36 @@
         if (state.retryFingerprint && state.retryFingerprint !== turn.fingerprint) {
           clearRetryState(state);
         }
+
+        if (shouldArm) {
+          if (hadActiveArmOrInflight && prevIdleFp) {
+            armedFingerprints.delete(prevIdleFp);
+            cancelInflightRequests((meta) => meta.fingerprint === prevIdleFp);
+          }
+          state.armedFingerprint = turn.fingerprint;
+          lruAdd(armedFingerprints, turn.fingerprint, MAX_SUGGESTION_CACHE);
+        }
+
+        const cached = findCachedSuggestion(pane, turn);
+        if (cached) {
+          armedFingerprints.delete(turn.fingerprint);
+          state.armedFingerprint = '';
+          clearRetryState(state);
+          state.currentFingerprint = turn.fingerprint;
+          state.currentSuggestion = cached.text;
+          return;
+        }
+
+        if (!state.armedFingerprint && armedFingerprints.has(turn.fingerprint) && !isTurnDismissed(pane, turn)) {
+          state.armedFingerprint = turn.fingerprint;
+        }
       }
 
       window.__ag_on_prompt_suggestion = (reqId, payload) => {
         if (disposed || !reqId) return;
+        const meta = takeInflightRequest(reqId);
+        if (!meta) return;
+
         const panes = discoverPanes();
         prunePaneStates(panes);
 
@@ -823,29 +1116,27 @@
           if (st && st.inflightReqId === reqId) {
             matchedPane = panes[i];
             matchedState = st;
+            clearInflightState(st);
             break;
           }
         }
-        if (!matchedPane || !matchedState) return;
 
-        const expectedFp = matchedState.inflightFingerprint;
-        clearInflightState(matchedState);
-
-        evaluatePane(matchedPane);
-        if (
-          matchedPane.generating ||
-          !matchedPane.turn ||
-          !expectedFp ||
-          matchedPane.turn.fingerprint !== expectedFp ||
-          (matchedState.scopeKey && matchedState.scopeKey !== matchedPane.scopeKey)
-        ) {
-          reconcilePaneState(matchedPane, matchedState);
-          syncOverlays(panes);
-          return;
-        }
-
-        matchedState.scopeKey = matchedPane.scopeKey;
+        const expectedFp = meta.fingerprint;
         if (!payload || !payload.ok || payload.completed === false) {
+          if (!matchedPane || !matchedState) return;
+          evaluatePane(matchedPane);
+          if (
+            matchedPane.generating ||
+            !matchedPane.turn ||
+            !expectedFp ||
+            matchedPane.turn.fingerprint !== expectedFp ||
+            (matchedState.scopeKey && matchedState.scopeKey !== matchedPane.scopeKey)
+          ) {
+            reconcilePaneState(matchedPane, matchedState);
+            syncOverlays(panes);
+            return;
+          }
+          matchedState.scopeKey = matchedPane.scopeKey;
           matchedState.currentFingerprint = '';
           matchedState.currentSuggestion = '';
           scheduleRetryAfterBackoff(matchedState, expectedFp);
@@ -853,23 +1144,76 @@
           return;
         }
 
-        clearRetryState(matchedState);
-        matchedState.currentFingerprint = expectedFp;
-        matchedState.currentSuggestion = payload.suggestion ? String(payload.suggestion).trim() : '';
+        const text = payload.suggestion ? String(payload.suggestion).trim() : '';
+        const saKey = getScopeAssistantKey(meta.scopeKey, meta.assistantTailHash, meta.hasValidScope);
+        const alreadyDismissed =
+          dismissedFingerprints.has(expectedFp) || Boolean(saKey && dismissedAssistants.has(saKey));
+        const supersededByGeneration = Boolean(meta.hasValidScope && backgroundGenerating.has(meta.scopeKey));
+        if (!alreadyDismissed && !supersededByGeneration) {
+          cacheSuggestion(meta, text);
+        }
+
+        if (matchedPane && matchedState) {
+          evaluatePane(matchedPane);
+          if (
+            matchedPane.generating ||
+            !matchedPane.turn ||
+            !doesTurnMatchMeta(matchedPane, matchedPane.turn, meta) ||
+            (matchedState.scopeKey && matchedState.scopeKey !== matchedPane.scopeKey)
+          ) {
+            reconcilePaneState(matchedPane, matchedState);
+          }
+        }
+
+        if (!alreadyDismissed && !supersededByGeneration) {
+          for (let i = 0; i < panes.length; i++) {
+            const pane = panes[i];
+            if (pane.scopeKey !== meta.scopeKey) continue;
+            if (pane.turn === undefined || pane.generating === undefined) {
+              evaluatePane(pane);
+            }
+            if (!pane.generating && pane.turn && doesTurnMatchMeta(pane, pane.turn, meta) && !isTurnDismissed(pane, pane.turn)) {
+              const st = getOrCreatePaneState(pane);
+              st.scopeKey = pane.scopeKey;
+              st.seenIdleFingerprint = pane.turn.fingerprint;
+              st.armedFingerprint = '';
+              clearRetryState(st);
+              st.currentFingerprint = pane.turn.fingerprint;
+              st.currentSuggestion = text;
+            }
+          }
+        }
         syncOverlays(panes);
       };
 
       function requestSuggestion(pane, state, turn) {
         if (!pane || !state || !turn || !turn.fingerprint) return;
+        const hasValidScope = Boolean(getBackgroundGeneratingKey(pane));
         if (
           turn.fingerprint === state.currentFingerprint ||
-          dismissedFingerprints.has(turn.fingerprint) ||
+          isTurnDismissed(pane, turn) ||
           turn.fingerprint === state.inflightFingerprint ||
           (state.retryFingerprint === turn.fingerprint && state.retryAfterMs > Date.now())
         ) {
           return;
         }
+        const existingInflight = findInflightForTurn(pane, turn);
+        if (existingInflight) {
+          state.inflightReqId = existingInflight.reqId;
+          state.inflightFingerprint = turn.fingerprint;
+          return;
+        }
         if (isTrivialAssistantReply(turn.lastAssistant)) {
+          cacheSuggestion(
+            {
+              fingerprint: turn.fingerprint,
+              scopeKey: pane.scopeKey,
+              assistantTailHash: turn.assistantTailHash,
+              hasValidScope
+            },
+            ''
+          );
+          state.armedFingerprint = '';
           state.currentFingerprint = turn.fingerprint;
           state.currentSuggestion = '';
           clearRetryState(state);
@@ -880,14 +1224,27 @@
         clearInflightState(state);
         reqSeq += 1;
         const reqId = `ps-${Date.now()}-${reqSeq}`;
+        const meta = {
+          reqId,
+          fingerprint: turn.fingerprint,
+          scopeKey: pane.scopeKey,
+          assistantTailHash: turn.assistantTailHash,
+          hasValidScope,
+          timer: null
+        };
+        meta.timer = setTimeout(() => {
+          meta.timer = null;
+          inflightRequests.delete(reqId);
+          for (const st of paneStates.values()) {
+            if (st.inflightReqId === reqId) {
+              st.inflightReqId = '';
+              st.inflightFingerprint = '';
+            }
+          }
+        }, INFLIGHT_TIMEOUT_MS);
+        inflightRequests.set(reqId, meta);
         state.inflightReqId = reqId;
         state.inflightFingerprint = turn.fingerprint;
-        state.inflightTimer = setTimeout(() => {
-          state.inflightTimer = null;
-          if (state.inflightReqId !== reqId) return;
-          state.inflightReqId = '';
-          state.inflightFingerprint = '';
-        }, INFLIGHT_TIMEOUT_MS);
         try {
           window.__agRequestPromptSuggestion(
             JSON.stringify({
@@ -899,6 +1256,7 @@
             })
           );
         } catch {
+          takeInflightRequest(reqId);
           if (state.inflightReqId === reqId) {
             clearInflightState(state);
           }
@@ -1092,13 +1450,16 @@
         }
 
         const fp = state.currentFingerprint;
+        const scopeKey = pane.scopeKey;
+        const assistantTailHash = pane.turn.assistantTailHash;
+        const hasValidScope = Boolean(getBackgroundGeneratingKey(pane));
         const text = state.currentSuggestion;
         state.currentSuggestion = '';
         syncOverlays(panes);
         const started = insertTextIntoLexical(editor, text, (inserted) => {
           if (disposed) return;
           if (inserted) {
-            markDismissed(fp);
+            markDismissed(fp, scopeKey, assistantTailHash, hasValidScope);
           } else if (
             paneStates.get(editor) === state &&
             state.currentFingerprint === fp &&
@@ -1166,7 +1527,17 @@
         syncOverlays(panes);
       }
 
+      function cancelScheduledTick() {
+        if (scanTimer) {
+          clearTimeout(scanTimer);
+          scanTimer = null;
+        }
+        scanFirstScheduledAt = 0;
+        scanUrgentDueAt = 0;
+      }
+
       function tick() {
+        cancelScheduledTick();
         cancelScheduledFastReconcile();
         if (disposed) return;
         const panes = discoverPanes();
@@ -1181,7 +1552,7 @@
           if (
             pane.turn.fingerprint === state.armedFingerprint &&
             pane.turn.fingerprint !== state.currentFingerprint &&
-            !dismissedFingerprints.has(pane.turn.fingerprint)
+            !isTurnDismissed(pane, pane.turn)
           ) {
             requestSuggestion(pane, state, pane.turn);
           }
@@ -1192,11 +1563,27 @@
 
       function scheduleTick(delayMs = 260) {
         if (disposed) return;
+        const now = Date.now();
+        if (!scanFirstScheduledAt) {
+          scanFirstScheduledAt = now;
+        }
+        const elapsed = Math.max(0, now - scanFirstScheduledAt);
+        const remainingCap = Math.max(0, MAX_TICK_WAIT_MS - elapsed);
+        const effectiveDelay = Math.min(delayMs, remainingCap);
+        const targetDueAt = now + effectiveDelay;
+        if (scanTimer && scanUrgentDueAt > 0 && scanUrgentDueAt <= targetDueAt) {
+          return;
+        }
+        if (delayMs <= 120) {
+          scanUrgentDueAt = targetDueAt;
+        }
         if (scanTimer) clearTimeout(scanTimer);
         scanTimer = setTimeout(() => {
           scanTimer = null;
+          scanFirstScheduledAt = 0;
+          scanUrgentDueAt = 0;
           tick();
-        }, delayMs);
+        }, effectiveDelay);
       }
 
       function onKeyDown(e) {
@@ -1205,7 +1592,21 @@
         const activeEl = document.activeElement;
         const editor =
           (activeEl && activeEl.closest && activeEl.closest('[data-lexical-editor="true"]')) || null;
-        if (!editor || !isEditorEmpty(editor)) return;
+        if (!editor) return;
+        if (!isEditorEmpty(editor)) {
+          if (
+            e.key === 'Enter' &&
+            !e.shiftKey &&
+            !e.ctrlKey &&
+            !e.metaKey &&
+            !e.altKey &&
+            !hasOpenPopupMenu()
+          ) {
+            maybePrewarmDaemon(true);
+            scheduleTick(SUBMIT_PROBE_DELAY_MS);
+          }
+          return;
+        }
 
         const panes = discoverPanes();
         prunePaneStates(panes);
@@ -1248,7 +1649,12 @@
         }
 
         if (e.key === 'Escape') {
-          markDismissed(state.currentFingerprint);
+          markDismissed(
+            state.currentFingerprint,
+            pane.scopeKey,
+            pane.turn.assistantTailHash,
+            Boolean(getBackgroundGeneratingKey(pane))
+          );
           state.currentSuggestion = '';
           syncOverlays(panes);
         }
@@ -1285,52 +1691,131 @@
         scheduleTick(120);
       }
 
-      function isOwnOverlayMutation(records) {
-        if (!Array.isArray(records) || records.length === 0) return false;
-        for (let i = 0; i < records.length; i++) {
-          const r = records[i];
-          if (!r) return false;
-          const target = r.target;
-          if (target && target.closest && target.closest('.' + OVERLAY_CLASS)) continue;
-          if (r.type === 'attributes') return false;
-          const nodes = [];
-          if (r.addedNodes) {
-            for (let j = 0; j < r.addedNodes.length; j++) nodes.push(r.addedNodes[j]);
-          }
-          if (r.removedNodes) {
-            for (let j = 0; j < r.removedNodes.length; j++) nodes.push(r.removedNodes[j]);
-          }
-          if (nodes.length === 0) return false;
-          const allOverlay = nodes.every(
-            (n) => n && n.nodeType === 1 && n.classList && n.classList.contains(OVERLAY_CLASS)
-          );
-          if (!allOverlay) return false;
-        }
-        return true;
+      function isCancelAttrValue(attrName, val) {
+        if (!val) return false;
+        const s = String(val);
+        if (attrName === 'data-testid') return s === 'input-cancel-button';
+        if (attrName === 'data-tooltip-id') return s === 'input-send-button-cancel-tooltip';
+        if (attrName === 'aria-label') return s.startsWith('Cancel (') || s.startsWith('取消生成');
+        return false;
       }
 
-      function isEditorOnlyMutation(records) {
-        if (!Array.isArray(records) || records.length === 0) return false;
+      function nodeMatchesOrContainsCancelBtn(node) {
+        if (!node || node.nodeType !== 1) return false;
+        if (node.classList && node.classList.contains(OVERLAY_CLASS)) return false;
+        try {
+          if (node.matches && node.matches(CANCEL_BTN_SELECTOR)) return true;
+          if (node.querySelector && node.querySelector(CANCEL_BTN_SELECTOR)) return true;
+        } catch {}
+        return false;
+      }
+
+      function isOwnOverlayRecord(r) {
+        if (!r) return true;
+        const target = r.target;
+        if (target && target.closest && target.closest('.' + OVERLAY_CLASS)) return true;
+        if (r.type === 'attributes') return false;
+        const nodes = [];
+        if (r.addedNodes) {
+          for (let j = 0; j < r.addedNodes.length; j++) nodes.push(r.addedNodes[j]);
+        }
+        if (r.removedNodes) {
+          for (let j = 0; j < r.removedNodes.length; j++) nodes.push(r.removedNodes[j]);
+        }
+        if (nodes.length === 0) return false;
+        return nodes.every(
+          (n) => n && n.nodeType === 1 && n.classList && n.classList.contains(OVERLAY_CLASS)
+        );
+      }
+
+      function inspectMutationBatch(records) {
+        const result = {
+          hasRelevant: false,
+          hasNonEditor: false,
+          cancelAdded: false,
+          cancelRemoved: false
+        };
+        if (!Array.isArray(records) || records.length === 0) return result;
         for (let i = 0; i < records.length; i++) {
           const r = records[i];
-          if (!r || r.type === 'attributes') return false;
+          if (isOwnOverlayRecord(r)) continue;
+          if (r.type === 'attributes') {
+            const attr = r.attributeName || '';
+            if (CANCEL_OBSERVED_ATTRS.has(attr)) {
+              const wasCancel = isCancelAttrValue(attr, r.oldValue);
+              const targetEl = r.target && r.target.nodeType === 1 ? r.target : null;
+              const curVal = targetEl && targetEl.getAttribute ? targetEl.getAttribute(attr) : '';
+              const isCancelAttrNow = isCancelAttrValue(attr, curVal);
+              const matchesCancelEl = Boolean(
+                targetEl && targetEl.matches && targetEl.matches(CANCEL_BTN_SELECTOR)
+              );
+              if (!wasCancel && !isCancelAttrNow && !matchesCancelEl) continue;
+              const matchesVisibleCancel = Boolean(matchesCancelEl && !isElementHidden(targetEl));
+              if (!wasCancel && matchesVisibleCancel) {
+                result.cancelAdded = true;
+                result.hasRelevant = true;
+                result.hasNonEditor = true;
+              } else if (wasCancel && !matchesVisibleCancel) {
+                result.cancelRemoved = true;
+                result.hasRelevant = true;
+                result.hasNonEditor = true;
+              }
+              continue;
+            }
+            result.hasRelevant = true;
+            result.hasNonEditor = true;
+            if (attr === 'hidden' && nodeMatchesOrContainsCancelBtn(r.target)) {
+              if (isElementHidden(r.target)) result.cancelRemoved = true;
+              else result.cancelAdded = true;
+            }
+            continue;
+          }
+
+          result.hasRelevant = true;
           const target = r.target;
           const targetEl = target && target.nodeType === 1 ? target : target && target.parentElement;
           if (!targetEl || !targetEl.closest || !targetEl.closest('[data-lexical-editor="true"]')) {
-            return false;
+            result.hasNonEditor = true;
+          }
+          if (r.addedNodes) {
+            for (let j = 0; j < r.addedNodes.length; j++) {
+              if (nodeMatchesOrContainsCancelBtn(r.addedNodes[j])) {
+                result.cancelAdded = true;
+                result.hasNonEditor = true;
+                break;
+              }
+            }
+          }
+          if (r.removedNodes) {
+            for (let j = 0; j < r.removedNodes.length; j++) {
+              if (nodeMatchesOrContainsCancelBtn(r.removedNodes[j])) {
+                result.cancelRemoved = true;
+                result.hasNonEditor = true;
+                break;
+              }
+            }
           }
         }
-        return true;
+        return result;
       }
 
       const observer =
         typeof MutationObserver !== 'undefined'
           ? new MutationObserver((records) => {
-              if (disposed || isOwnOverlayMutation(records)) return;
-              if (!isEditorOnlyMutation(records) && needsFastReconcile()) {
+              if (disposed) return;
+              const info = inspectMutationBatch(records);
+              if (!info.hasRelevant) return;
+              if (info.cancelAdded) {
+                tick();
+                if (info.cancelRemoved) {
+                  scheduleTick(CANCEL_SETTLE_DELAY_MS);
+                }
+                return;
+              }
+              if (info.hasNonEditor && needsFastReconcile()) {
                 scheduleFastReconcile();
               }
-              scheduleTick(280);
+              scheduleTick(info.cancelRemoved ? CANCEL_SETTLE_DELAY_MS : 280);
             })
           : null;
       if (observer && document.body) {
@@ -1338,7 +1823,15 @@
           childList: true,
           subtree: true,
           attributes: true,
-          attributeFilter: ['data-cascade-id', 'data-quotable-pane-cascade-id', 'hidden']
+          attributeOldValue: true,
+          attributeFilter: [
+            'data-cascade-id',
+            'data-quotable-pane-cascade-id',
+            'hidden',
+            'data-testid',
+            'data-tooltip-id',
+            'aria-label'
+          ]
         });
       }
 
@@ -1390,10 +1883,7 @@
 
       window.__ag_cleanup_fns.push(() => {
         disposed = true;
-        if (scanTimer) {
-          clearTimeout(scanTimer);
-          scanTimer = null;
-        }
+        cancelScheduledTick();
         cancelScheduledFastReconcile();
         for (const rafId of pendingRafs) {
           try {
@@ -1418,9 +1908,10 @@
           clearInflightState(st);
           clearRetryState(st);
         }
+        cancelInflightRequests(() => true);
+        armedFingerprints.clear();
         paneStates.clear();
         backgroundGenerating.clear();
-        dismissedFingerprints.clear();
         for (const ov of createdOverlays) {
           if (ov.parentElement) ov.parentElement.removeAttribute(HAS_SUGGESTION_ATTR);
           ov.remove();

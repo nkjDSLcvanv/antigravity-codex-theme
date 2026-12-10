@@ -1,6 +1,6 @@
 {
   "name": "antigravity-codex-theme",
-  "version": "1.5.9",
+  "version": "1.5.10",
   "minNodeVersion": "22.13.0",
   "fullMetricsNodeVersion": "22.13.0",
   "files": {
@@ -13,8 +13,8 @@
       "bytes": 10497
     },
     "daemon/cdp-bridge.mjs": {
-      "sha256": "b65ff88b9afce285698ed13097f8a20f7acd4147eec320f114549e15d172b839",
-      "bytes": 71531
+      "sha256": "9cf5249640985288784897f37132a1e687f307714c2aa2e763d1d819bfc73266",
+      "bytes": 72191
     },
     "daemon/cdp-relaunch.mjs": {
       "sha256": "a26fbdc61ea7ec95871e1d7ce1b25b78c3ecfcdbcc677cadbd3d59108897d8e3",
@@ -25,12 +25,12 @@
       "bytes": 2123
     },
     "daemon/paths.mjs": {
-      "sha256": "2ad346c5445c44853715168bef59ba8c432b72249e42226d15487a228c845777",
-      "bytes": 29017
+      "sha256": "f5b13c18ca99600ac546f4b3508ccc5a0f8e007ac2eba25ab89caccac28b02e4",
+      "bytes": 29018
     },
     "daemon/prompt-suggest.mjs": {
-      "sha256": "51a2a448cd7c554162473828be3f4ea5a188c8df6e8836d4fa0c677ed64d3405",
-      "bytes": 51214
+      "sha256": "77411b074d20b07c2d0e43f0310c33cd9cab4fc54123221f80935dac840e362e",
+      "bytes": 51469
     },
     "daemon/protobuf.mjs": {
       "sha256": "b8424744ae867c6265c649d731572e9334e8d053840f0c99a94167a29019baa1",
@@ -61,8 +61,8 @@
       "bytes": 156852
     },
     "installer/cdp-launch.mjs": {
-      "sha256": "d144e112da48cfea083c710b1cbe73546c9cf109d83fcb7b5488f5755df01cb6",
-      "bytes": 28826
+      "sha256": "d0500bcd6ae2d9019333ae62afec66d18166ee9155ae0c8794574c5b67c32275",
+      "bytes": 28827
     },
     "installer/env.mjs": {
       "sha256": "a3b1d58fa66d045e8299187f895c6003ba6e22ebb9420cff563df77830bca15d",
@@ -81,8 +81,8 @@
       "bytes": 27292
     },
     "runtime/00-head.js": {
-      "sha256": "8595c9615c4916cd52af47d15ffff0b844adade665f9dd5efb239cc31726f6ab",
-      "bytes": 21038
+      "sha256": "245ec748fc9d99f0146ea0e0000bb10a87ad6bfdeba35391b043c7e6a7763abf",
+      "bytes": 21039
     },
     "runtime/10-guards.js": {
       "sha256": "1512cbbd0e6b73171c022a8ac0d69a56f4c04b3b8e89a6b63427fa69413c1364",
@@ -121,8 +121,8 @@
       "bytes": 78200
     },
     "runtime/70-prompt-suggestions.js": {
-      "sha256": "330256802be91a0d05d76c700af374c2e32946a879525011e4181f8f9b9117ae",
-      "bytes": 52726
+      "sha256": "35988f0d82ac3cf14b6fc8f091b7cb27a9ede82e0202f12110e7b9442df9776e",
+      "bytes": 71389
     },
     "runtime/75-settings-ui.js": {
       "sha256": "2a9ebc79c7f9fc3cb948256caf3da49fa392f9531299baf05d0f03c059c765b9",

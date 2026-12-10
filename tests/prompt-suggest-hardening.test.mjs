@@ -8,6 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   PROMPT_SUGGEST_AGY_SETTINGS,
+  PROMPT_SUGGEST_SYSTEM_INSTRUCTION,
+  buildPromptSuggestionPrompt,
   cleanAgyConversation,
   cleanPromptSuggestionText,
   createPromptSuggestionEngine,
@@ -538,28 +540,37 @@ test('lazy start skips routine syncState spawns, sleeps on idle with .db cleanup
   assert.equal(engine.getStatus().standby, false);
 });
 
-test('cleanPromptSuggestionText enforces 60-char cap for CJK and 90-char cap for ASCII-dominant English text', () => {
-  const cjk60 = '请'.repeat(60);
-  const cjk61 = '请'.repeat(61);
-  assert.equal(cleanPromptSuggestionText(cjk60), cjk60);
-  assert.equal(cleanPromptSuggestionText(cjk61), '');
+test('cleanPromptSuggestionText enforces 100-char cap for CJK/mixed and 150-char cap for ASCII-dominant English text', () => {
+  assert.match(PROMPT_SUGGEST_SYSTEM_INSTRUCTION, /中文控制在 4~28 字以内，英文控制在 3~14 词以内/);
+  const builtPrompt = buildPromptSuggestionPrompt({ lastUser: 'hi', lastAssistant: 'done' });
+  assert.match(builtPrompt, /中文 4~28 字 \/ 英文 3~14 词/);
+
+  const cjk100 = '请'.repeat(100);
+  const cjk101 = '请'.repeat(101);
+  assert.equal(cleanPromptSuggestionText(cjk100), cjk100);
+  assert.equal(cleanPromptSuggestionText(cjk101), '');
+
+  const mixedCliBetween61And100 = '运行 node --disable-warning=ExperimentalWarning install.mjs doctor 检查注入状态';
+  assert.ok(mixedCliBetween61And100.length > 60 && mixedCliBetween61And100.length <= 100);
+  assert.equal(cleanPromptSuggestionText(mixedCliBetween61And100), mixedCliBetween61And100);
+
+  const mixedCjkOver100 = `帮我检查一下 ${'a'.repeat(95)}`;
+  assert.ok(mixedCjkOver100.length > 100);
+  assert.equal(cleanPromptSuggestionText(mixedCjkOver100), '');
 
   const english10Words = 'Run the unit tests and check whether any snapshots need updating now.';
-  assert.ok(english10Words.length > 60 && english10Words.length <= 90);
+  assert.ok(english10Words.length > 60 && english10Words.length <= 150);
   assert.equal(cleanPromptSuggestionText(english10Words), english10Words);
 
-  const ascii90 = 'a'.repeat(90);
-  const ascii91 = 'a'.repeat(91);
-  assert.equal(cleanPromptSuggestionText(ascii90), ascii90);
-  assert.equal(cleanPromptSuggestionText(ascii91), '');
+  const ascii150 = 'a'.repeat(150);
+  const ascii151 = 'a'.repeat(151);
+  assert.equal(cleanPromptSuggestionText(ascii150), ascii150);
+  assert.equal(cleanPromptSuggestionText(ascii151), '');
 
-  const englishSmartQuote = 'Run the unit tests and verify it’s passing across macOS, Linux, and Windows';
-  assert.ok(englishSmartQuote.length > 60 && englishSmartQuote.length <= 90);
+  const englishSmartQuote =
+    'Run the unit tests in tests/prompt-suggest-hardening.test.mjs and verify it’s passing across macOS, Linux, and Windows';
+  assert.ok(englishSmartQuote.length > 90 && englishSmartQuote.length <= 150);
   assert.equal(cleanPromptSuggestionText(englishSmartQuote), englishSmartQuote);
-
-  const mixedCjkOver60 = `帮我检查一下 ${'a'.repeat(58)}`;
-  assert.ok(mixedCjkOver60.length > 60);
-  assert.equal(cleanPromptSuggestionText(mixedCjkOver60), '');
 });
 
 test('cdp-bridge keeps worker in lazy standby on routine Settings open and toggle ON, starting eagerly only on explicit refresh/retry', async () => {

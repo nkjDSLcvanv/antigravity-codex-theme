@@ -839,7 +839,7 @@ class MockElement {
   }
 }
 
-function createPromptSuggestionsHarness({ modules = {}, historyObj = null, withRaf = true } = {}) {
+function createPromptSuggestionsHarness({ modules = {}, historyObj = null, withRaf = true, promptSuggestionModel = '' } = {}) {
   const part70Src = fs.readFileSync(
     path.join(ROOT_DIR, 'core', 'runtime', '70-prompt-suggestions.js'),
     'utf8'
@@ -853,6 +853,7 @@ function createPromptSuggestionsHarness({ modules = {}, historyObj = null, withR
   const winListeners = new Map();
   const observers = [];
   const requests = [];
+  const warmups = [];
   let nowMs = 1700000000000;
 
   const RealDate = Date;
@@ -1000,7 +1001,12 @@ function createPromptSuggestionsHarness({ modules = {}, historyObj = null, withR
     history,
     __ag_cleanup_fns: [],
     __agRequestPromptSuggestion(rawJson) {
-      requests.push(JSON.parse(rawJson));
+      const parsed = JSON.parse(rawJson);
+      if (parsed && parsed.warmupOnly) {
+        warmups.push(parsed);
+        return;
+      }
+      requests.push(parsed);
     },
     getSelection() {
       return {
@@ -1065,8 +1071,22 @@ function createPromptSuggestionsHarness({ modules = {}, historyObj = null, withR
     IS_SWARM_PLUGIN_FRAME: false,
     ENABLED: true,
     MODULES: Object.assign({ promptSuggestions: true, i18n: true }, modules),
+    boot: { userConfig: { promptSuggestionModel } },
     console
   };
+
+  function remount({ modules: nextModules = modules, enabled = true, promptSuggestionModel: nextModel = promptSuggestionModel } = {}) {
+    while (windowObj.__ag_cleanup_fns.length > 0) {
+      const fn = windowObj.__ag_cleanup_fns.shift();
+      fn();
+    }
+    sandbox.ENABLED = enabled;
+    sandbox.MODULES = Object.assign({ promptSuggestions: true, i18n: true }, nextModules);
+    sandbox.boot = { userConfig: { promptSuggestionModel: nextModel } };
+    vm.runInContext(`${part70Src}\nmountPromptSuggestions();`, sandbox, {
+      filename: '70-prompt-suggestions.js'
+    });
+  }
 
   vm.createContext(sandbox);
   vm.runInContext(`${part70Src}\nmountPromptSuggestions();`, sandbox, {
@@ -1232,6 +1252,7 @@ function createPromptSuggestionsHarness({ modules = {}, historyObj = null, withR
     history,
     body,
     requests,
+    warmups,
     observers,
     timers,
     rafs,
@@ -1242,7 +1263,8 @@ function createPromptSuggestionsHarness({ modules = {}, historyObj = null, withR
     flushTimers,
     advanceTime,
     flushRafs,
-    getVisibleOverlayText
+    getVisibleOverlayText,
+    remount
   };
 }
 
@@ -3066,4 +3088,581 @@ test('backend suggestion cache is keyed by model so switching promptSuggestionMo
 
   engine.stop({ terminateAll: true });
   spawned[1].finishExit(0, 'SIGTERM');
+});
+
+test('frontend preserves cached and in-flight suggestions across session switches without triggering on history (Issue #40)', () => {
+  const h = createPromptSuggestionsHarness({ promptSuggestionModel: 'gemini-4-hydrogen-low' });
+  const triggerBody = (target = h.body) => {
+    const obs = h.observers[h.observers.length - 1];
+    obs.trigger([{ type: 'childList', target, addedNodes: [], removedNodes: [] }]);
+    h.flushRafs();
+    h.flushTimers({ maxDelay: 1000 });
+  };
+
+  // 1) Reused editor: A completes -> switch to historical B (no overlay, no request) -> switch back to A (restored, no duplicate request)
+  const pane = h.makePane({
+    cascadeId: 'conv-switch-alpha',
+    userText: '帮我检查登录接口',
+    assistantText: '登录接口鉴权校验已完成。'
+  });
+  h.body.appendChild(pane.view);
+  h.finishGeneration(pane);
+  assert.equal(h.requests.length, 1);
+  h.window.__ag_on_prompt_suggestion(h.requests[0].reqId, {
+    ok: true,
+    completed: true,
+    suggestion: '补充 token 过期单测'
+  });
+  assert.equal(h.getVisibleOverlayText(pane.host), '补充 token 过期单测');
+  assert.equal(typeof h.window.localStorage, 'undefined', 'cache stays strictly in memory without requiring localStorage');
+
+  pane.view.setAttribute('data-cascade-id', 'conv-switch-bravo');
+  pane.userEl.textContent = '历史问题B';
+  pane.assistantEl.textContent = '历史回复B。';
+  triggerBody(pane.view);
+  assert.equal(h.getVisibleOverlayText(pane.host), '', 'historical Session B must not show A suggestion');
+  assert.equal(h.requests.length, 1, 'visiting historical Session B must not trigger a new request');
+
+  pane.view.setAttribute('data-cascade-id', 'conv-switch-alpha');
+  pane.userEl.textContent = '帮我检查登录接口';
+  pane.assistantEl.textContent = '登录接口鉴权校验已完成。';
+  triggerBody(pane.view);
+  assert.equal(h.getVisibleOverlayText(pane.host), '补充 token 过期单测', 'returning to Session A restores cached suggestion');
+  assert.equal(h.requests.length, 1, 'restoring cached suggestion must not reissue request');
+
+  // 2) Virtual-scroll fallback: only matches when lastUser is empty inside a valid cascade scope
+  pane.userEl.textContent = '';
+  triggerBody(pane.view);
+  assert.equal(h.getVisibleOverlayText(pane.host), '补充 token 过期单测', 'missing user bubble due to virtual scroll falls back by scope + assistant tail hash');
+
+  pane.userEl.textContent = '另一轮不同提问';
+  triggerBody(pane.view);
+  assert.equal(h.getVisibleOverlayText(pane.host), '', 'non-empty differing lastUser must not reuse previous scoped fallback');
+
+  // 3) Destroyed and remounted editor node restores cached suggestion
+  h.body.removeChild(pane.view);
+  const remountedA = h.makePane({
+    cascadeId: 'conv-switch-alpha',
+    userText: '帮我检查登录接口',
+    assistantText: '登录接口鉴权校验已完成。'
+  });
+  h.body.appendChild(remountedA.view);
+  triggerBody();
+  assert.equal(h.getVisibleOverlayText(remountedA.host), '补充 token 过期单测', 'remounted editor restores Session A suggestion');
+  assert.equal(h.requests.length, 1);
+
+  // 4) Escape dismissal while virtual scroll omits user bubble also suppresses full-turn fingerprint when user text returns
+  remountedA.userEl.textContent = '';
+  triggerBody(remountedA.view);
+  assert.equal(h.getVisibleOverlayText(remountedA.host), '补充 token 过期单测');
+  remountedA.editor.focus();
+  h.document.dispatchEvent('keydown', { key: 'Escape' });
+  assert.equal(h.getVisibleOverlayText(remountedA.host), '');
+  remountedA.userEl.textContent = '帮我检查登录接口';
+  triggerBody(remountedA.view);
+  assert.equal(h.getVisibleOverlayText(remountedA.host), '', 'dismissed scoped suggestion must stay hidden after user bubble remounts');
+
+  // 5) Starting a new generation in the same scope clears stale scoped fallback before virtual-scroll check
+  const cancelBtn = h.document.createElement('BUTTON');
+  cancelBtn.setAttribute('data-testid', 'input-cancel-button');
+  remountedA.view.setAttribute('data-cascade-id', 'conv-switch-charlie');
+  remountedA.userEl.textContent = '第一轮';
+  remountedA.assistantEl.textContent = '已完成当前步骤。';
+  h.finishGeneration(remountedA);
+  assert.equal(h.requests.length, 2);
+  h.window.__ag_on_prompt_suggestion(h.requests[1].reqId, {
+    ok: true,
+    completed: true,
+    suggestion: '继续下一步'
+  });
+  assert.equal(h.getVisibleOverlayText(remountedA.host), '继续下一步');
+  remountedA.composer.appendChild(cancelBtn);
+  triggerBody(remountedA.composer);
+  remountedA.composer.removeChild(cancelBtn);
+  remountedA.userEl.textContent = '';
+  triggerBody(remountedA.composer);
+  assert.equal(h.getVisibleOverlayText(remountedA.host), '', 'new generation must invalidate previous turn scope fallback');
+
+  // 6) Placeholder cascadeId never reads scoped fallback when lastUser disappears
+  h.location.pathname = '/c/conversation';
+  const placeholderPane = h.makePane({
+    cascadeId: 'conversation',
+    userText: '草稿提问',
+    assistantText: '草稿回复内容较长用于触发预测。'
+  });
+  h.body.removeChild(remountedA.view);
+  h.body.appendChild(placeholderPane.view);
+  h.finishGeneration(placeholderPane);
+  const reqPlaceholder = h.requests[h.requests.length - 1];
+  h.window.__ag_on_prompt_suggestion(reqPlaceholder.reqId, {
+    ok: true,
+    completed: true,
+    suggestion: '完善草稿'
+  });
+  placeholderPane.userEl.textContent = '';
+  triggerBody(placeholderPane.view);
+  assert.equal(h.getVisibleOverlayText(placeholderPane.host), '', 'placeholder cascadeId must not use scope fallback');
+  h.location.pathname = '/c/conv-alpha';
+
+  // 7) In-flight request finishing while viewing another session is cached and restored on return
+  const paneD = h.makePane({
+    cascadeId: 'conv-inflight-delta',
+    userText: '分析性能瓶颈',
+    assistantText: '已定位慢查询索引缺失。'
+  });
+  h.body.removeChild(placeholderPane.view);
+  h.body.appendChild(paneD.view);
+  const beforeDelta = h.requests.length;
+  h.finishGeneration(paneD);
+  assert.equal(h.requests.length, beforeDelta + 1);
+  const reqDelta = h.requests[beforeDelta].reqId;
+
+  paneD.view.setAttribute('data-cascade-id', 'conv-inflight-other');
+  paneD.userEl.textContent = '其他会话';
+  paneD.assistantEl.textContent = '其他回复内容。';
+  triggerBody(paneD.view);
+  h.window.__ag_on_prompt_suggestion(reqDelta, {
+    ok: true,
+    completed: true,
+    suggestion: '生成复合索引迁移脚本'
+  });
+  assert.equal(h.getVisibleOverlayText(paneD.host), '', 'late callback must not render inside the other session');
+
+  paneD.view.setAttribute('data-cascade-id', 'conv-inflight-delta');
+  paneD.userEl.textContent = '分析性能瓶颈';
+  paneD.assistantEl.textContent = '已定位慢查询索引缺失。';
+  triggerBody(paneD.view);
+  assert.equal(h.getVisibleOverlayText(paneD.host), '生成复合索引迁移脚本', 'returning after background completion displays cached result');
+  assert.equal(h.requests.length, beforeDelta + 1, 'no duplicate request issued');
+
+  // 8) Switching away and back while still in-flight deduplicates and renders once the original request resolves
+  const paneE = h.makePane({
+    cascadeId: 'conv-inflight-echo',
+    userText: '重构缓存层',
+    assistantText: '缓存接口拆分完成。'
+  });
+  h.body.removeChild(paneD.view);
+  h.body.appendChild(paneE.view);
+  const beforeEcho = h.requests.length;
+  h.finishGeneration(paneE);
+  assert.equal(h.requests.length, beforeEcho + 1);
+  const reqEcho = h.requests[beforeEcho].reqId;
+
+  paneE.view.setAttribute('data-cascade-id', 'conv-inflight-other');
+  triggerBody(paneE.view);
+  paneE.view.setAttribute('data-cascade-id', 'conv-inflight-echo');
+  triggerBody(paneE.view);
+  assert.equal(h.requests.length, beforeEcho + 1, 'round-tripping while in-flight must not duplicate the request');
+  h.window.__ag_on_prompt_suggestion(reqEcho, {
+    ok: true,
+    completed: true,
+    suggestion: '运行缓存回归测试'
+  });
+  assert.equal(h.getVisibleOverlayText(paneE.host), '运行缓存回归测试', 'in-flight response renders immediately after round-trip');
+
+  // 9) Tab accept clears cached suggestion across switch
+  const origDispatch = paneE.editor.dispatchEvent.bind(paneE.editor);
+  paneE.editor.dispatchEvent = (ev) => {
+    if (ev && ev.type === 'beforeinput' && ev.data) paneE.editor.textContent = ev.data;
+    return origDispatch(ev);
+  };
+  paneE.editor.focus();
+  h.document.dispatchEvent('keydown', { key: 'Tab' });
+  h.flushRafs();
+  paneE.editor.textContent = '';
+  paneE.view.setAttribute('data-cascade-id', 'conv-inflight-other');
+  triggerBody(paneE.view);
+  paneE.view.setAttribute('data-cascade-id', 'conv-inflight-echo');
+  triggerBody(paneE.view);
+  assert.equal(h.getVisibleOverlayText(paneE.host), '', 'accepted suggestion must remain cleared after switching back');
+
+  for (const fn of h.window.__ag_cleanup_fns) fn();
+});
+
+test('frontend re-arms on late DOM drift while in-flight and scopes persisted memory cache to model & enabled state (Issue #40)', () => {
+  const h = createPromptSuggestionsHarness({ promptSuggestionModel: 'gemini-4-hydrogen-low' });
+  const triggerView = (target) => {
+    const obs = h.observers[h.observers.length - 1];
+    obs.trigger([{ type: 'childList', target, addedNodes: [], removedNodes: [] }]);
+    h.flushRafs();
+    h.flushTimers({ maxDelay: 1000 });
+  };
+
+  // 1) Late DOM drift during inflight re-arms and drops the superseded request callback
+  const pane = h.makePane({
+    cascadeId: 'conv-drift-alpha',
+    userText: '总结本次变更',
+    assistantText: '已完成第一部分修改。'
+  });
+  h.body.appendChild(pane.view);
+  h.finishGeneration(pane);
+  assert.equal(h.requests.length, 1);
+  const staleReqId = h.requests[0].reqId;
+
+  pane.assistantEl.textContent = '已完成第一部分修改，并附带回归测试说明。';
+  triggerView(pane.view);
+  assert.equal(h.requests.length, 2, 'late trailing DOM render while in-flight must re-arm and re-request');
+  const freshReqId = h.requests[1].reqId;
+
+  h.window.__ag_on_prompt_suggestion(staleReqId, {
+    ok: true,
+    completed: true,
+    suggestion: '过期建议'
+  });
+  assert.equal(h.getVisibleOverlayText(pane.host), '', 'superseded in-flight callback must be ignored');
+
+  h.window.__ag_on_prompt_suggestion(freshReqId, {
+    ok: true,
+    completed: true,
+    suggestion: '整理发版说明'
+  });
+  assert.equal(h.getVisibleOverlayText(pane.host), '整理发版说明');
+
+  // 2) Same-model hot reload preserves cached suggestion without re-requesting
+  h.remount({ promptSuggestionModel: 'gemini-4-hydrogen-low' });
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.getVisibleOverlayText(pane.host), '整理发版说明', 'same-model hot reload restores cached suggestion');
+  assert.equal(h.requests.length, 2);
+
+  // 3) Switching promptSuggestionModel clears persisted memory cache
+  h.remount({ promptSuggestionModel: 'gemini-4-carbon-low' });
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.getVisibleOverlayText(pane.host), '', 'model switch must drop previous model cache');
+  assert.equal(h.requests.length, 2, 'clearing cache on model switch must not false-trigger on idle turn');
+
+  // 4) Disabling the module deletes window.__ag_ps_persist
+  assert.ok(h.window.__ag_ps_persist);
+  h.remount({ modules: { promptSuggestions: false }, promptSuggestionModel: 'gemini-4-carbon-low' });
+  assert.equal(h.window.__ag_ps_persist, undefined, 'disabling promptSuggestions must clear persisted memory cache');
+});
+
+test('backend engine.warmup() pre-warms standby worker, refreshes idle sleep timer, respects guards, and cdp-bridge handles warmupOnly', async () => {
+  const spawned = [];
+  let enabled = true;
+  let nowMs = 1700000000000;
+  const cfg = {
+    enabled: true,
+    promptSuggestionModel: 'gemini-4-hydrogen-low',
+    modules: { promptSuggestions: true }
+  };
+  const engine = createPromptSuggestionEngine({
+    platform: 'darwin',
+    getConfig: () => (enabled ? cfg : { ...cfg, modules: { promptSuggestions: false } }),
+    resolveBin: () => '/usr/local/bin/agy',
+    spawnImpl: (bin, args, opts) => {
+      const c = createMockChild(bin, args, opts);
+      spawned.push(c);
+      return c;
+    },
+    cleanConversationImpl: () => {},
+    idleSleepMs: 60,
+    restartGraceMs: 5,
+    now: () => nowMs
+  });
+
+  // 1) warmup() spawns and warms standby worker ahead of suggestWithMeta()
+  assert.equal(engine.getStatus().standby, true);
+  assert.equal(engine.warmup(), true);
+  assert.equal(spawned.length, 1);
+  const w1 = spawned[0];
+  warmWorker(w1, '11111111-1111-4111-8111-111111111111');
+  assert.equal(engine.getStatus().warmed, true);
+
+  const p1 = engine.suggestWithMeta({
+    fingerprint: 'fp-prewarm-1',
+    conversationId: 'conv-prewarm-1',
+    lastUser: '运行测试',
+    lastAssistant: '全部单元测试已通过。'
+  });
+  assert.equal(spawned.length, 1, 'pre-warmed worker must serve suggestWithMeta without extra spawn');
+  assert.equal(w1.written.length, 2, 'only warmup + 1 prompt turn written');
+  w1.emitStdout({ event: 'result', result: { status: 'OK', response: '提交这次改动' } });
+  assert.deepEqual(await p1, { completed: true, suggestion: '提交这次改动' });
+  assert.equal(engine.getStatus().turns, 1);
+
+  // 2) Calling warmup() while already warmed & idle resets idleSleepMs
+  await wait(35);
+  assert.equal(engine.warmup(), true);
+  await wait(35);
+  assert.equal(w1.signals.length, 0, 'warmup() must refresh idleSleepMs so worker survives past original deadline');
+  assert.equal(engine.getStatus().running, true);
+
+  // Idle timer still fires after a full idleSleepMs of inactivity
+  assert.equal(await waitFor(() => w1.signals.includes('SIGTERM'), { timeoutMs: 400 }), true);
+  w1.finishExit(0, 'SIGTERM');
+  assert.equal(engine.getStatus().standby, true);
+
+  // 3) Disabled guard blocks warmup()
+  enabled = false;
+  assert.equal(engine.warmup(), false);
+  assert.equal(spawned.length, 1);
+  enabled = true;
+
+  // 4) Error backoff (nextRetryAt) blocks warmup() until backoff expires
+  assert.equal(engine.warmup(), true);
+  assert.equal(spawned.length, 2);
+  const w2 = spawned[1];
+  w2.stderr.emit('data', Buffer.from('unexpected startup crash'));
+  w2.finishExit(1, null);
+  assert.equal(engine.warmup(), false, 'warmup() must respect worker error backoff window');
+  assert.equal(spawned.length, 2);
+
+  // 5) blockedModel (invalid_model) blocks warmup()
+  nowMs += 10000;
+  assert.equal(engine.warmup(), true);
+  assert.equal(spawned.length, 3);
+  const w3 = spawned[2];
+  w3.emitStdout({ event: 'init' });
+  w3.emitStdout({
+    event: 'result',
+    is_error: true,
+    result: { status: 'ERROR', error: 'Invalid model selection: unknown model' }
+  });
+  w3.finishExit(1, null);
+  assert.equal(engine.getStatus().errorCode, 'invalid_model');
+  assert.equal(engine.warmup(), false, 'warmup() must not respawn when model is blocked');
+  assert.equal(spawned.length, 3);
+  engine.stop({ terminateAll: true });
+
+  // 6) cdp-bridge.mjs __agRequestPromptSuggestion handles warmupOnly with and without reqId
+  const cdp = await createSingleTargetCdpHarness({
+    targetId: 'target-warmup',
+    targetUrl: 'http://127.0.0.1/c/11111111-1111-1111-1111-111111111111',
+    usePortFile: false
+  });
+  let warmupCalls = 0;
+  let suggestCalls = 0;
+  const mgr = createCdpManager({
+    bundleCtrl: {
+      rebuildBundleIfNeeded: () => false,
+      getState: () => ({
+        activeConfig: {
+          enabled: true,
+          modules: { metrics: false, promptSuggestions: true, sshRemote: false },
+          allowedOrigins: ['http://127.0.0.1'],
+          endpoints: [cdp.makeEndpoint()]
+        },
+        cachedInjectScript: 'void 0;',
+        cachedPatchVersion: '1.5.9-test'
+      })
+    },
+    metricsReader: { parseConversationMetrics: () => null },
+    promptSuggester: {
+      warmup: () => {
+        warmupCalls += 1;
+        return true;
+      },
+      suggestWithMeta: async () => {
+        suggestCalls += 1;
+        return { completed: true, suggestion: 'ok' };
+      },
+      syncState: () => {},
+      stop: () => {}
+    },
+    hasSqlite: () => false,
+    runOnce: true
+  });
+
+  try {
+    await mgr.sync();
+    // Fire-and-forget warmupOnly (no reqId) -> calls warmup(), emits zero Runtime.evaluate replies
+    cdp.fireBinding('__agRequestPromptSuggestion', { warmupOnly: true });
+    assert.equal(await waitFor(() => warmupCalls === 1), true);
+    await wait(15);
+    assert.equal(cdp.promptReplies.length, 0, 'fire-and-forget warmupOnly without reqId must skip Runtime.evaluate');
+    assert.equal(suggestCalls, 0);
+
+    // Explicit reqId warmupOnly -> replies { ok: true, completed: true, warmup: true, suggestion: '' }
+    const reply = await cdp.callPromptBinding({ reqId: 'warm-1', warmupOnly: true });
+    assert.deepEqual(reply, {
+      reqId: 'warm-1',
+      payload: { ok: true, completed: true, warmup: true, suggestion: '' }
+    });
+    assert.equal(warmupCalls, 2);
+    assert.equal(suggestCalls, 0);
+  } finally {
+    await cdp.close(mgr);
+  }
+});
+
+test('frontend pre-warms on submit/generation and catches <280ms fast edges, in-place cancel attributes, and Fiber-only runs without idle overhead', () => {
+  const h = createPromptSuggestionsHarness();
+  const pane = h.makePane({
+    cascadeId: 'conv-sens-1',
+    userText: '第一轮问题',
+    assistantText: '第一轮已完成。'
+  });
+  h.body.appendChild(pane.view);
+  h.advanceTime(400);
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.warmups.length, 0);
+
+  // 1) Enter in non-empty editor triggers rising-edge pre-warm (without preventDefault), Shift+Enter does not, and cooldown/keepalive throttle
+  pane.editor.focus();
+  pane.editor.textContent = '帮我看下这个报错';
+  const shiftEnterEv = h.document.dispatchEvent('keydown', { key: 'Enter', shiftKey: true });
+  assert.equal(shiftEnterEv.defaultPrevented, false);
+  assert.equal(h.warmups.length, 0, 'Shift+Enter must not trigger pre-warm');
+
+  const enterEv = h.document.dispatchEvent('keydown', { key: 'Enter' });
+  assert.equal(enterEv.defaultPrevented, false, 'Enter pre-warm must not block native submission');
+  assert.equal(h.warmups.length, 1, 'Enter on non-empty editor must emit warmupOnly');
+
+  // Cooldown blocks repeat rising-edge warmup within 5s (both another Enter and immediate generating edge)
+  h.advanceTime(1000);
+  h.document.dispatchEvent('keydown', { key: 'Enter' });
+  assert.equal(h.warmups.length, 1, '5s rising-edge cooldown suppresses duplicate warmup');
+
+  pane.editor.textContent = '';
+  const cancelBtn = h.document.createElement('BUTTON');
+  cancelBtn.setAttribute('data-testid', 'input-cancel-button');
+  pane.composer.appendChild(cancelBtn);
+  h.observers[0].trigger([{ type: 'childList', target: pane.composer, addedNodes: [cancelBtn], removedNodes: [] }]);
+  assert.equal(h.warmups.length, 1, 'rising-edge cooldown avoids redundant ping right after Enter');
+
+  // Ongoing generation keepalive is throttled by 60s
+  h.advanceTime(10000);
+  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
+  h.advanceTime(300);
+  assert.equal(h.warmups.length, 1, 'ongoing generation must wait 60s before keepalive warmup');
+
+  h.advanceTime(60000);
+  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
+  h.advanceTime(300);
+  assert.equal(h.warmups.length, 2, 'ongoing generation emits keepalive warmup after 60s');
+
+  // Cleanly end turn 1
+  pane.composer.removeChild(cancelBtn);
+  pane.assistantEl.textContent = '报错已定位并修复。';
+  h.observers[0].trigger([{ type: 'childList', target: pane.composer, addedNodes: [], removedNodes: [cancelBtn] }]);
+  h.advanceTime(50);
+  assert.equal(h.requests.length, 1);
+  h.window.__ag_on_prompt_suggestion(h.requests[0].reqId, { ok: true, completed: true, suggestion: '运行单元测试' });
+
+  // 2) <280ms fast generation (20ms add->remove) + unrelated childList 10ms later still settles at 50ms
+  h.advanceTime(6000); // past 5s warmup cooldown
+  const warmupsBeforeFast = h.warmups.length;
+  pane.composer.appendChild(cancelBtn);
+  h.observers[0].trigger([{ type: 'childList', target: pane.composer, addedNodes: [cancelBtn], removedNodes: [] }]);
+  assert.equal(h.warmups.length, warmupsBeforeFast + 1, 'cancelBtn mount immediately pre-warms');
+
+  h.advanceTime(20);
+  pane.composer.removeChild(cancelBtn);
+  pane.assistantEl.textContent = '20ms 极速回复完成。';
+  h.observers[0].trigger([{ type: 'childList', target: pane.composer, addedNodes: [], removedNodes: [cancelBtn] }]);
+
+  // Unrelated childList mutation 10ms later must NOT postpone the 50ms cancel-settle timer
+  h.advanceTime(10);
+  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
+  h.advanceTime(40); // 10 + 40 = 50ms since cancelBtn removal
+  assert.equal(h.requests.length, 2, '<280ms fast generation must trigger at 50ms despite unrelated mutations');
+  h.window.__ag_on_prompt_suggestion(h.requests[1].reqId, { ok: true, completed: true, suggestion: '检查结果' });
+
+  // 3) <280ms quick switch right after cancel-button mount records backgroundGenerating
+  pane.composer.appendChild(cancelBtn);
+  h.observers[0].trigger([{ type: 'childList', target: pane.composer, addedNodes: [cancelBtn], removedNodes: [] }]);
+  h.advanceTime(15);
+  pane.composer.removeChild(cancelBtn);
+  pane.view.setAttribute('data-cascade-id', 'conv-sens-other');
+  pane.assistantEl.textContent = '其他历史会话。';
+  h.history.pushState({}, '', '/c/conv-sens-other');
+  h.advanceTime(300);
+  assert.equal(h.requests.length, 2, 'switching to idle historical session must not trigger');
+
+  pane.view.setAttribute('data-cascade-id', 'conv-sens-1');
+  pane.assistantEl.textContent = '切走期间后台完成的回复。';
+  h.history.pushState({}, '', '/c/conv-sens-1');
+  h.advanceTime(300);
+  assert.equal(h.requests.length, 3, 'returning after <280ms quick switch while generating must arm');
+  h.window.__ag_on_prompt_suggestion(h.requests[2].reqId, { ok: true, completed: true, suggestion: '' });
+
+  // 4) Unrelated aria-label attribute mutations cause zero rAFs/timers/layout reads, while in-place Send<->Cancel attribute toggle triggers
+  let layoutReads = 0;
+  const origEditorRect = pane.editor.getBoundingClientRect.bind(pane.editor);
+  pane.editor.getBoundingClientRect = () => {
+    layoutReads += 1;
+    return origEditorRect();
+  };
+  const unrelatedBtn = h.document.createElement('BUTTON');
+  unrelatedBtn.setAttribute('aria-label', 'Copy code');
+  pane.view.appendChild(unrelatedBtn);
+  h.advanceTime(300); // settle append
+  layoutReads = 0;
+
+  unrelatedBtn.setAttribute('aria-label', '复制代码');
+  h.observers[0].trigger([
+    { type: 'attributes', attributeName: 'aria-label', target: unrelatedBtn, oldValue: 'Copy code' }
+  ]);
+  assert.equal(h.rafs.size, 0, 'unrelated aria-label mutation must not schedule rAF');
+  assert.equal(h.timers.size, 0, 'unrelated aria-label mutation must not schedule tick timer');
+  assert.equal(layoutReads, 0, 'unrelated aria-label mutation must do zero layout reads');
+
+  const toggleBtn = h.document.createElement('BUTTON');
+  toggleBtn.setAttribute('data-testid', 'input-send-button');
+  toggleBtn.setAttribute('aria-label', 'Send');
+  pane.composer.appendChild(toggleBtn);
+  h.advanceTime(300);
+
+  // Toggle Send -> Cancel in-place via attributes
+  toggleBtn.setAttribute('data-testid', 'input-cancel-button');
+  toggleBtn.setAttribute('aria-label', 'Cancel (Esc)');
+  h.observers[0].trigger([
+    { type: 'attributes', attributeName: 'data-testid', target: toggleBtn, oldValue: 'input-send-button' },
+    { type: 'attributes', attributeName: 'aria-label', target: toggleBtn, oldValue: 'Send' }
+  ]);
+
+  // Toggle Cancel -> Send in-place via attributes
+  toggleBtn.setAttribute('data-testid', 'input-send-button');
+  toggleBtn.setAttribute('aria-label', 'Send');
+  pane.assistantEl.textContent = '原地切换发送按钮后生成的新回复。';
+  h.observers[0].trigger([
+    { type: 'attributes', attributeName: 'data-testid', target: toggleBtn, oldValue: 'input-cancel-button' },
+    { type: 'attributes', attributeName: 'aria-label', target: toggleBtn, oldValue: 'Cancel (Esc)' }
+  ]);
+  h.advanceTime(50);
+  assert.equal(h.requests.length, 4, 'in-place Send<->Cancel attribute toggle must trigger prediction');
+  h.window.__ag_on_prompt_suggestion(h.requests[3].reqId, { ok: true, completed: true, suggestion: '' });
+
+  // 5) Continuous 100ms streaming mutations during React Fiber-only run are not starved past MAX_TICK_WAIT_MS (600ms)
+  h.advanceTime(6000);
+  let fiberStatus = 2;
+  pane.editor['__reactFiber$test'] = {
+    memoizedProps: {},
+    return: {
+      memoizedProps: {
+        value: {
+          cascadeContext: {
+            state: {
+              agentStateProvider: {
+                getState: () => ({
+                  conversationId: 'conv-sens-1',
+                  executorLoopStatus: fiberStatus
+                })
+              }
+            }
+          }
+        }
+      },
+      return: null
+    }
+  };
+
+  const warmupsBeforeStream = h.warmups.length;
+  for (let i = 0; i < 7; i++) {
+    h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
+    h.advanceTime(100);
+  }
+  assert.equal(
+    h.warmups.length,
+    warmupsBeforeStream + 1,
+    'MAX_TICK_WAIT_MS (600ms) anti-starvation must sample Fiber-only generating state even under 100ms streaming bursts'
+  );
+
+  fiberStatus = 1;
+  pane.assistantEl.textContent = '流式 Fiber 会话最终输出完成。';
+  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
+  h.advanceTime(300);
+  assert.equal(h.requests.length, 5, 'ending Fiber-only run must arm and issue suggestion request');
+
+  for (const fn of h.window.__ag_cleanup_fns) fn();
 });
