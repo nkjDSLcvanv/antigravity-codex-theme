@@ -4541,3 +4541,81 @@ test('multiline paste fallback inserts each paragraph at the last paragraph care
   assert.deepEqual(pane.editor.children.map((p) => p.textContent), ['Start', 'here and run', 'the tests']);
   assert.equal(h.getVisibleOverlayText(pane.host), '');
 });
+
+test('Split-screen IME composition and keyCode 229 in one pane or external input must not hide or bounce another pane overlay', () => {
+  const h = createPromptSuggestionsHarness({ triggerMode: 'all' });
+  const mainPane = h.makePane({
+    cascadeId: 'conv-split-main',
+    userText: '检查主会话状态',
+    assistantText: '主会话已经完成巡检，等待你的下一步指令。'
+  });
+  const sidePane = h.makePane({
+    kind: 'side',
+    cascadeId: 'conv-split-side',
+    userText: '帮我分析边界条件',
+    assistantText: '结论应精确限定为整题成败预测，是否按选项 A 同步并启动实验？'
+  });
+  mainPane.editor.style.minHeight = '40px';
+  sidePane.editor.style.minHeight = '40px';
+  h.body.appendChild(mainPane.view);
+  h.body.appendChild(sidePane.view);
+
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 2);
+
+  const mainReq = h.requests.find((r) => r.conversationId === 'conv-split-main');
+  const sideReq = h.requests.find((r) => r.conversationId === 'conv-split-side');
+  h.window.__ag_on_prompt_suggestion(mainReq.reqId, {
+    ok: true,
+    completed: true,
+    suggestion: '继续观察下一轮日志。'
+  });
+  h.window.__ag_on_prompt_suggestion(sideReq.reqId, {
+    ok: true,
+    completed: true,
+    suggestion: '明白了，这个边界说得很清楚。直接按选项 A 同步到 ssh 14 并启动 Stage-1A 对比实验吧。'
+  });
+
+  const mainOv = mainPane.host.querySelector('.ag-prompt-ghost-overlay');
+  const sideOv = sidePane.host.querySelector('.ag-prompt-ghost-overlay');
+  assert.equal(mainOv.hidden, false);
+  assert.equal(sideOv.hidden, false);
+  sideOv.scrollHeight = 64;
+  h.window.dispatchEvent('resize');
+  assert.equal(sidePane.editor.style.minHeight, '64px', 'side pane multi-line suggestion expanded to 64px');
+
+  // 1) Typing Chinese IME (keyCode 229 -> compositionstart -> input -> compositionend) in mainPane
+  //    MUST hide only mainPane and NEVER hide or shrink sidePane!
+  mainPane.editor.focus();
+  h.document.dispatchEvent('keydown', { key: 'Process', keyCode: 229, target: mainPane.editor });
+  assert.equal(mainOv.hidden, true, 'mainPane overlay hides on keyCode 229');
+  assert.equal(sideOv.hidden, false, 'sidePane overlay must stay visible when mainPane presses IME key');
+  assert.equal(sidePane.editor.style.minHeight, '64px', 'sidePane composer height must not shrink/bounce');
+
+  h.document.dispatchEvent('compositionstart', { target: mainPane.editor });
+  assert.equal(mainOv.hidden, true);
+  assert.equal(sideOv.hidden, false, 'sidePane overlay must stay visible during mainPane IME composition');
+  assert.equal(sidePane.editor.style.minHeight, '64px');
+
+  mainPane.editor.textContent = '打发';
+  h.document.dispatchEvent('input', { target: mainPane.editor });
+  h.document.dispatchEvent('compositionend', { target: mainPane.editor });
+  h.flushRafs();
+  assert.equal(mainOv.hidden, true, 'mainPane typed non-matching text -> stays hidden');
+  assert.equal(sideOv.hidden, false, 'sidePane overlay remains visible after mainPane compositionend');
+  assert.equal(sidePane.editor.style.minHeight, '64px');
+
+  // 2) Typing Chinese IME in an unrelated non-editor <input> (e.g., sidebar search) must not hide sidePane either
+  const searchInput = h.document.createElement('input');
+  h.body.appendChild(searchInput);
+  searchInput.focus();
+  h.document.dispatchEvent('keydown', { key: 'Process', keyCode: 229, target: searchInput });
+  h.document.dispatchEvent('compositionstart', { target: searchInput });
+  assert.equal(sideOv.hidden, false, 'non-editor input IME must not hide chat ghost overlay');
+  assert.equal(sidePane.editor.style.minHeight, '64px');
+  h.document.dispatchEvent('compositionend', { target: searchInput });
+  h.flushRafs();
+  assert.equal(sideOv.hidden, false);
+
+  for (const fn of h.window.__ag_cleanup_fns) fn();
+});

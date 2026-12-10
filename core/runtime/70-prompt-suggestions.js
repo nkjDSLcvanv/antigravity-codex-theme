@@ -109,8 +109,10 @@
 
       let disposed = false;
       let reqSeq = 0;
-      let isComposing = false;
-      let hiddenForImeKey229 = false;
+      const composingEditors = new Set();
+      let imeKey229Editor = null;
+      let globalComposingFallback = false;
+      let globalImeKey229Fallback = false;
       let imeKey229RafId = null;
       let isAccepting = false;
       let scanTimer = null;
@@ -141,6 +143,39 @@
           if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id);
           else clearTimeout(id);
         } catch {}
+      }
+
+      function resolveEventEditor(e) {
+        try {
+          const t = e && e.target;
+          const targetEl = t && t.nodeType === 1 ? t : t && t.parentElement;
+          if (targetEl && targetEl.closest) {
+            const ed = targetEl.closest('[data-lexical-editor="true"]');
+            if (ed) return ed;
+          }
+        } catch {}
+        try {
+          const activeEl = document.activeElement;
+          if (activeEl && activeEl.closest) {
+            const ed = activeEl.closest('[data-lexical-editor="true"]');
+            if (ed) return ed;
+          }
+        } catch {}
+        return null;
+      }
+
+      function isUnscopedImeEvent(e) {
+        const t = e && e.target;
+        const hasSpecificTarget = Boolean(t && t !== document && t !== document.body && t !== window);
+        if (hasSpecificTarget) return false;
+        const activeEl = document.activeElement;
+        return !activeEl || activeEl === document.body;
+      }
+
+      function isEditorImeComposing(editor) {
+        if (globalComposingFallback || globalImeKey229Fallback) return true;
+        if (!editor) return false;
+        return composingEditors.has(editor) || imeKey229Editor === editor;
       }
 
       function isValidCascadeId(raw) {
@@ -536,6 +571,11 @@
             restoreEditorMinHeight(editor, st);
             clearInflightState(st);
             clearRetryState(st);
+            composingEditors.delete(editor);
+            if (imeKey229Editor === editor) {
+              cancelImeKey229Raf();
+              imeKey229Editor = null;
+            }
             paneStates.delete(editor);
           }
         }
@@ -1677,8 +1717,7 @@
             state.currentSuggestion &&
             state.currentFingerprint &&
             !dismissedFingerprints.has(state.currentFingerprint) &&
-            !isComposing &&
-            !hiddenForImeKey229
+            !isEditorImeComposing(editor)
           ) {
             const candidateParts = getMatchingGhostParts(editor, state.currentSuggestion);
             if (candidateParts) {
@@ -1982,10 +2021,34 @@
 
       function onKeyDown(e) {
         if (disposed) return;
-        // Codex TBBz IME fast-hide: track provisional keyCode===229 hiding separately from real compositionstart
+        // Codex TBBz IME fast-hide: track provisional keyCode===229 hiding per-editor separately from real compositionstart
         if (e.keyCode === 229) {
-          if (!isComposing && hasAnyRenderableSuggestion()) {
-            hiddenForImeKey229 = true;
+          const imeEditor = resolveEventEditor(e);
+          if (imeEditor) {
+            if (!composingEditors.has(imeEditor) && paneHasRenderableSuggestion(paneStates.get(imeEditor))) {
+              imeKey229Editor = imeEditor;
+              syncOverlays(undefined, { useCachedVerify: true });
+              cancelImeKey229Raf();
+              const rafFn =
+                typeof requestAnimationFrame === 'function'
+                  ? requestAnimationFrame
+                  : (cb) => setTimeout(cb, 0);
+              let localRafId = null;
+              localRafId = rafFn(() => {
+                pendingRafs.delete(localRafId);
+                if (imeKey229RafId === localRafId) imeKey229RafId = null;
+                if (disposed) return;
+                // Only restore if real compositionstart did not take over for this editor
+                if (imeKey229Editor === imeEditor) {
+                  imeKey229Editor = null;
+                  if (!composingEditors.has(imeEditor)) syncOverlays(undefined, { useCachedVerify: true });
+                }
+              });
+              imeKey229RafId = localRafId;
+              pendingRafs.add(localRafId);
+            }
+          } else if (isUnscopedImeEvent(e) && !globalComposingFallback && hasAnyRenderableSuggestion()) {
+            globalImeKey229Fallback = true;
             syncOverlays(undefined, { useCachedVerify: true });
             cancelImeKey229Raf();
             const rafFn =
@@ -1997,10 +2060,9 @@
               pendingRafs.delete(localRafId);
               if (imeKey229RafId === localRafId) imeKey229RafId = null;
               if (disposed) return;
-              // Only restore if real compositionstart did not take over
-              if (hiddenForImeKey229) {
-                hiddenForImeKey229 = false;
-                if (!isComposing) syncOverlays(undefined, { useCachedVerify: true });
+              if (globalImeKey229Fallback) {
+                globalImeKey229Fallback = false;
+                if (!globalComposingFallback) syncOverlays(undefined, { useCachedVerify: true });
               }
             });
             imeKey229RafId = localRafId;
@@ -2008,7 +2070,8 @@
           }
           return;
         }
-        if (e.isComposing || isComposing || hiddenForImeKey229) return;
+        const keyEditor = resolveEventEditor(e);
+        if (e.isComposing || isEditorImeComposing(keyEditor)) return;
 
         // Filter non-action keys BEFORE pane discovery / DOM scans so ordinary typing stays O(1).
         const isAcceptKey =
@@ -2095,17 +2158,55 @@
         }
       }
 
-      function onCompositionStart() {
-        cancelImeKey229Raf();
-        hiddenForImeKey229 = false;
-        isComposing = true;
-        syncOverlays(undefined, { useCachedVerify: true });
+      function onCompositionStart(e) {
+        const imeEditor = resolveEventEditor(e);
+        if (imeEditor) {
+          if (imeKey229Editor === imeEditor) {
+            cancelImeKey229Raf();
+            imeKey229Editor = null;
+          }
+          composingEditors.add(imeEditor);
+          if (paneHasRenderableSuggestion(paneStates.get(imeEditor))) {
+            syncOverlays(undefined, { useCachedVerify: true });
+          }
+          return;
+        }
+        if (isUnscopedImeEvent(e)) {
+          cancelImeKey229Raf();
+          globalImeKey229Fallback = false;
+          globalComposingFallback = true;
+          if (hasAnyRenderableSuggestion()) {
+            syncOverlays(undefined, { useCachedVerify: true });
+          }
+        }
       }
 
-      function onCompositionEnd() {
-        cancelImeKey229Raf();
-        hiddenForImeKey229 = false;
-        isComposing = false;
+      function onCompositionEnd(e) {
+        const imeEditor = resolveEventEditor(e);
+        let hadComposing = false;
+        if (imeEditor) {
+          if (imeKey229Editor === imeEditor) {
+            cancelImeKey229Raf();
+            imeKey229Editor = null;
+            hadComposing = true;
+          }
+          if (composingEditors.delete(imeEditor)) {
+            hadComposing = true;
+          }
+        } else {
+          if (imeKey229Editor !== null || globalImeKey229Fallback) {
+            cancelImeKey229Raf();
+            imeKey229Editor = null;
+            globalImeKey229Fallback = false;
+            hadComposing = true;
+          }
+          if (composingEditors.size > 0 || globalComposingFallback) {
+            composingEditors.clear();
+            globalComposingFallback = false;
+            hadComposing = true;
+          }
+        }
+        if (!hadComposing) return;
         const rafFn =
           typeof requestAnimationFrame === 'function'
             ? requestAnimationFrame
@@ -2113,7 +2214,7 @@
         let rafId = null;
         rafId = rafFn(() => {
           pendingRafs.delete(rafId);
-          if (!disposed && !isComposing && !hiddenForImeKey229) {
+          if (!disposed && !isEditorImeComposing(imeEditor)) {
             syncOverlays(undefined, { useCachedVerify: true });
           }
         });
@@ -2372,6 +2473,10 @@
         cancelScheduledTick();
         cancelScheduledFastReconcile();
         cancelImeKey229Raf();
+        composingEditors.clear();
+        imeKey229Editor = null;
+        globalComposingFallback = false;
+        globalImeKey229Fallback = false;
         for (const rafId of pendingRafs) {
           try {
             if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
