@@ -346,6 +346,16 @@
           quotaOtherStyle: bootUserCfg.quotaOtherStyle || boot.quotaOtherStyle || 'lines',
           fonts: normalizeLocalFonts(bootUserCfg.fonts || boot.fonts),
           promptSuggestionModel: bootUserCfg.promptSuggestionModel || 'gemini-4-hydrogen-low',
+          promptSuggestionTriggerMode:
+            bootUserCfg.promptSuggestionTriggerMode === 'all' || boot.promptSuggestionTriggerMode === 'all'
+              ? 'all'
+              : 'live',
+          promptSuggestionEndpoint: Object.assign(
+            { enabled: false, baseUrl: '', hasApiKey: false, apiKeyHint: '', model: '', disableThinking: true },
+            bootUserCfg.promptSuggestionEndpoint && typeof bootUserCfg.promptSuggestionEndpoint === 'object'
+              ? bootUserCfg.promptSuggestionEndpoint
+              : {}
+          ),
           sshHosts: Array.isArray(bootUserCfg.sshHosts) ? bootUserCfg.sshHosts.slice() : [],
           modules: Object.assign({}, MODULES, bootUserCfg.modules || {})
         },
@@ -439,6 +449,9 @@
             agyStandby: '按需待命',
             agyWarming: '预热中…',
             agyReady: 'agy 就绪',
+            endpointReady: 'API 就绪',
+            endpointAccept: ' 补全（使用自定义接口）',
+            endpointSetup: '待配置 API',
             agyMissing: '未检测到 agy',
             agyMissingDescPre: '此功能依赖 Antigravity CLI（',
             agyMissingDescMid: '）。安装后请在终端运行一次 ',
@@ -460,7 +473,21 @@
             agyRetryBtn: '重试',
             suggestModelLbl: '预测模型',
             suggestModelDescPre: '由 ',
-            suggestModelDescPost: ' 自动分组，推荐 Gemini 4 Hydrogen Low',
+            suggestModelDescMid: ' 自动按模型与档位分组，推荐 ',
+            suggestModelDescEnd: '',
+            suggestModelFallbackPre: ' · 当前运行 ',
+            suggestTriggerLbl: '触发时机',
+            suggestTriggerDesc: '默认仅在回复刚结束时预测以省额度；也可开启切换旧会话时补全',
+            suggestTriggerLive: '仅回复结束',
+            suggestTriggerAll: '含旧会话',
+            suggestEpLbl: '自定义快速 Endpoint（可选）',
+            suggestEpDesc: '将最近几轮对话和本轮工具摘要发送到你配置的 OpenAI 兼容接口',
+            suggestEpUrlPh: 'Base URL，如 http://127.0.0.1:8000/v1',
+            suggestEpModelPh: '模型名，如 qwen3-8b',
+            suggestEpKeyPh: 'API Key（本地服务可留空）',
+            suggestEpKeySavedPh: '已保存（留空则保持不变）',
+            suggestEpSave: '保存配置',
+            suggestEpClearKey: '清除已保存的密钥',
             refreshModelsTitle: '重新拉取 agy models',
             menuModelsHdr: '模型',
             menuEffortHdr: '思考强度',
@@ -583,6 +610,9 @@
           agyStandby: 'Standby',
           agyWarming: 'Warming up…',
           agyReady: 'agy Ready',
+          endpointReady: 'API Ready',
+          endpointAccept: ' to accept (uses your custom endpoint)',
+          endpointSetup: 'Configure API',
           agyMissing: 'agy not found',
           agyMissingDescPre: 'Requires Antigravity CLI (',
           agyMissingDescMid: '). After installing, run ',
@@ -603,8 +633,22 @@
           agyRefreshModelsBtn: 'Refresh models',
           agyRetryBtn: 'Retry',
           suggestModelLbl: 'Suggestion Model',
-          suggestModelDescPre: 'From ',
-          suggestModelDescPost: '; Gemini 4 Hydrogen Low recommended',
+          suggestModelDescPre: 'Grouped automatically from ',
+          suggestModelDescMid: '; ',
+          suggestModelDescEnd: ' recommended',
+          suggestModelFallbackPre: ' · currently running ',
+          suggestTriggerLbl: 'Trigger Scope',
+          suggestTriggerDesc: 'Default predicts only right after live turns to save quota; optionally include older chats',
+          suggestTriggerLive: 'Live only',
+          suggestTriggerAll: 'All chats',
+          suggestEpLbl: 'Custom Fast Endpoint (Optional)',
+          suggestEpDesc: 'Send recent messages and tool summaries to your OpenAI-compatible endpoint',
+          suggestEpUrlPh: 'Base URL, e.g. http://127.0.0.1:8000/v1',
+          suggestEpModelPh: 'Model ID, e.g. qwen3-8b',
+          suggestEpKeyPh: 'API Key (optional for local server)',
+          suggestEpKeySavedPh: 'Saved (leave blank to keep)',
+          suggestEpSave: 'Save',
+          suggestEpClearKey: 'Clear saved API key',
           refreshModelsTitle: 'Refresh agy models',
           menuModelsHdr: 'Models',
           menuEffortHdr: 'Thinking effort',
@@ -739,6 +783,18 @@
             quotaOtherStyle: res.config.quotaOtherStyle || uiState.config.quotaOtherStyle,
             fonts: res.config.fonts ? normalizeLocalFonts(res.config.fonts) : uiState.config.fonts,
             promptSuggestionModel: res.config.promptSuggestionModel || uiState.config.promptSuggestionModel,
+            promptSuggestionTriggerMode:
+              res.config.promptSuggestionTriggerMode === 'all'
+                ? 'all'
+                : res.config.promptSuggestionTriggerMode === 'live'
+                ? 'live'
+                : uiState.config.promptSuggestionTriggerMode || 'live',
+            promptSuggestionEndpoint: res.config.promptSuggestionEndpoint
+              ? Object.assign(
+                  { enabled: false, baseUrl: '', hasApiKey: false, apiKeyHint: '', model: '', disableThinking: true },
+                  res.config.promptSuggestionEndpoint
+                )
+              : uiState.config.promptSuggestionEndpoint,
             sshHosts: Array.isArray(res.config.sshHosts) ? res.config.sshHosts.slice() : uiState.config.sshHosts,
             modules: Object.assign({}, uiState.config.modules, res.config.modules || {})
           };
@@ -964,6 +1020,7 @@
             try { window.__ag_apply_user_fonts(uiState.config.fonts); } catch {}
           }
         }
+        if (patch.promptSuggestionTriggerMode) uiState.config.promptSuggestionTriggerMode = patch.promptSuggestionTriggerMode;
         if (patch.promptSuggestionModel) {
           uiState.config.promptSuggestionModel = patch.promptSuggestionModel;
           if (uiState.config.modules.promptSuggestions && uiState.agyStatus.available) {
@@ -2036,9 +2093,32 @@
           )
           .join('');
         const selInfo = findSelectedModelInfo(cfg.promptSuggestionModel);
+        const recFam = (uiState.families || AG_SETTINGS_FALLBACK_FAMILIES || []).find((f) => f && f.recommended);
+        const recModelDisplay = recFam
+          ? recFam.name +
+            (recFam.defaultEffort
+              ? ' ' + recFam.defaultEffort
+              : Array.isArray(recFam.efforts) && recFam.efforts[0] && recFam.efforts[0].label
+              ? ' ' + recFam.efforts[0].label
+              : '')
+          : 'Gemini 4 Hydrogen Low';
+        const activeModelId = String((uiState.agyStatus && uiState.agyStatus.activeModel) || '').trim();
+        const activeDiffersFromSaved = Boolean(psOn && !cfg.promptSuggestionEndpoint?.enabled && activeModelId && activeModelId !== cfg.promptSuggestionModel);
+        const activeModelInfo = activeDiffersFromSaved ? findSelectedModelInfo(activeModelId) : null;
+        const activeModelDisplay = activeModelInfo
+          ? activeModelInfo.family.name + (activeModelInfo.effortLabel ? ' ' + activeModelInfo.effortLabel : '')
+          : activeModelId;
         const savedActive = Boolean(window.__ag_settings_saved_until && Date.now() < window.__ag_settings_saved_until);
 
-        const agyMissing = uiState.agyStatus.available === false;
+        const epCfg = Object.assign(
+          { enabled: false, baseUrl: '', hasApiKey: false, apiKeyHint: '', model: '', disableThinking: true },
+          cfg.promptSuggestionEndpoint && typeof cfg.promptSuggestionEndpoint === 'object'
+            ? cfg.promptSuggestionEndpoint
+            : {}
+        );
+        const curTriggerMode = cfg.promptSuggestionTriggerMode === 'all' ? 'all' : 'live';
+        const isEndpointActive = Boolean(uiState.agyStatus && uiState.agyStatus.mode === 'endpoint');
+        const agyMissing = !isEndpointActive && uiState.agyStatus.available === false;
         const agyErrCode = String(uiState.agyStatus.errorCode || '');
         const agyLastErr = String(uiState.agyStatus.lastError || '');
         const agyWarmingActive = Boolean(
@@ -2067,7 +2147,10 @@
                 ? s.agyAuthNeeded
                 : s.agyWorkerErr;
         } else if (psOn) {
-          if (uiState.agyStatus.warmed) {
+          if (isEndpointActive) {
+            workerStatus = uiState.agyStatus.ready ? 'ready' : 'standby';
+            workerLabel = uiState.agyStatus.ready ? s.endpointReady : s.endpointSetup;
+          } else if (uiState.agyStatus.warmed) {
             workerStatus = 'ready';
             workerLabel = s.agyReady;
           } else if (agyWarmingActive) {
@@ -2518,9 +2601,9 @@
           '<span class="ag-s-mono">Tab</span>' +
           escHtml(s.modSuggestDescMid) +
           '<span class="ag-s-mono">→</span>' +
-          escHtml(s.modSuggestDescPost) +
-          '<span class="ag-s-mono">agy</span>' +
-          escHtml(s.modSuggestDescEnd) +
+          (epCfg.enabled
+            ? escHtml(s.endpointAccept)
+            : escHtml(s.modSuggestDescPost) + '<span class="ag-s-mono">agy</span>' + escHtml(s.modSuggestDescEnd)) +
           '</div>' +
           '</div>' +
           '<input id="ag-s-sw-suggest" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-mod="promptSuggestions" aria-label="' +
@@ -2593,7 +2676,7 @@
                 '</div>'
               : '') +
           '<div class="ag-s-subrow ag-s-subrow-model"' +
-          (psOn ? '' : ' hidden') +
+          (psOn && !epCfg.enabled ? '' : ' hidden') +
           '>' +
           '<div class="ag-s-row-info">' +
           '<div class="ag-s-sub-label">' +
@@ -2602,7 +2685,12 @@
           '<div class="ag-s-sub-desc">' +
           escHtml(s.suggestModelDescPre) +
           '<span class="ag-s-mono">agy models</span>' +
-          escHtml(s.suggestModelDescPost) +
+          escHtml(s.suggestModelDescMid) +
+          escHtml(recModelDisplay) +
+          escHtml(s.suggestModelDescEnd) +
+          (activeDiffersFromSaved
+            ? '<span class="ag-s-model-fallback">' + escHtml(s.suggestModelFallbackPre + activeModelDisplay) + '</span>'
+            : '') +
           '</div>' +
           '</div>' +
           '<div class="ag-s-picker-controls">' +
@@ -2622,6 +2710,75 @@
           (refreshingModels ? 'ag-s-spin' : '') +
           '" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.67M13.5 2.5v2.8h-2.8"/></svg>' +
           '</button>' +
+          '</div>' +
+          '</div>' +
+          '<div class="ag-s-subrow"' +
+          (psOn ? '' : ' hidden') +
+          '>' +
+          '<div>' +
+          '<div class="ag-s-sub-label">' +
+          escHtml(s.suggestTriggerLbl) +
+          '</div>' +
+          '<div class="ag-s-sub-desc">' +
+          escHtml(s.suggestTriggerDesc) +
+          '</div>' +
+          '</div>' +
+          '<div class="ag-s-seg">' +
+          '<button type="button" class="ag-s-seg-btn" data-seg="promptSuggestionTriggerMode" data-val="live" aria-pressed="' +
+          (curTriggerMode === 'live' ? 'true' : 'false') +
+          '">' +
+          escHtml(s.suggestTriggerLive) +
+          '</button>' +
+          '<button type="button" class="ag-s-seg-btn" data-seg="promptSuggestionTriggerMode" data-val="all" aria-pressed="' +
+          (curTriggerMode === 'all' ? 'true' : 'false') +
+          '">' +
+          escHtml(s.suggestTriggerAll) +
+          '</button>' +
+          '</div>' +
+          '</div>' +
+          '<div class="ag-s-subrow ag-s-subrow-col"' +
+          (psOn ? '' : ' hidden') +
+          '>' +
+          '<div class="ag-s-subrow-head">' +
+          '<div>' +
+          '<div class="ag-s-sub-label">' +
+          escHtml(s.suggestEpLbl) +
+          '</div>' +
+          '<div class="ag-s-sub-desc">' +
+          escHtml(s.suggestEpDesc) +
+          '</div>' +
+          '</div>' +
+          '<input type="checkbox" id="ag-s-ep-enabled" class="ag-s-switch" aria-label="' +
+          escHtml(s.suggestEpLbl) +
+          '"' +
+          (epCfg.enabled ? ' checked' : '') +
+          ' />' +
+          '</div>' +
+          '<div class="ag-s-ep-form"' +
+          (epCfg.enabled ? '' : ' hidden') +
+          '>' +
+          '<input type="text" id="ag-s-ep-url" class="ag-s-ep-input" value="' +
+          escHtml(epCfg.baseUrl || '') +
+          '" placeholder="' +
+          escHtml(s.suggestEpUrlPh) +
+          '" autocomplete="off" spellcheck="false" />' +
+          '<div class="ag-s-ep-row">' +
+          '<input type="text" id="ag-s-ep-model" class="ag-s-ep-input" value="' +
+          escHtml(epCfg.model || '') +
+          '" placeholder="' +
+          escHtml(s.suggestEpModelPh) +
+          '" autocomplete="off" spellcheck="false" />' +
+          '<input type="password" id="ag-s-ep-key" class="ag-s-ep-input" value="" placeholder="' +
+          escHtml(epCfg.hasApiKey ? s.suggestEpKeySavedPh : s.suggestEpKeyPh) +
+          '" autocomplete="off" spellcheck="false" />' +
+          '<button type="button" id="ag-s-ep-save" class="ag-s-btn-secondary ag-s-btn-compact">' +
+          escHtml(s.suggestEpSave) +
+          '</button>' +
+          '</div>' +
+          (epCfg.hasApiKey
+            ? '<button type="button" id="ag-s-ep-clear" class="ag-s-btn-secondary ag-s-btn-compact">' +
+              escHtml(s.suggestEpClearKey) + '</button>'
+            : '') +
           '</div>' +
           '</div>' +
           '</div>' +
@@ -2817,6 +2974,14 @@
         );
 
         pane.addEventListener('change', (ev) => {
+          const epSw = ev.target && ev.target.closest ? ev.target.closest('#ag-s-ep-enabled') : null;
+          if (epSw) {
+            const enabled = Boolean(epSw.checked);
+            const curEp = uiState.config.promptSuggestionEndpoint || {};
+            uiState.config.promptSuggestionEndpoint = Object.assign({}, curEp, { enabled });
+            commitPatch({ promptSuggestionEndpoint: { enabled } });
+            return;
+          }
           const sw = ev.target && ev.target.closest ? ev.target.closest('input.ag-s-switch[data-bind-mod]') : null;
           if (!sw) return;
           const mod = sw.getAttribute('data-bind-mod');
@@ -2922,6 +3087,28 @@
                 if (btnAfter) btnAfter.textContent = copy().agyCopyCmd;
               }, 1600);
             });
+            return;
+          }
+
+          if (ev.target?.closest?.('#ag-s-ep-clear')) {
+            commitPatch({ promptSuggestionEndpoint: { clearApiKey: true } });
+            return;
+          }
+          const epSaveBtn = ev.target && ev.target.closest ? ev.target.closest('#ag-s-ep-save') : null;
+          if (epSaveBtn) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const urlInp = document.getElementById('ag-s-ep-url');
+            const modelInp = document.getElementById('ag-s-ep-model');
+            const keyInp = document.getElementById('ag-s-ep-key');
+            const epPatch = {
+              enabled: true,
+              baseUrl: urlInp ? String(urlInp.value || '').trim() : '',
+              model: modelInp ? String(modelInp.value || '').trim() : ''
+            };
+            const rawKey = keyInp ? String(keyInp.value || '').trim() : '';
+            if (rawKey) epPatch.apiKey = rawKey;
+            commitPatch({ promptSuggestionEndpoint: epPatch });
             return;
           }
 

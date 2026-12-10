@@ -47,7 +47,7 @@ const isCancelText = protoMod?.isCancelText || null;
 const readRecentLsRetryInfo = lsLogMod?.readRecentLsRetryInfo || null;
 
 let DatabaseSync = null;
-if (sqliteMetricsMod || activityPreviewsMod || usageAnalyticsMod) {
+if (sqliteMetricsMod || promptSuggestMod || activityPreviewsMod || usageAnalyticsMod) {
   try {
     const sqliteMod = await import('node:sqlite').catch(() => null);
     if (sqliteMod && typeof sqliteMod.DatabaseSync === 'function') {
@@ -76,6 +76,7 @@ const metricsReader = sqliteMetricsMod
 const promptSuggester = promptSuggestMod
   ? promptSuggestMod.createPromptSuggestionEngine({
       getConfig: () => bundleCtrl.getState().activeConfig,
+      getDatabaseSync: () => DatabaseSync,
       runOnce: cliOpts.runOnce
     })
   : null;
@@ -182,6 +183,17 @@ export async function startDaemon() {
     `[Antigravity Codex Daemon] Started (${cachedPatchVersion}) | preset=${activeConfig.preset} | channel=${activeConfig.channel} | sqlite=${Boolean(DatabaseSync)} | safeMode=${cliOpts.safeMode}`
   );
 
+  // agy stores its worker conversations separately from the channel's GUI conversation DBs.
+  if (!cliOpts.runOnce && !cliOpts.safeMode && DatabaseSync && promptSuggestMod) {
+    const conversationsDir = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'conversations');
+    if (fs.existsSync(conversationsDir)) {
+      void promptSuggestMod.cleanOrphanedPromptSuggestDbs({
+        conversationsDir,
+        agyBin: promptSuggestMod.resolveAgyCliBinary(),
+        getDatabaseSync: () => DatabaseSync
+      }).catch(() => {});
+    }
+  }
   await cdpManager.sync();
   if (cliOpts.runOnce) {
     cdpManager.closeAll();

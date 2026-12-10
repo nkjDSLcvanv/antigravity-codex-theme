@@ -2,14 +2,18 @@
  * core/daemon/prompt-suggest.mjs — Claude Code-style Background Prompt Suggestion Engine
  *
  * Uses a persistent `agy --input-format stream-json --output-format stream-json`
- * worker powered by the user's Antigravity account (zero external API key,
- * zero sidebar conversation pollution, prompt-cache accelerated).
+ * worker powered by the user's Antigravity account, or a configured stateless
+ * chat/completions endpoint. Both consume the same bounded conversation snapshot.
  */
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
+import { compactHeadTail, normalizePromptSuggestionEndpoint } from './paths.mjs';
+
+export { compactHeadTail };
 
 const execFileAsync = promisify(execFile);
 
@@ -22,7 +26,6 @@ const CLEANED_IDS_LIMIT = 500;
 const MODELS_CACHE_TTL_MS = 5 * 60 * 1000;
 const MODELS_FETCH_TIMEOUT_MS = 12000;
 const CACHE_LIMIT = 100;
-const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/;
 const SAFE_CONVERSATION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const PROMPT_SUGGEST_AGY_SETTINGS = Object.freeze({
@@ -41,6 +44,17 @@ export const PROMPT_SUGGEST_AGY_SETTINGS = Object.freeze({
   })
 });
 const PROMPT_SUGGEST_AGY_SETTINGS_JSON = JSON.stringify(PROMPT_SUGGEST_AGY_SETTINGS);
+
+const CONTEXT_CACHE_LIMIT = 64;
+const MAX_DIALOGUE_ROW_BYTES = 256 * 1024;
+const MAX_DIALOGUE_TOTAL_BYTES = 1536 * 1024;
+const MAX_TOOL_ROW_BYTES = 128 * 1024;
+const MAX_TOOL_HIGHLIGHT_PAYLOAD_BYTES = 32 * 1024;
+const MAX_TOOL_TOTAL_BYTES = 512 * 1024;
+const DEFAULT_MIN_CONFIDENCE = 0.6;
+const CANCEL_TEXT_RE = /\b(cancel(?:led|ed)?|aborted|user\s+cancel|stop\s+requested)\b|用户已取消|已取消/i;
+const ORPHAN_WORKER_HEADER_RE = /^你是一个(?:无状态的)?聊天输入框(?:的)?「下一句(?:提示词|用户消息)预测器」/;
+const NOISY_META_TOOLS = new Set(['update_focus', 'update_steps', 'manage_task', 'schedule']);
 
 const EFFORT_RANK = Object.freeze({
   minimal: 1,
@@ -229,22 +243,730 @@ export function parseAgyModelsOutput(rawOutput, { includeOrchestrator = false } 
   return families;
 }
 
+function parseProtoMulti(buf) {
+  const out = new Map();
+  if (!buf || typeof buf.length !== 'number') return out;
+  let i = 0;
+  const len = buf.length;
+  while (i < len) {
+    let tag = 0;
+    let shift = 0;
+    while (i < len) {
+      const b = buf[i++];
+      tag |= (b & 0x7f) << shift;
+      if (!(b & 0x80)) break;
+      shift += 7;
+      if (shift > 35) return out;
+    }
+    const fn = tag >>> 3;
+    const wt = tag & 7;
+    if (fn <= 0 || fn > 10000) break;
+    const pushVal = (v) => {
+      let arr = out.get(fn);
+      if (!arr) {
+        arr = [];
+        out.set(fn, arr);
+      }
+      arr.push(v);
+    };
+    if (wt === 0) {
+      let val = 0;
+      let s = 0;
+      while (i < len) {
+        const b = buf[i++];
+        val += (b & 0x7f) * Math.pow(2, s);
+        if (!(b & 0x80)) break;
+        s += 7;
+        if (s > 63) return out;
+      }
+      pushVal(val);
+    } else if (wt === 2) {
+      let blen = 0;
+      let s = 0;
+      while (i < len) {
+        const b = buf[i++];
+        blen |= (b & 0x7f) << s;
+        if (!(b & 0x80)) break;
+        s += 7;
+        if (s > 35) return out;
+      }
+      if (blen < 0 || i + blen > len) break;
+      pushVal(buf.subarray(i, i + blen));
+      i += blen;
+    } else if (wt === 1) {
+      if (i + 8 > len) break;
+      pushVal(buf.subarray(i, i + 8));
+      i += 8;
+    } else if (wt === 5) {
+      if (i + 4 > len) break;
+      pushVal(buf.subarray(i, i + 4));
+      i += 4;
+    } else {
+      break;
+    }
+  }
+  return out;
+}
+
+function getLastProtoField(map, fieldNum) {
+  const arr = map.get(fieldNum);
+  return arr && arr.length > 0 ? arr[arr.length - 1] : undefined;
+}
+
+function decodeUtf8IfPrintable(buf) {
+  if (!(buf instanceof Uint8Array) || buf.length === 0) return '';
+  try {
+    const str = Buffer.from(buf).toString('utf8').trim();
+    if (!str || str.includes('\ufffd')) return '';
+    // Reject binary blobs masquerading as UTF-8 strings
+    let ctrlCount = 0;
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i);
+      if (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) ctrlCount++;
+    }
+    if (ctrlCount > Math.max(2, str.length * 0.05)) return '';
+    return str;
+  } catch {
+    return '';
+  }
+}
+
+function summarizeToolMetadata(metaBuf, status) {
+  if (!(metaBuf instanceof Uint8Array) || metaBuf.length === 0) return '';
+  const meta = parseProtoMulti(metaBuf);
+  const f4 = getLastProtoField(meta, 4);
+  if (!(f4 instanceof Uint8Array)) return '';
+  const call = parseProtoMulti(f4);
+  const nameBuf = getLastProtoField(call, 2);
+  const toolName = nameBuf instanceof Uint8Array ? Buffer.from(nameBuf).toString('utf8').trim() : '';
+  if (!toolName || NOISY_META_TOOLS.has(toolName)) return '';
+
+  let detail = '';
+  const argsBuf = getLastProtoField(call, 3);
+  if (argsBuf instanceof Uint8Array && argsBuf.length > 0) {
+    try {
+      const parsed = JSON.parse(Buffer.from(argsBuf).toString('utf8'));
+      const rawPath = parsed.Path || parsed.path || parsed.TargetFile || parsed.AbsolutePath || '';
+      if (typeof rawPath === 'string' && rawPath.trim()) {
+        detail = path.basename(rawPath.trim()).slice(0, 48);
+      } else if (typeof parsed.toolSummary === 'string' && parsed.toolSummary.trim()) {
+        detail = parsed.toolSummary.trim().slice(0, 48);
+      } else if (typeof parsed.CommandLine === 'string' && parsed.CommandLine.trim()) {
+        detail = parsed.CommandLine.trim().split(/\r?\n/)[0].slice(0, 48);
+      } else if (typeof parsed.ToolName === 'string' && parsed.ToolName.trim()) {
+        detail = parsed.ToolName.trim().slice(0, 48);
+      }
+    } catch {}
+  }
+
+  const failed = Number(status) === 7;
+  const base = detail ? `${toolName}(${detail})` : toolName;
+  return failed ? `${base}[failed]` : base;
+}
+
+function summarizeToolStep(rowOrPayload, statusArg) {
+  if (!rowOrPayload) return '';
+  if (Buffer.isBuffer(rowOrPayload) || rowOrPayload instanceof Uint8Array) {
+    const top = parseProtoMulti(Buffer.isBuffer(rowOrPayload) ? rowOrPayload : Buffer.from(rowOrPayload));
+    const f5 = getLastProtoField(top, 5);
+    return f5 instanceof Uint8Array ? summarizeToolMetadata(f5, statusArg) : '';
+  }
+  const status = rowOrPayload.status !== undefined ? rowOrPayload.status : statusArg;
+  if (rowOrPayload.metadata && typeof rowOrPayload.metadata.length === 'number' && rowOrPayload.metadata.length > 0) {
+    const metaBuf = Buffer.isBuffer(rowOrPayload.metadata)
+      ? rowOrPayload.metadata
+      : Buffer.from(rowOrPayload.metadata);
+    const fromMeta = summarizeToolMetadata(metaBuf, status);
+    if (fromMeta) return fromMeta;
+  }
+  if (
+    rowOrPayload.step_payload &&
+    typeof rowOrPayload.step_payload.length === 'number' &&
+    rowOrPayload.step_payload.length > 0
+  ) {
+    const buf = Buffer.isBuffer(rowOrPayload.step_payload)
+      ? rowOrPayload.step_payload
+      : Buffer.from(rowOrPayload.step_payload);
+    const top = parseProtoMulti(buf);
+    const f5 = getLastProtoField(top, 5);
+    if (f5 instanceof Uint8Array) return summarizeToolMetadata(f5, status);
+  }
+  return '';
+}
+
+function extractScopeItemSummary(scopeBuf) {
+  if (!(scopeBuf instanceof Uint8Array) || scopeBuf.length === 0) return '';
+  const scope = parseProtoMulti(scopeBuf);
+  // Field 11: Quoted conversation snippet (f1 = quoted text, f3 = "Quote")
+  const f11 = getLastProtoField(scope, 11);
+  if (f11 instanceof Uint8Array && f11.length > 0) {
+    const quoteMsg = parseProtoMulti(f11);
+    const qText = decodeUtf8IfPrintable(getLastProtoField(quoteMsg, 1));
+    if (qText) {
+      return `[引用：${compactHeadTail(qText, 220)}]`;
+    }
+  }
+  // Field 1 / 2 / 3: File or directory scope item
+  for (const fn of [1, 2, 3]) {
+    const item = getLastProtoField(scope, fn);
+    if (!(item instanceof Uint8Array) || item.length === 0) continue;
+    const directStr = decodeUtf8IfPrintable(item);
+    if (directStr && (directStr.includes('/') || directStr.includes('\\') || directStr.startsWith('file://'))) {
+      const cleaned = directStr.replace(/^file:\/\//i, '');
+      const base = path.basename(cleaned).slice(0, 64);
+      if (base) return `@${base}`;
+    }
+    const sub = parseProtoMulti(item);
+    const subStr = decodeUtf8IfPrintable(getLastProtoField(sub, 1)) || decodeUtf8IfPrintable(getLastProtoField(sub, 2));
+    if (subStr && (subStr.includes('/') || subStr.includes('\\') || subStr.startsWith('file://'))) {
+      const cleaned = subStr.replace(/^file:\/\//i, '');
+      const base = path.basename(cleaned).slice(0, 64);
+      if (base) return `@${base}`;
+    }
+  }
+  return '';
+}
+
+function extractUserStepText(stepPayload) {
+  if (!stepPayload || typeof stepPayload.length !== 'number' || stepPayload.length === 0) return '';
+  const buf = Buffer.isBuffer(stepPayload) ? stepPayload : Buffer.from(stepPayload);
+  const top = parseProtoMulti(buf);
+  const f19 = getLastProtoField(top, 19);
+  if (!(f19 instanceof Uint8Array) || f19.length === 0) return '';
+  const userMsg = parseProtoMulti(f19);
+
+  const directBuf = getLastProtoField(userMsg, 2);
+  const directText = directBuf instanceof Uint8Array && directBuf.length > 0
+    ? Buffer.from(directBuf).toString('utf8').trim()
+    : '';
+
+  // Field 3 is repeated TextOrScopeItem: f1 = text chunk, f2 = ContextScopeItem (e.g. @[Quote] or @file)
+  const items = userMsg.get(3);
+  let multipartText = '';
+  if (Array.isArray(items) && items.length > 0) {
+    const parts = [];
+    for (const itemBuf of items) {
+      if (!(itemBuf instanceof Uint8Array) || itemBuf.length === 0) continue;
+      const inner = parseProtoMulti(itemBuf);
+      const txtBuf = getLastProtoField(inner, 1);
+      if (txtBuf instanceof Uint8Array && txtBuf.length > 0) {
+        const chunk = Buffer.from(txtBuf).toString('utf8');
+        if (chunk) parts.push(chunk);
+        continue;
+      }
+      const scopeBuf = getLastProtoField(inner, 2);
+      if (scopeBuf instanceof Uint8Array && scopeBuf.length > 0) {
+        const scopeSummary = extractScopeItemSummary(scopeBuf);
+        if (scopeSummary) parts.push(scopeSummary);
+      }
+    }
+    multipartText = parts.join('').trim();
+  }
+
+  if (multipartText && (!directText || /@\[Quote\]/i.test(directText) || (directText.includes('@[') && multipartText.length > directText.length))) {
+    return multipartText;
+  }
+  return directText || multipartText;
+}
+
+function extractAssistantStepText(stepPayload) {
+  if (!stepPayload || typeof stepPayload.length !== 'number' || stepPayload.length === 0) return '';
+  const buf = Buffer.isBuffer(stepPayload) ? stepPayload : Buffer.from(stepPayload);
+  const top = parseProtoMulti(buf);
+  const f20 = getLastProtoField(top, 20);
+  if (!(f20 instanceof Uint8Array) || f20.length === 0) return '';
+  const planner = parseProtoMulti(f20);
+  // Field 8 = modifiedResponse (final displayed reply), Field 1 = response; skip Field 3 (thinking)
+  const preferred = getLastProtoField(planner, 8);
+  if (preferred instanceof Uint8Array && preferred.length > 0) {
+    const txt = Buffer.from(preferred).toString('utf8').trim();
+    if (txt) return txt;
+  }
+  const fallback = getLastProtoField(planner, 1);
+  if (fallback instanceof Uint8Array && fallback.length > 0) {
+    const txt = Buffer.from(fallback).toString('utf8').trim();
+    if (txt) return txt;
+  }
+  return '';
+}
+
+function sanitizeErrorSummary(raw) {
+  const s = String(raw || '').trim();
+  if (!s || CANCEL_TEXT_RE.test(s)) return '';
+  return s
+    .replace(/[^\x20-\x7e\u4e00-\u9fff\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+}
+
+function extractErrorDetailsText(errorDetailsBuf) {
+  if (!errorDetailsBuf || typeof errorDetailsBuf.length !== 'number' || errorDetailsBuf.length === 0) return '';
+  const buf = Buffer.isBuffer(errorDetailsBuf) ? errorDetailsBuf : Buffer.from(errorDetailsBuf);
+  const parsed = parseProtoMulti(buf);
+  // Antigravity ErrorDetails protobuf stores short/full diagnostic message in field 2 and field 3
+  for (const fn of [2, 3, 1]) {
+    const fieldBuf = getLastProtoField(parsed, fn);
+    const decoded = decodeUtf8IfPrintable(fieldBuf);
+    if (decoded) {
+      const clean = sanitizeErrorSummary(decoded);
+      if (clean) return clean;
+    }
+  }
+  // Fallback for plain UTF-8 error_details (e.g. older builds or test fixtures)
+  const plain = decodeUtf8IfPrintable(buf);
+  return plain ? sanitizeErrorSummary(plain) : '';
+}
+
+function extractToolHighlight(row, toolSummary) {
+  if (!row || !toolSummary) return '';
+  const statusFailed = Number(row.status) === 7;
+  // 1) Explicit tool error_details (highest signal, zero payload bloat)
+  const errFromDetails = extractErrorDetailsText(row.error_details);
+  if (errFromDetails) {
+    return `${toolSummary}: ${errFromDetails}`.slice(0, 240);
+  }
+  if (!row.step_payload || typeof row.step_payload.length !== 'number' || row.step_payload.length === 0) {
+    return '';
+  }
+  const buf = Buffer.isBuffer(row.step_payload) ? row.step_payload : Buffer.from(row.step_payload);
+  const top = parseProtoMulti(buf);
+  const f140 = getLastProtoField(top, 140);
+  if (!(f140 instanceof Uint8Array) || f140.length === 0) return '';
+  const genTool = parseProtoMulti(f140);
+  const f2 = getLastProtoField(genTool, 2);
+  if (!(f2 instanceof Uint8Array) || f2.length === 0) return '';
+  const resp = parseProtoMulti(f2);
+  const outputText = decodeUtf8IfPrintable(getLastProtoField(resp, 1));
+
+  // Detect RunCommand non-zero exit code from f6.f2 (RunCommand proto field 1) or output banner
+  let exitCode = 0;
+  const f6 = getLastProtoField(resp, 6);
+  if (f6 instanceof Uint8Array && f6.length > 0) {
+    const anyMsg = parseProtoMulti(f6);
+    const typeUrl = decodeUtf8IfPrintable(getLastProtoField(anyMsg, 1));
+    const valBuf = getLastProtoField(anyMsg, 2);
+    if (typeUrl.includes('RunCommand') && valBuf instanceof Uint8Array && valBuf.length > 0) {
+      const rc = parseProtoMulti(valBuf);
+      const rcExit = getLastProtoField(rc, 1);
+      if (typeof rcExit === 'number' && Number.isFinite(rcExit) && rcExit > 0) {
+        exitCode = rcExit;
+      }
+    }
+  }
+  if (!exitCode && outputText) {
+    const mExit = outputText.match(/Command exited with code\s+(\d+)/i);
+    if (mExit && Number(mExit[1]) > 0) exitCode = Number(mExit[1]);
+  }
+
+  const isEditTool = /^(?:edit_file|write_file|replace_file_content|multi_replace_file_content)\b/i.test(toolSummary);
+  if (isEditTool && outputText && !statusFailed) {
+    const lines = outputText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !/^Created At:|^Completed At:/i.test(l));
+    const diffLine = lines.find((l) => /\(\+\d+\/-\d+\s+lines?\)|Applied\s+\d+|Made\s+\d+|Wrote\s+/i.test(l)) || lines[0] || '';
+    if (diffLine) {
+      return `${toolSummary}: ${diffLine.replace(/\s+/g, ' ').slice(0, 160)}`.slice(0, 240);
+    }
+    return '';
+  }
+
+  if ((statusFailed || exitCode > 0) && outputText) {
+    const cleanedLines = outputText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !/^Created At:|^Completed At:|^Command exited with code|^Command output:$/i.test(l));
+    const tail = cleanedLines.slice(-6).join(' | ').replace(/\s+/g, ' ').trim();
+    if (tail && !CANCEL_TEXT_RE.test(tail)) {
+      const tag = exitCode > 0 ? `[exit ${exitCode}]` : '[failed]';
+      const baseSummary = toolSummary.replace(/\[failed\]$/, '');
+      return `${baseSummary}${tag}: ${tail.slice(-180)}`.slice(0, 240);
+    }
+  }
+  return '';
+}
+
+function extractErrorStep17Summary(row) {
+  if (!row) return '';
+  const fromDetails = extractErrorDetailsText(row.error_details);
+  if (fromDetails) return fromDetails;
+  if (!row.step_payload || typeof row.step_payload.length !== 'number' || row.step_payload.length === 0) return '';
+  const buf = Buffer.isBuffer(row.step_payload) ? row.step_payload : Buffer.from(row.step_payload);
+  const top = parseProtoMulti(buf);
+  // Antigravity ERROR_MESSAGE (step_type=17) stores ErrorMessage in field 24 -> f3 (ErrorProto) -> f2/f3/f1
+  const f24 = getLastProtoField(top, 24);
+  if (f24 instanceof Uint8Array && f24.length > 0) {
+    const errMsg = parseProtoMulti(f24);
+    const nested = getLastProtoField(errMsg, 3);
+    if (nested instanceof Uint8Array && nested.length > 0) {
+      const inner = parseProtoMulti(nested);
+      for (const fn of [2, 3, 1]) {
+        const decoded = decodeUtf8IfPrintable(getLastProtoField(inner, fn));
+        if (decoded) {
+          const clean = sanitizeErrorSummary(decoded);
+          if (clean) return clean;
+        }
+      }
+    }
+    for (const fn of [2, 1]) {
+      const decoded = decodeUtf8IfPrintable(getLastProtoField(errMsg, fn));
+      if (decoded) {
+        const clean = sanitizeErrorSummary(decoded);
+        if (clean) return clean;
+      }
+    }
+  }
+  return '';
+}
+
+/**
+ * Extract rich multi-turn conversation context + recent tool actions from an Antigravity SQLite DB.
+ * Uses two-stage covering-index ID selection + strict byte budgets BEFORE materializing BLOBs
+ * so giant tool/media payloads never block the daemon event loop.
+ */
+export function extractConversationContextFromDb(db, { maxRecentTurns = 3, maxTools = 6 } = {}) {
+  if (!db || typeof db.prepare !== 'function') return null;
+  const recentTurnCount = Math.max(1, Number(maxRecentTurns) || 3);
+  const toolLimit = Math.max(1, Number(maxTools) || 6);
+
+  let hasMetadataCol = false;
+  try {
+    const cols = db.prepare('PRAGMA table_info(steps)').all();
+    hasMetadataCol = Array.isArray(cols) && cols.some((c) => c && c.name === 'metadata');
+  } catch {}
+
+  // Stage 1a: Locate recent user-turn boundaries & candidate dialogue/error step IDs without reading BLOBs.
+  let userIdxs = [];
+  const candidateIdxSet = new Set();
+  const userBoundarySet = new Set();
+  try {
+    const uRows = db
+      .prepare('SELECT idx FROM steps WHERE step_type = 14 ORDER BY idx DESC LIMIT ?')
+      .all(recentTurnCount + 2);
+    if (Array.isArray(uRows)) {
+      userIdxs = uRows.map((r) => Number(r.idx)).filter((n) => Number.isFinite(n));
+    }
+    for (const uid of userIdxs) {
+      candidateIdxSet.add(uid);
+      userBoundarySet.add(uid);
+    }
+
+    if (userIdxs.length > 0) {
+      // Latest user turn's assistant replies
+      const latestARows = db
+        .prepare('SELECT idx FROM steps WHERE step_type = 15 AND idx > ? ORDER BY idx DESC LIMIT 12')
+        .all(userIdxs[0]);
+      for (const r of latestARows || []) candidateIdxSet.add(Number(r.idx));
+
+      // Each prior user-turn segment's assistant replies (survives tool-heavy latest turns)
+      const segStmt = db.prepare(
+        'SELECT idx FROM steps WHERE step_type = 15 AND idx > ? AND idx < ? ORDER BY idx DESC LIMIT 6'
+      );
+      for (let i = 1; i < userIdxs.length; i++) {
+        const segRows = segStmt.all(userIdxs[i], userIdxs[i - 1]);
+        for (const r of segRows || []) candidateIdxSet.add(Number(r.idx));
+      }
+
+      if (userIdxs.length < recentTurnCount + 1) {
+        const preRows = db
+          .prepare('SELECT idx FROM steps WHERE step_type = 15 AND idx < ? ORDER BY idx DESC LIMIT 4')
+          .all(userIdxs[userIdxs.length - 1]);
+        for (const r of preRows || []) candidateIdxSet.add(Number(r.idx));
+      }
+
+      const windowStartIdx = userIdxs[userIdxs.length - 1];
+      const errRows = db
+        .prepare('SELECT idx FROM steps WHERE step_type = 17 AND idx >= ? ORDER BY idx DESC LIMIT 12')
+        .all(windowStartIdx);
+      for (const r of errRows || []) candidateIdxSet.add(Number(r.idx));
+    } else {
+      const aRows = db.prepare('SELECT idx FROM steps WHERE step_type = 15 ORDER BY idx DESC LIMIT 12').all();
+      for (const r of aRows || []) candidateIdxSet.add(Number(r.idx));
+      const errRows = db.prepare('SELECT idx FROM steps WHERE step_type = 17 ORDER BY idx DESC LIMIT 8').all();
+      for (const r of errRows || []) candidateIdxSet.add(Number(r.idx));
+    }
+  } catch {
+    return null;
+  }
+
+  const candidateIdxs = [...candidateIdxSet].filter((n) => Number.isFinite(n));
+  if (candidateIdxs.length === 0) return null;
+
+  // Stage 1b: Read ONLY byte lengths first and apply strict per-row & cumulative budgets (newest first).
+  let metaRows;
+  try {
+    const placeholders = candidateIdxs.map(() => '?').join(',');
+    metaRows = db
+      .prepare(
+        `SELECT idx, step_type, status, COALESCE(length(step_payload), 0) AS plen, COALESCE(length(error_details), 0) AS elen FROM steps WHERE idx IN (${placeholders}) ORDER BY idx DESC`
+      )
+      .all(...candidateIdxs);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(metaRows) || metaRows.length === 0) return null;
+
+  const selectedDialogueIdxs = [];
+  let dialogueBytesUsed = 0;
+  for (const r of metaRows) {
+    const st = Number(r.step_type);
+    const status = Number(r.status);
+    const plen = Number(r.plen) || 0;
+    const elen = Number(r.elen) || 0;
+    let cost = 0;
+    if (st === 15 && status === 7) {
+      // Failed planner step: ONLY read error_details, NEVER step_payload (prevents private thinking leakage)
+      cost = elen;
+    } else if (st === 17) {
+      cost = elen + plen;
+    } else {
+      cost = plen;
+    }
+    if (cost > MAX_DIALOGUE_ROW_BYTES) continue;
+    if (dialogueBytesUsed + cost > MAX_DIALOGUE_TOTAL_BYTES) continue;
+    dialogueBytesUsed += cost;
+    selectedDialogueIdxs.push(Number(r.idx));
+  }
+
+  // Stage 1c: Materialize ONLY budgeted dialogue/error rows (explicitly nulling failed planner step_payload).
+  let loadedRows = [];
+  if (selectedDialogueIdxs.length > 0) {
+    try {
+      const placeholders = selectedDialogueIdxs.map(() => '?').join(',');
+      loadedRows = db
+        .prepare(
+          `SELECT idx, step_type, status, CASE WHEN step_type = 17 OR (step_type = 15 AND status = 7) THEN error_details END AS error_details, CASE WHEN step_type = 15 AND status = 7 THEN NULL ELSE step_payload END AS step_payload FROM steps WHERE idx IN (${placeholders}) ORDER BY idx ASC`
+        )
+        .all(...selectedDialogueIdxs);
+    } catch {
+      return null;
+    }
+  }
+
+  // Merge any size-skipped user boundaries back into the ascending stream so turn boundaries are never lost.
+  const loadedByIdx = new Map();
+  for (const row of loadedRows) loadedByIdx.set(Number(row.idx), row);
+  const mergedRows = [...loadedRows];
+  for (const uid of userBoundarySet) {
+    if (!loadedByIdx.has(uid)) {
+      mergedRows.push({ idx: uid, step_type: 14, status: 3, error_details: null, step_payload: null });
+    }
+  }
+  mergedRows.sort((a, b) => Number(a.idx) - Number(b.idx));
+
+  const timeline = [];
+  const errorEvents = [];
+
+  for (const row of mergedRows) {
+    const st = Number(row.step_type);
+    const idx = Number(row.idx);
+    if (st === 14) {
+      // Always record a user turn boundary even if text is empty (e.g. image-only or oversized step)
+      const text = extractUserStepText(row.step_payload);
+      timeline.push({ role: 'user', text, idx });
+    } else if (st === 15) {
+      if (Number(row.status) === 7) {
+        // Strictly decode error_details only; never read step_payload on a failed planner step
+        const errTxt = extractErrorDetailsText(row.error_details);
+        if (errTxt) errorEvents.push({ idx, text: errTxt });
+      } else {
+        const text = extractAssistantStepText(row.step_payload);
+        if (text) {
+          if (timeline.length > 0 && timeline[timeline.length - 1].role === 'assistant') {
+            timeline[timeline.length - 1] = { role: 'assistant', text, idx };
+          } else {
+            timeline.push({ role: 'assistant', text, idx });
+          }
+        }
+      }
+    } else if (st === 17) {
+      const errTxt = extractErrorStep17Summary(row);
+      if (errTxt) errorEvents.push({ idx, text: errTxt });
+    }
+  }
+
+  if (timeline.length === 0) return null;
+
+  let lastAssistantIdx = -1;
+  for (let i = timeline.length - 1; i >= 0; i--) {
+    if (timeline[i].role === 'assistant' && timeline[i].text) {
+      lastAssistantIdx = i;
+      break;
+    }
+  }
+  if (lastAssistantIdx < 0) return null;
+
+  const lastAssistantEntry = timeline[lastAssistantIdx];
+  const lastAssistant = compactHeadTail(lastAssistantEntry.text, 3200, 0.25);
+
+  let lastUserIdx = -1;
+  for (let i = lastAssistantIdx - 1; i >= 0; i--) {
+    if (timeline[i].role === 'user') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  const lastUserEntry = lastUserIdx >= 0 ? timeline[lastUserIdx] : null;
+  const lastUser = lastUserEntry && lastUserEntry.text ? compactHeadTail(lastUserEntry.text, 1200) : '';
+
+  const activeTurnStartIdx = lastUserEntry ? lastUserEntry.idx : -1;
+  let activeTurnEndIdx = Number.MAX_SAFE_INTEGER;
+  for (let i = lastAssistantIdx + 1; i < timeline.length; i++) {
+    if (timeline[i].role === 'user') {
+      activeTurnEndIdx = timeline[i].idx;
+      break;
+    }
+  }
+
+  // Only keep an unrecovered error that happened AFTER the final successful assistant reply in this turn
+  // (a subsequent successful assistant reply clears earlier failed planner/API errors).
+  let tailError = '';
+  for (let i = errorEvents.length - 1; i >= 0; i--) {
+    const ev = errorEvents[i];
+    if (ev.idx > lastAssistantEntry.idx && ev.idx < activeTurnEndIdx) {
+      tailError = ev.text;
+      break;
+    }
+  }
+
+  const cutoff = lastUserIdx >= 0 ? lastUserIdx : lastAssistantIdx;
+  const maxEntries = recentTurnCount * 2;
+  const priorSlice = timeline
+    .slice(0, cutoff)
+    .filter((entry) => Boolean(entry && entry.text))
+    .slice(-maxEntries);
+  const recentTurns = priorSlice.map((entry) => ({
+    role: entry.role,
+    text: compactHeadTail(entry.text, entry.role === 'user' ? 420 : 520)
+  }));
+
+  // Stage 2: Bounded tool extraction strictly within the active turn window (prefers lightweight `metadata` column,
+  // plus bounded `error_details` and <=32KB `step_payload` on up to 4 recent tools for stderr/diff highlights).
+  const currentTurnTools = [];
+  const toolHighlights = [];
+  try {
+    const toolMetaRows = hasMetadataCol
+      ? db
+          .prepare(
+            'SELECT idx, status, COALESCE(length(metadata), 0) AS mlen, COALESCE(length(step_payload), 0) AS plen, COALESCE(length(error_details), 0) AS elen FROM steps WHERE idx > ? AND idx < ? AND step_type NOT IN (14, 15, 17, 23, 101) ORDER BY idx DESC LIMIT 24'
+          )
+          .all(activeTurnStartIdx, activeTurnEndIdx)
+      : db
+          .prepare(
+            'SELECT idx, status, 0 AS mlen, COALESCE(length(step_payload), 0) AS plen, COALESCE(length(error_details), 0) AS elen FROM steps WHERE idx > ? AND idx < ? AND step_type NOT IN (14, 15, 17, 23, 101) ORDER BY idx DESC LIMIT 24'
+          )
+          .all(activeTurnStartIdx, activeTurnEndIdx);
+
+    const selectedToolIdxs = [];
+    const highlightPayloadIdxSet = new Set();
+    let toolBytesUsed = 0;
+    for (const r of toolMetaRows || []) {
+      const idxNum = Number(r.idx);
+      const mlen = Number(r.mlen) || 0;
+      const plen = Number(r.plen) || 0;
+      const elen = Number(r.elen) <= 8192 ? Number(r.elen) || 0 : 0;
+      const useMeta = hasMetadataCol && mlen > 0 && mlen <= MAX_TOOL_ROW_BYTES;
+      if (!useMeta && plen > MAX_TOOL_ROW_BYTES) continue;
+      let wantHighlightPayload = false;
+      let cost = (useMeta ? mlen : plen) + elen;
+      if (
+        useMeta &&
+        highlightPayloadIdxSet.size < 4 &&
+        plen > 0 &&
+        plen <= MAX_TOOL_HIGHLIGHT_PAYLOAD_BYTES &&
+        toolBytesUsed + cost + plen <= MAX_TOOL_TOTAL_BYTES
+      ) {
+        wantHighlightPayload = true;
+        cost += plen;
+      }
+      if (cost <= 0 || cost > MAX_TOOL_ROW_BYTES + MAX_TOOL_HIGHLIGHT_PAYLOAD_BYTES + 8192) continue;
+      if (toolBytesUsed + cost > MAX_TOOL_TOTAL_BYTES) continue;
+      toolBytesUsed += cost;
+      selectedToolIdxs.push(idxNum);
+      if (wantHighlightPayload) highlightPayloadIdxSet.add(idxNum);
+    }
+
+    if (selectedToolIdxs.length > 0) {
+      const placeholders = selectedToolIdxs.map(() => '?').join(',');
+      const hlCond =
+        highlightPayloadIdxSet.size > 0
+          ? `idx IN (${[...highlightPayloadIdxSet].join(',')})`
+          : '0';
+      const toolSql = hasMetadataCol
+        ? `SELECT idx, status, CASE WHEN COALESCE(length(error_details), 0) <= 8192 THEN error_details ELSE NULL END AS error_details, CASE WHEN COALESCE(length(metadata), 0) > 0 AND length(metadata) <= ${MAX_TOOL_ROW_BYTES} THEN metadata ELSE NULL END AS metadata, CASE WHEN (${hlCond} OR COALESCE(length(metadata), 0) = 0 OR length(metadata) > ${MAX_TOOL_ROW_BYTES}) AND COALESCE(length(step_payload), 0) <= ${MAX_TOOL_ROW_BYTES} THEN step_payload ELSE NULL END AS step_payload FROM steps WHERE idx IN (${placeholders}) ORDER BY idx ASC`
+        : `SELECT idx, status, CASE WHEN COALESCE(length(error_details), 0) <= 8192 THEN error_details ELSE NULL END AS error_details, NULL AS metadata, step_payload FROM steps WHERE idx IN (${placeholders}) ORDER BY idx ASC`;
+      const toolRows = db.prepare(toolSql).all(...selectedToolIdxs);
+      for (const tr of toolRows || []) {
+        const summary = summarizeToolStep(tr);
+        if (summary) {
+          if (currentTurnTools[currentTurnTools.length - 1] !== summary) {
+            currentTurnTools.push(summary);
+          }
+          const hl = extractToolHighlight(tr, summary);
+          if (hl && toolHighlights[toolHighlights.length - 1] !== hl) {
+            toolHighlights.push(hl);
+          }
+        }
+      }
+    }
+  } catch {}
+
+  const recentTools = currentTurnTools.slice(-toolLimit);
+  const recentToolHighlights = toolHighlights.slice(-3);
+
+  return {
+    recentTurns,
+    lastUser,
+    lastAssistant,
+    lastAssistantStepIdx: lastAssistantEntry.idx,
+    recentTools,
+    toolHighlights: recentToolHighlights,
+    tailError
+  };
+}
+
+function getConversationDbSig(cascadeId, conversationsDir) {
+  if (!cascadeId || !SAFE_CONVERSATION_ID_RE.test(cascadeId) || !conversationsDir) return null;
+  try {
+    const dbPath = path.join(conversationsDir, `${cascadeId}.db`);
+    const st = fs.statSync(dbPath, { throwIfNoEntry: false });
+    if (!st || !st.isFile()) return null;
+    const wst = fs.statSync(`${dbPath}-wal`, { throwIfNoEntry: false });
+    const walSig = wst ? `${wst.mtimeMs}:${wst.size}` : '0:0';
+    return `${st.mtimeMs}:${st.size}|${walSig}`;
+  } catch {
+    return null;
+  }
+}
+
 export const PROMPT_SUGGEST_SYSTEM_INSTRUCTION = [
-  '你是一个无状态的聊天输入框「下一句提示词预测器」（类似 Claude Code 的 Prompt Suggestions）。',
+  '你是一个无状态的聊天输入框「下一句用户消息预测器」（对齐 Codex Composer Predictions 体验）。',
   '本工作进程会按顺序接收来自完全不同项目、完全不同独立会话的预测请求，每条用户消息都只包含一个独立的 <independent_dialogue_snapshot> 对话快照。',
-  '请站在当前快照中「用户」的视角，预测用户下一步最可能、最自然想发出的那一句简短指令或追问。',
-  '严格遵守以下规则：',
+  '请站在当前快照中「用户」的真实视角，完整预测用户下一步最可能直接发出的那一条具体、可直接发送的消息。',
+  '',
+  '核心判断优先级（按顺序）：',
+  '1. 【回应明确提议或待确认方案】如果助手在回复末尾提出了具体方案、可选方向、待决问题或下一步计划，直接站在用户视角做出明确拍板，并自然带出关键要求、边界约束或顺带的验证动作（而不是只回干巴巴的半句话）。',
+  '2. 【推进未闭环工程/分析步骤】结合 <recent_turns> 多轮目标与 <recent_tools> 本轮工具操作，若代码刚改完未测、刚测完未提交/部署、刚分析完根因未动手改、或刚整理完要点待输出成稿，预测用户紧接着最可能下达的完整执行指令。',
+  '3. 【针对报错或阻塞排障】若出现明确报错或工具失败，预测用户最直接的排查、定位或修复指令，可顺带写出具体的复现或回归验证要求。',
+  '4. 【高度克制（宁缺毋滥）】如果当前快照中的对话已经彻底闭环、助手已完全交付且无明显后续意图，直接输出 {"suggestion":null,"confidence":0.2} 或 NONE（严禁借用之前轮次的上下文硬编，严禁编造「谢谢」「好的」「继续优化一下」「帮我检查一下」等空泛客套或万能水话）。',
+  '',
+  '严格遵守以下硬性规则：',
   '1. 【严格跨会话隔离】每条用户消息都是彼此完全隔离的独立快照。你必须彻底忽略本工作进程中之前所有轮次的对话内容、项目背景、文件路径、任务和预测结果，严禁将之前任何会话的内容带入当前预测。',
-  '2. 只输出预测的那一句话本身，不要任何前缀、引号、解释、编号、Markdown 标记或换行。',
-  '3. 保持与当前快照用户语言一致（中文控制在 4~28 字以内，英文控制在 3~14 词以内），具体且可直接执行。',
-  '4. 如果当前快照中的对话已经结束、助手回复已经是一个完整句号、或仅凭当前快照没有明显高把握的下一步动作，直接输出 NONE（严禁借用之前轮次的上下文硬编）。',
-  '5. 绝对不要调用任何工具，直接输出文本。'
+  '2. 【长度与详略自适应（禁止人为压短，也禁止凑字数）】观察 <recent_turns> 中用户历史消息的表达风格、详细程度与当前任务复杂度：',
+  '   - 如果下一步只是简单确认或用户一贯极简，可给 6~25 字的干脆短句；',
+  '   - 如果上下文涉及多点需求、具体修改细节、参数/文件/验收要求，或用户平时习惯写完整长句/分点指令，请直接写出完整、充实、按 Tab 就能直接发送的长补全（常见 30~160 个中文字符或 15~70 个英文词，最多 2~4 句，必要时可用 \\n 分 2~3 条要点，让用户无需再手动补全后半句）。',
+  '3. 【还原用户口吻】完全匹配当前快照用户的语言（中文/英文/中英混用）、简称习惯与语气；必须使用用户口吻，绝不用助手口吻。',
+  '4. 【输出格式】仅输出一行合法 JSON（suggestion 最长 420 个字符、最多 6 行；不要 Markdown 代码块、不要多余解释；如需换行请在字符串内使用 \\n）：{"suggestion":"预测的用户下一条完整消息","confidence":0.85}；若无高把握下一步（confidence < 0.6），输出 {"suggestion":null,"confidence":0.2} 或 NONE。',
+  '5. 【零工具调用】绝对不要调用任何工具，直接输出文本。'
 ].join('\n');
 
 function escapeSnapshotTagContent(text) {
   return String(text || '')
-    .replace(/<independent_dialogue_snapshot(?=\s|>|\/|$)/gi, '<independent_dialogue_snapshot_escaped')
-    .replace(/<\/independent_dialogue_snapshot(?=\s*>)/gi, '</independent_dialogue_snapshot_escaped')
+    .replace(
+      /<(\/?)(independent_dialogue_snapshot|recent_turns|recent_tools|tool_highlights|tail_error)(?=[\s>/]|$)/gi,
+      (_, slash, tag) => `<${slash}${tag.toLowerCase()}_escaped`
+    )
     .trim();
 }
 
@@ -252,7 +974,11 @@ export function buildPromptSuggestionPrompt({
   conversationId = '',
   turnSeq = 0,
   lastUser = '',
-  lastAssistant = ''
+  lastAssistant = '',
+  recentTurns = [],
+  recentTools = [],
+  toolHighlights = [],
+  tailError = ''
 } = {}) {
   const safeCid = String(conversationId || '')
     .replace(/[^a-zA-Z0-9._:/-]/g, '')
@@ -267,40 +993,210 @@ export function buildPromptSuggestionPrompt({
   const safeUser = escapeSnapshotTagContent(lastUser);
   const safeAssistant = escapeSnapshotTagContent(lastAssistant);
 
+  const historyLines = [];
+  if (Array.isArray(recentTurns) && recentTurns.length > 0) {
+    for (const item of recentTurns.slice(-6)) {
+      if (!item || typeof item.text !== 'string') continue;
+      const t = escapeSnapshotTagContent(item.text);
+      if (!t) continue;
+      const prefix = item.role === 'user' ? '用户：' : '助手：';
+      historyLines.push(`${prefix}${t}`);
+    }
+  }
+
+  const toolsLine =
+    Array.isArray(recentTools) && recentTools.length > 0
+      ? recentTools
+          .map((t) => escapeSnapshotTagContent(t))
+          .filter(Boolean)
+          .slice(-6)
+          .join(', ')
+      : '';
+
+  const highlightLines =
+    Array.isArray(toolHighlights) && toolHighlights.length > 0
+      ? toolHighlights
+          .map((t) => escapeSnapshotTagContent(t))
+          .filter(Boolean)
+          .slice(-3)
+      : [];
+
+  const safeError = escapeSnapshotTagContent(tailError);
+
   return [
-    '[新独立会话快照：彻底忽略本工作进程之前的所有历史轮次、项目与预测，严禁跨会话复用任何信息；仅依据下方快照预测，若当前快照已结束或无明确下一步，直接输出 NONE]',
+    '[新独立会话快照：彻底忽略本工作进程之前的所有历史轮次、项目与预测，严禁跨会话复用任何信息；仅依据下方快照预测，若当前快照已结束或无明确下一步，直接输出 {"suggestion":null,"confidence":0.2} 或 NONE]',
     openTag,
+    historyLines.length > 0 ? `<recent_turns>\n${historyLines.join('\n')}\n</recent_turns>` : '',
     safeUser ? `用户：${safeUser}` : '',
+    toolsLine ? `<recent_tools>${toolsLine}</recent_tools>` : '',
+    highlightLines.length > 0 ? `<tool_highlights>\n${highlightLines.join('\n')}\n</tool_highlights>` : '',
     `助手：${safeAssistant}`,
+    safeError ? `<tail_error>${safeError}</tail_error>` : '',
     '</independent_dialogue_snapshot>',
-    '仅基于上方 <independent_dialogue_snapshot> 输出用户下一步最可能发的简短指令（中文 4~28 字 / 英文 3~14 词，无解释无引号，若无高把握输出 NONE）：'
+    '仅基于上方 <independent_dialogue_snapshot> 输出一行合法 JSON（{"suggestion": string|null, "confidence": 0..1}；长度与详略请贴合当前用户习惯与任务需要，可写完整多句或用 \\n 分点；若无高把握下一步请输出 {"suggestion":null,"confidence":0.2} 或 NONE）：'
   ]
     .filter(Boolean)
     .join('\n');
 }
 
-export function cleanPromptSuggestionText(raw) {
-  if (!raw) return '';
-  let text = String(raw)
-    .replace(/```[\s\S]*?```/g, '')
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .find(Boolean);
-  if (!text) return '';
-  text = text
-    .replace(/^["'“”‘’`⟫>:\-\s]+/, '')
-    .replace(/["'“”‘’`]+$/, '')
-    .trim();
-  if (!text || /^none$/i.test(text) || /^无$/i.test(text) || text.length < 2) {
-    return '';
+const GENERIC_PLEASANTRY_RE =
+  /^(?:谢谢(?:你|啦|了)?|非常感谢|多谢|好的(?:谢谢|没问题|收到)?|好滴|收到|明白(?:了)?|知道(?:了)?|太棒了|辛苦(?:了)?|不错|可以的|ok(?:ay)?|thanks?(?:\s+a\s+lot|\s+you)?|thank\s+you(?:\s+so\s+much)?|got\s+it|sounds\s+good|great|awesome|perfect|cool|nice)[.!。！~～]*$/i;
+
+const ASSISTANT_VOICE_RE =
+  /^(?:请问(?:还有什么|需要我)|如果你需要|我可以帮你|还有什么可以帮|需要我帮你|let\s+me\s+know\s+if|would\s+you\s+like\s+me\s+to|how\s+can\s+i\s+help|i\s+can\s+help\s+you|here\s+is\s+(?:the|a|your))/i;
+
+function stripMatchingOuterQuotes(text) {
+  let s = String(text || '').trim();
+  const pairs = [
+    ['"', '"'],
+    ["'", "'"],
+    ['“', '”'],
+    ['‘', '’'],
+    ['`', '`']
+  ];
+  let changed = true;
+  while (changed && s.length >= 2) {
+    changed = false;
+    for (const [open, close] of pairs) {
+      if (s.startsWith(open) && s.endsWith(close)) {
+        const inner = s.slice(open.length, s.length - close.length).trim();
+        if (inner) {
+          s = inner;
+          changed = true;
+          break;
+        }
+      }
+    }
   }
-  const nonSpaceLen = text.replace(/\s+/g, '').length;
-  const asciiNonSpace = (text.match(/[\x21-\x7e]/g) || []).length;
-  const maxLen = !CJK_CHAR_RE.test(text) && nonSpaceLen > 0 && asciiNonSpace / nonSpaceLen >= 0.85 ? 150 : 100;
-  if (text.length > maxLen) {
+  return s;
+}
+
+function sanitizeSuggestionCandidate(rawText, { fromJson = false } = {}) {
+  let text = '';
+  if (fromJson) {
+    // Preserve intentional multi-line / numbered prompts inside validated JSON strings (Codex-style long completions).
+    const lines = String(rawText || '')
+      .replace(/\r\n?/g, '\n')
+      .split('\n')
+      .map((s) => s.replace(/[ \t]+$/g, ''));
+    while (lines.length > 0 && !lines[0].trim()) lines.shift();
+    while (lines.length > 0 && !lines[lines.length - 1].trim()) lines.pop();
+    if (!lines.length || lines.length > 6) return '';
+    text = lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  } else {
+    text =
+      String(rawText || '')
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .find(Boolean) || '';
+  }
+  if (!text) return '';
+  text = text.replace(/^(?:用户|User|Suggestion|预测|下一句)\s*[:：]\s*/i, '').trim();
+  if (!fromJson) {
+    text = text.replace(/^[⟫>:\-\s]+/, '').trim();
+  }
+  text = stripMatchingOuterQuotes(text);
+  const maxLen = fromJson ? 420 : 320;
+  if (
+    !text ||
+    /^none$/i.test(text) ||
+    /^null$/i.test(text) ||
+    /^无$/i.test(text) ||
+    text.length < 2 ||
+    text.length > maxLen ||
+    GENERIC_PLEASANTRY_RE.test(text) ||
+    ASSISTANT_VOICE_RE.test(text)
+  ) {
     return '';
   }
   return text;
+}
+
+function parseConfidenceField(rawVal) {
+  if (rawVal === undefined || rawVal === null || rawVal === '') {
+    return { valid: true, value: null };
+  }
+  let num = NaN;
+  if (typeof rawVal === 'number') {
+    num = rawVal;
+  } else if (typeof rawVal === 'string') {
+    const trimmed = rawVal.trim();
+    if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+      num = Number(trimmed);
+    }
+  }
+  if (!Number.isFinite(num) || num < 0 || num > 100) {
+    return { valid: false, value: null };
+  }
+  return { valid: true, value: num > 1 ? num / 100 : num };
+}
+
+function tryParseJsonSuggestion(rawStr) {
+  const s = String(rawStr || '').trim();
+  if (!s) return null;
+  const candidates = [s];
+  const fenced = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced && fenced[1]) candidates.push(fenced[1].trim());
+  const firstBrace = s.indexOf('{');
+  const lastBrace = s.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    candidates.push(s.slice(firstBrace, lastBrace + 1));
+  }
+  for (const cand of candidates) {
+    if (!cand.startsWith('{') || !cand.endsWith('}')) continue;
+    try {
+      const obj = JSON.parse(cand);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj) && Object.prototype.hasOwnProperty.call(obj, 'suggestion')) {
+        return obj;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+export function parsePromptSuggestionResponse(raw, { minConfidence = DEFAULT_MIN_CONFIDENCE } = {}) {
+  if (!raw) return { suggestion: '', confidence: null, abstained: true };
+  const trimmed = String(raw).trim();
+  if (!trimmed) return { suggestion: '', confidence: null, abstained: true };
+
+  const jsonObj = tryParseJsonSuggestion(trimmed);
+  if (jsonObj) {
+    const rawConfVal =
+      jsonObj.confidence !== undefined
+        ? jsonObj.confidence
+        : jsonObj.confidence_score !== undefined
+        ? jsonObj.confidence_score
+        : undefined;
+    const parsedConf = parseConfidenceField(rawConfVal);
+    if (!parsedConf.valid) {
+      return { suggestion: '', confidence: null, abstained: true };
+    }
+    const conf = parsedConf.value;
+    if (jsonObj.suggestion === null || jsonObj.suggestion === undefined || typeof jsonObj.suggestion !== 'string') {
+      return { suggestion: '', confidence: conf, abstained: true };
+    }
+    if (conf === null || conf < minConfidence) {
+      return { suggestion: '', confidence: conf, abstained: true };
+    }
+    const cleaned = sanitizeSuggestionCandidate(jsonObj.suggestion, { fromJson: true });
+    return { suggestion: cleaned, confidence: conf, abstained: !cleaned };
+  }
+
+  // Reject malformed or truncated structured JSON outputs instead of leaking raw JSON syntax as ghost text.
+  if (/^\{/.test(trimmed) || /^```(?:json)?\s*\{/i.test(trimmed) || /^```json\b/i.test(trimmed)) {
+    return { suggestion: '', confidence: null, abstained: true };
+  }
+
+  const withoutFences = trimmed.replace(/```[\s\S]*?```/g, '');
+  if (withoutFences.length > 420 || withoutFences.split(/\r?\n/).length > 6) {
+    return { suggestion: '', confidence: null, abstained: true };
+  }
+  const cleaned = sanitizeSuggestionCandidate(withoutFences, { fromJson: false });
+  return { suggestion: cleaned, confidence: null, abstained: !cleaned };
+}
+
+export function cleanPromptSuggestionText(raw, opts = {}) {
+  return parsePromptSuggestionResponse(raw, opts).suggestion;
 }
 
 export function resolveAgyCliBinary({ platform = process.platform, env = process.env, homedir = os.homedir() } = {}) {
@@ -549,8 +1445,102 @@ function extractExplicitEffortFromModelId(modelId) {
   return m ? m[1] : '';
 }
 
+/**
+ * Safely reclaim orphaned `agy` CLI conversation DBs created by previous prompt-suggest workers.
+ * Reads ONLY the first user step of each `.db` in `conversationsDir` and deletes ONLY conversations
+ * whose prompt header matches `ORPHAN_WORKER_HEADER_RE` and are not in `keepIds`.
+ */
+export async function cleanOrphanedPromptSuggestDbs({
+  conversationsDir = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'conversations'),
+  platform = process.platform,
+  agyBin = '',
+  execFileImpl = execFileAsync,
+  getDatabaseSync = null,
+  keepIds = new Set(),
+  minAgeMs = 60 * 1000,
+  now = Date.now
+} = {}) {
+  const DatabaseSync = typeof getDatabaseSync === 'function' ? getDatabaseSync() : null;
+  if (!DatabaseSync || !agyBin || !conversationsDir) return { scanned: 0, deleted: 0 };
+  let entries;
+  try {
+    entries = await fs.promises.readdir(conversationsDir);
+  } catch {
+    return { scanned: 0, deleted: 0 };
+  }
+
+  const curNow = now();
+  const matchedIds = [];
+  let scanned = 0;
+
+  for (const name of entries) {
+    if (!name.endsWith('.db')) continue;
+    const cid = name.slice(0, -3);
+    if (!SAFE_CONVERSATION_ID_RE.test(cid) || (keepIds && keepIds.has(cid))) continue;
+    const fullPath = path.join(conversationsDir, name);
+    try {
+      const st = await fs.promises.lstat(fullPath);
+      if (!st?.isFile()) continue;
+      const wal = fs.statSync(fullPath + '-wal', { throwIfNoEntry: false });
+      if (curNow - Math.max(st.mtimeMs, wal?.mtimeMs || 0) < minAgeMs) continue;
+    } catch {
+      continue;
+    }
+    scanned += 1;
+    let db = null;
+    try {
+      db = new DatabaseSync(fullPath, { readOnly: true, timeout: 80 });
+      const firstUser = db
+        .prepare('SELECT CASE WHEN length(step_payload) <= ? THEN step_payload END AS step_payload FROM steps WHERE step_type = 14 ORDER BY idx ASC LIMIT 1')
+        .get(MAX_DIALOGUE_ROW_BYTES);
+      if (firstUser && firstUser.step_payload) {
+        const text = extractUserStepText(firstUser.step_payload);
+        if (text && ORPHAN_WORKER_HEADER_RE.test(text)) {
+          matchedIds.push(cid);
+        }
+      }
+    } catch {
+      // Ignore locked or malformed DBs
+    } finally {
+      if (db) {
+        try { db.close(); } catch {}
+      }
+    }
+  }
+
+  if (matchedIds.length === 0) return { scanned, deleted: 0 };
+
+  const isWin = platform === 'win32';
+  const extraPath = isWin
+    ? ''
+    : `${path.join(os.homedir(), '.local', 'bin')}:/opt/homebrew/bin:/usr/local/bin:`;
+  const useShell = isWin && /\.(cmd|bat)$/i.test(agyBin);
+  let deleted = 0;
+  const CHUNK_SIZE = 40;
+  for (let i = 0; i < matchedIds.length; i += CHUNK_SIZE) {
+    const chunk = matchedIds.slice(i, i + CHUNK_SIZE);
+    try {
+      await execFileImpl(agyBin, ['conversations', 'clean', '--yes', ...chunk], {
+        cwd: os.tmpdir(),
+        timeout: 15000,
+        maxBuffer: 512 * 1024,
+        shell: useShell,
+        windowsHide: true,
+        env: {
+          ...process.env,
+          PATH: extraPath ? `${extraPath}${process.env.PATH || ''}` : process.env.PATH
+        }
+      });
+      deleted += chunk.length;
+    } catch {}
+  }
+  return { scanned, deleted };
+}
+
 export function createPromptSuggestionEngine({
   getConfig,
+  getDatabaseSync = null,
+  fetchImpl = globalThis.fetch,
   runOnce = false,
   platform = process.platform,
   tmpDir = os.tmpdir(),
@@ -585,6 +1575,9 @@ export function createPromptSuggestionEngine({
   let consecutiveFailures = 0;
   let transientStartupRetries = 0;
   let nextRetryAt = 0;
+  let endpointTurns = 0;
+  const endpointAbortByScope = new Map();
+  let activeEndpointConfig = '';
   let requestSeq = 0;
   let pending = null;
   let starting = false;
@@ -605,6 +1598,46 @@ export function createPromptSuggestionEngine({
   const queue = [];
   const cache = new Map();
 
+  const contextCache = new Map();
+
+  function setContextCache(key, value) {
+    if (contextCache.has(key)) contextCache.delete(key);
+    contextCache.set(key, value);
+    if (contextCache.size > CONTEXT_CACHE_LIMIT) {
+      const oldest = contextCache.keys().next().value;
+      if (oldest !== undefined) contextCache.delete(oldest);
+    }
+  }
+
+  function readDbContext(conversationId, conversationsDir) {
+    if (!conversationId || !conversationsDir || !SAFE_CONVERSATION_ID_RE.test(conversationId)) return null;
+    const DatabaseSync = typeof getDatabaseSync === 'function' ? getDatabaseSync() : null;
+    if (!DatabaseSync) return null;
+    const sig = getConversationDbSig(conversationId, conversationsDir);
+    if (!sig) return null;
+    const key = `${conversationsDir}/${conversationId}`;
+    const cached = contextCache.get(key);
+    if (cached && cached.sig === sig) return cached.data;
+
+    let db = null;
+    try {
+      const dbPath = path.join(conversationsDir, `${conversationId}.db`);
+      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 150 });
+      // Keep size selection and BLOB materialization on the same WAL snapshot.
+      db.exec('BEGIN');
+      const data = extractConversationContextFromDb(db);
+      db.exec('COMMIT');
+      setContextCache(key, { sig, data });
+      return data;
+    } catch {
+      return cached ? cached.data : null;
+    } finally {
+      if (db) {
+        try { db.close(); } catch {}
+      }
+    }
+  }
+
   function getAgyBin({ refresh = false } = {}) {
     const curMs = now();
     if (!refresh && agyBinCache !== undefined) {
@@ -624,9 +1657,20 @@ export function createPromptSuggestionEngine({
     }
   }
 
-  function makeCacheKey(modelName, fingerprint) {
-    if (!fingerprint) return '';
-    return `${String(modelName || DEFAULT_PROMPT_SUGGESTION_MODEL)}::${fingerprint}`;
+  function getCustomEndpoint() {
+    const raw = getConfig?.()?.promptSuggestionEndpoint;
+    const endpoint = raw?.enabled === true ? normalizePromptSuggestionEndpoint(raw) : null;
+    const signature = endpoint ? JSON.stringify(endpoint) : '';
+    if (signature !== activeEndpointConfig) {
+      for (const controller of endpointAbortByScope.values()) controller.abort();
+      endpointAbortByScope.clear();
+      activeEndpointConfig = signature;
+    }
+    return endpoint;
+  }
+
+  function retireWorkerForEndpoint() {
+    if (proc || pendingStart || restartTimer) stop();
   }
 
   function clearWorkerError() {
@@ -914,6 +1958,8 @@ export function createPromptSuggestionEngine({
     restartDelayMs = null,
     forceImmediate = false
   } = {}) {
+    for (const controller of endpointAbortByScope.values()) controller.abort();
+    endpointAbortByScope.clear();
     clearIdleTimer();
     if (restartTimer) {
       clearTimeout(restartTimer);
@@ -1039,9 +2085,8 @@ export function createPromptSuggestionEngine({
   function drain() {
     if (pending || !warmed || queue.length === 0) return;
     const runModel = activeModel || getTargetModel();
-    while (queue.length > 0 && queue[0].fingerprint) {
-      const hitKey = makeCacheKey(runModel, queue[0].fingerprint);
-      if (!cache.has(hitKey)) break;
+    while (queue.length && queue[0].targetModel === runModel && cache.has(queue[0].cacheKey)) {
+      const hitKey = queue[0].cacheKey;
       const hit = queue.shift();
       hit.resolve({ completed: true, text: cache.get(hitKey), model: runModel, fromCache: true });
     }
@@ -1090,7 +2135,7 @@ export function createPromptSuggestionEngine({
   }
 
   function ensureStarted({ refreshBin = false, resetError = false } = {}) {
-    if (!isEnabled()) return false;
+    if (!isEnabled() || getCustomEndpoint()) return false;
     const model = getTargetModel();
     if (resetError || refreshBin || (blockedModel && blockedModel !== model)) {
       clearWorkerError();
@@ -1258,10 +2303,7 @@ export function createPromptSuggestionEngine({
           }
           if (su && su.step_type === 'agent_response' && pending && pending.owner === child) {
             if (su.text_delta) pending.chunks.push(String(su.text_delta));
-            if (su.state === 'DONE' && !pending.settled && pending.chunks.length > 0) {
-              pending.settled = true;
-              pending.resolve({ completed: true, text: pending.chunks.join('').trim(), model: pending.model || activeModel });
-            }
+            // Only the terminal result confirms success. A DONE delta can still precede an error.
           }
         } else if (evt.event === 'result') {
           const cur = pending && pending.owner === child ? pending : null;
@@ -1364,6 +2406,10 @@ export function createPromptSuggestionEngine({
 
   function warmup() {
     if (!isEnabled()) return false;
+    if (getCustomEndpoint()) {
+      retireWorkerForEndpoint();
+      return false;
+    }
     const ok = ensureStarted();
     if (ok && warmed && !pending) {
       resetIdleTimer();
@@ -1375,6 +2421,10 @@ export function createPromptSuggestionEngine({
     if (!isEnabled()) {
       clearWorkerError();
       stop();
+      return;
+    }
+    if (getCustomEndpoint()) {
+      retireWorkerForEndpoint();
       return;
     }
     const model = getTargetModel();
@@ -1413,51 +2463,283 @@ export function createPromptSuggestionEngine({
     }
   }
 
+  function extractChatCompletionText(payload) {
+    const msg = payload && payload.choices && payload.choices[0] && payload.choices[0].message;
+    if (!msg) return '';
+    if (typeof msg.content === 'string') return msg.content;
+    if (Array.isArray(msg.content)) {
+      return msg.content
+        .map((part) => (part && typeof part.text === 'string' ? part.text : ''))
+        .join('');
+    }
+    return '';
+  }
+
+  async function callCustomEndpoint(endpoint, scopeKey, promptText) {
+    if (typeof fetchImpl !== 'function') {
+      return { completed: false, text: '' };
+    }
+    const ctrl = new AbortController();
+    endpointAbortByScope.set(scopeKey, ctrl);
+    const timeout = setTimeout(() => ctrl.abort(), endpoint.timeoutMs);
+    if (typeof timeout.unref === 'function') timeout.unref();
+
+    const url = new URL(endpoint.baseUrl);
+    const basePath = url.pathname.replace(/\/+$/, '');
+    url.pathname = basePath.endsWith('/chat/completions') ? basePath : basePath + '/chat/completions';
+    const headers = { 'Content-Type': 'application/json' };
+    if (endpoint.apiKey) headers.Authorization = `Bearer ${endpoint.apiKey}`;
+    const baseBody = {
+      model: endpoint.model,
+      messages: [
+        { role: 'system', content: PROMPT_SUGGEST_SYSTEM_INSTRUCTION },
+        { role: 'user', content: promptText }
+      ],
+      temperature: 0.2,
+      max_tokens: 768
+    };
+    const enhancedBody = {
+      ...baseBody,
+      response_format: { type: 'json_object' },
+      ...(endpoint.disableThinking ? { chat_template_kwargs: { enable_thinking: false } } : {})
+    };
+
+    try {
+      let res = await fetchImpl(url.href, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(enhancedBody),
+        signal: ctrl.signal
+      });
+      if (res && res.status === 400 && !ctrl.signal.aborted) {
+        // Retry once with standard minimal OpenAI payload in case server rejects chat_template_kwargs/response_format.
+        res = await fetchImpl(url.href, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(baseBody),
+          signal: ctrl.signal
+        });
+      }
+      if (!res || !res.ok) {
+        return { completed: false, text: '' };
+      }
+      const data = await res.json();
+      const text = extractChatCompletionText(data).trim();
+      if (ctrl.signal.aborted) return { completed: false, text: '' };
+      endpointTurns += 1;
+      return { completed: true, text };
+    } catch {
+      return { completed: false, text: '' };
+    } finally {
+      clearTimeout(timeout);
+      if (endpointAbortByScope.get(scopeKey) === ctrl) {
+        endpointAbortByScope.delete(scopeKey);
+      }
+    }
+  }
+
+  function normalizeForTurnMatch(raw) {
+    return String(raw || '')
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/^#{1,6}\s+/gm, '')
+      .replace(/^\s*[-*+]\s+/gm, '')
+      .replace(/[`*_~>]/g, '')
+      .replace(/\s+/g, '')
+      .toLowerCase();
+  }
+
+  function matchDbAndDomTurns(domAssistant, domUser, dbAssistant, dbUser) {
+    const nDomA = normalizeForTurnMatch(domAssistant);
+    const nDbA = normalizeForTurnMatch(dbAssistant);
+    if (!nDomA || !nDbA) return { matched: false, userMatches: false };
+
+    const aLen = Math.min(40, nDomA.length, nDbA.length);
+    const aMatched =
+      nDbA.includes(nDomA.slice(-aLen)) ||
+      nDomA.includes(nDbA.slice(-aLen));
+    if (!aMatched) return { matched: false, userMatches: false };
+
+    const nDomU = normalizeForTurnMatch(domUser);
+    const nDbU = normalizeForTurnMatch(dbUser);
+    let userMatches = false;
+    if (!nDomU && !nDbU) {
+      userMatches = true;
+    } else if (nDomU && nDbU) {
+      if (/@\[Quote\]/i.test(String(domUser || ''))) {
+        const domUserTail = normalizeForTurnMatch(String(domUser || '').replace(/@\[Quote\]/gi, ''));
+        userMatches = !domUserTail || nDbU.endsWith(domUserTail) || nDbU.includes(domUserTail);
+      } else {
+        const uLen = Math.min(30, nDomU.length, nDbU.length);
+        userMatches =
+          Math.min(nDomU.length, nDbU.length) < 12
+            ? nDomU === nDbU
+            : nDbU.includes(nDomU.slice(-uLen)) || nDomU.includes(nDbU.slice(-uLen));
+      }
+    }
+
+    // Short assistant replies like "Done" or "OK" are ambiguous across turns — require the user side to match too.
+    if (Math.min(nDomA.length, nDbA.length) < 24) {
+      return { matched: nDomA === nDbA && userMatches, userMatches };
+    }
+    return { matched: !nDomU || !nDbU || userMatches, userMatches };
+  }
+
   async function suggestWithMeta({
     fingerprint = '',
     conversationId = '',
     scopeId = '',
+    conversationsDir = '',
+    trigger = 'catch_up',
     lastUser = '',
-    lastAssistant = ''
+    lastAssistant = '',
+    recentTurns = [],
+    recentTools = [],
+    toolHighlights = [],
+    tailError = ''
   } = {}) {
     if (!isEnabled() || !lastAssistant) {
       return { completed: false, suggestion: '' };
     }
-    const targetModel = getTargetModel();
-    const initialCacheKey = makeCacheKey(targetModel, fingerprint);
-    if (initialCacheKey && cache.has(initialCacheKey)) {
-      return { completed: true, suggestion: cache.get(initialCacheKey) };
+    const customEndpoint = getCustomEndpoint();
+    if (customEndpoint) {
+      retireWorkerForEndpoint();
+      if (!customEndpoint.baseUrl || !customEndpoint.model) return { completed: false, suggestion: '' };
+    }
+    const targetModel = customEndpoint ? customEndpoint.model : getTargetModel();
+    const backendTag = customEndpoint
+      ? `ep:${customEndpoint.baseUrl}|${customEndpoint.model}`
+      : `agy:${targetModel}`;
+    const effectiveScope = String(scopeId || conversationId || '').trim();
+    const endpointScope = JSON.stringify([conversationsDir, effectiveScope]);
+    if (customEndpoint) endpointAbortByScope.get(endpointScope)?.abort();
+
+    // Enrich with full multi-turn + tool-action + stderr/diff highlights from local Antigravity SQLite DB when available.
+    const dbCtx = readDbContext(conversationId, conversationsDir);
+    let effectiveRecentTurns = Array.isArray(recentTurns) ? recentTurns : [];
+    let effectiveRecentTools = Array.isArray(recentTools) ? recentTools : [];
+    let effectiveToolHighlights = Array.isArray(toolHighlights) ? toolHighlights : [];
+    let effectiveTailError = String(tailError || '');
+    let effectiveLastUser = compactHeadTail(lastUser, 1200);
+    let effectiveLastAssistant = compactHeadTail(lastAssistant, 3200);
+    let matchedDbStepIdx = -1;
+
+    if (dbCtx) {
+      // Check whether SQLite already flushed the live DOM turn (Markdown-normalized), or if DOM is 1 turn ahead of WAL.
+      const match = matchDbAndDomTurns(effectiveLastAssistant, effectiveLastUser, dbCtx.lastAssistant, dbCtx.lastUser);
+      if (match.matched) {
+        if (Number.isFinite(dbCtx.lastAssistantStepIdx)) {
+          matchedDbStepIdx = dbCtx.lastAssistantStepIdx;
+        }
+        if (dbCtx.recentTurns && dbCtx.recentTurns.length > 0) {
+          effectiveRecentTurns = dbCtx.recentTurns;
+        }
+        if (dbCtx.recentTools && dbCtx.recentTools.length > 0) {
+          effectiveRecentTools = dbCtx.recentTools;
+        }
+        if (dbCtx.toolHighlights && dbCtx.toolHighlights.length > 0) {
+          effectiveToolHighlights = dbCtx.toolHighlights;
+        }
+        if (!effectiveTailError && dbCtx.tailError) {
+          effectiveTailError = dbCtx.tailError;
+        }
+        if (dbCtx.lastAssistant.length > effectiveLastAssistant.length) {
+          effectiveLastAssistant = dbCtx.lastAssistant;
+        }
+        if (
+          dbCtx.lastUser &&
+          (!effectiveLastUser ||
+            /@\[Quote\]/i.test(effectiveLastUser) ||
+            (match.userMatches && dbCtx.lastUser.length > effectiveLastUser.length))
+        ) {
+          effectiveLastUser = dbCtx.lastUser;
+        }
+      } else {
+        // DOM is ahead of SQLite WAL (or ambiguous short reply): use DB history as prior turns without attaching stale tools/errors.
+        const combinedPrior = Array.isArray(dbCtx.recentTurns) ? [...dbCtx.recentTurns] : [];
+        if (dbCtx.lastUser) {
+          combinedPrior.push({ role: 'user', text: compactHeadTail(dbCtx.lastUser, 420) });
+        }
+        if (dbCtx.lastAssistant) {
+          combinedPrior.push({ role: 'assistant', text: compactHeadTail(dbCtx.lastAssistant, 520) });
+        }
+        if (combinedPrior.length > 0) {
+          effectiveRecentTurns = combinedPrior.slice(-6);
+        }
+      }
+    }
+
+    // Build a semantic cache key immune to background `-wal` mtime jitter and DOM virtual-scroll ordinal shifts.
+    const semanticInputs = [
+      conversationsDir, effectiveScope || fingerprint, matchedDbStepIdx,
+      normalizeForTurnMatch(effectiveLastUser), normalizeForTurnMatch(effectiveLastAssistant),
+      effectiveTailError, effectiveRecentTools, effectiveToolHighlights,
+      matchedDbStepIdx < 0 ? effectiveRecentTurns : null
+    ];
+    const semHash = crypto.createHash('sha256').update(JSON.stringify(semanticInputs)).digest('hex');
+    const cacheKey = (effectiveScope || fingerprint) ? `sem:${backendTag}|${semHash}` : '';
+    if (cacheKey && cache.has(cacheKey)) {
+      return { completed: true, suggestion: cache.get(cacheKey) };
     }
 
     requestSeq += 1;
-    const effectiveScope = String(scopeId || conversationId || '').trim();
+    const normTrigger = trigger === 'live' ? 'live' : 'catch_up';
     const promptText = buildPromptSuggestionPrompt({
       conversationId,
       turnSeq: requestSeq,
-      lastUser,
-      lastAssistant
+      lastUser: effectiveLastUser,
+      lastAssistant: effectiveLastAssistant,
+      recentTurns: effectiveRecentTurns,
+      recentTools: effectiveRecentTools,
+      toolHighlights: effectiveToolHighlights,
+      tailError: effectiveTailError
     });
 
-    const outcome = await new Promise((resolve) => {
-      if (!ensureStarted()) {
-        resolve({ completed: false, text: '' });
-        return;
-      }
-      // Supersede older queued requests ONLY for the same conversation/scope so split-screen panes do not drop each other.
-      for (let i = queue.length - 1; i >= 0; i--) {
-        if (queue[i].scopeKey === effectiveScope) {
-          const [dropped] = queue.splice(i, 1);
-          dropped.resolve({ completed: false, text: '' });
+    let outcome;
+    if (customEndpoint) {
+      outcome = await callCustomEndpoint(customEndpoint, endpointScope, promptText);
+    } else {
+      outcome = await new Promise((resolve) => {
+        if (!ensureStarted()) {
+          resolve({ completed: false, text: '' });
+          return;
         }
-      }
-      const cap = Math.max(1, Number(maxQueueSize) || MAX_QUEUE_SIZE);
-      while (queue.length >= cap) {
-        const evicted = queue.shift();
-        evicted.resolve({ completed: false, text: '' });
-      }
-      queue.push({ scopeKey: effectiveScope, fingerprint, promptText, resolve });
-      if (warmed) drain();
-    });
+        // Supersede older queued requests ONLY for the same conversation/scope so split-screen panes do not drop each other.
+        for (let i = queue.length - 1; i >= 0; i--) {
+          if (queue[i].scopeKey === effectiveScope) {
+            if (normTrigger !== 'live' && queue[i].trigger === 'live') {
+              resolve({ completed: false, text: '' });
+              return;
+            }
+            const [dropped] = queue.splice(i, 1);
+            dropped.resolve({ completed: false, text: '' });
+          }
+        }
+        const cap = Math.max(1, Number(maxQueueSize) || MAX_QUEUE_SIZE);
+        while (queue.length >= cap) {
+          // Prefer evicting oldest catch_up entry before dropping a live completion request.
+          let evictIdx = queue.findIndex((q) => q.trigger !== 'live');
+          if (evictIdx < 0 && normTrigger !== 'live') {
+            resolve({ completed: false, text: '' });
+            return;
+          }
+          if (evictIdx < 0) evictIdx = 0;
+          const [evicted] = queue.splice(evictIdx, 1);
+          evicted.resolve({ completed: false, text: '' });
+        }
+        const entry = { scopeKey: effectiveScope, targetModel, cacheKey, trigger: normTrigger, promptText, resolve };
+        if (normTrigger === 'live') {
+          const firstCatchUpIdx = queue.findIndex((q) => q.trigger !== 'live');
+          if (firstCatchUpIdx >= 0) {
+            queue.splice(firstCatchUpIdx, 0, entry);
+          } else {
+            queue.push(entry);
+          }
+        } else {
+          queue.push(entry);
+        }
+        if (warmed) drain();
+      });
+    }
 
     if (outcome && outcome.fromCache) {
       return {
@@ -1468,13 +2750,12 @@ export function createPromptSuggestionEngine({
     const completed = Boolean(outcome && outcome.completed);
     const raw = outcome && typeof outcome.text === 'string' ? outcome.text : '';
     const suggestion = completed ? cleanPromptSuggestionText(raw) : '';
-    const storeCacheKey = makeCacheKey((outcome && outcome.model) || targetModel, fingerprint);
-    if (completed && storeCacheKey) {
+    if (completed && cacheKey && (!outcome.model || outcome.model === targetModel)) {
       if (cache.size >= CACHE_LIMIT) {
         const oldestKey = cache.keys().next().value;
         cache.delete(oldestKey);
       }
-      cache.set(storeCacheKey, suggestion);
+      cache.set(cacheKey, suggestion);
     }
     return { completed, suggestion };
   }
@@ -1485,6 +2766,7 @@ export function createPromptSuggestionEngine({
   }
 
   async function listModels({ force = false } = {}) {
+    if (getCustomEndpoint()) return { available: true, fetched: false, families: modelsCache || DEFAULT_MODEL_FAMILIES };
     const curMs = now();
     const bin = getAgyBin({ refresh: force });
     if (!bin) {
@@ -1565,6 +2847,15 @@ export function createPromptSuggestionEngine({
     stop,
     listModels,
     getStatus: ({ refresh = false } = {}) => {
+      const endpoint = getCustomEndpoint();
+      if (endpoint) {
+        const configured = Boolean(endpoint.baseUrl && endpoint.model);
+        return {
+          mode: 'endpoint', enabled: isEnabled(), available: configured, running: false, starting: false,
+          ready: configured, warmed: configured, standby: false, stoppingCount: stoppingProcs.size,
+          activeModel: endpoint.model, turns: endpointTurns, cacheSize: cache.size
+        };
+      }
       const available = Boolean(getAgyBin({ refresh }));
       const enabled = isEnabled();
       const running = Boolean(proc && !proc.killed && proc.exitCode === null);
@@ -1572,6 +2863,7 @@ export function createPromptSuggestionEngine({
       const hasError = Boolean(errorCode || lastError);
       const standby = Boolean(enabled && available && !running && !isStarting && !ready && !warmed && !hasError);
       return {
+        mode: 'agy',
         available,
         enabled,
         running,

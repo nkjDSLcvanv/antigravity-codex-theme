@@ -21,6 +21,7 @@
   const CUSTOM_CSS_TEXT = boot.customCss || '';
   const THEME_VARS = boot.themeVars && typeof boot.themeVars === 'object' ? boot.themeVars : {};
   const USER_FONTS = boot.fonts && typeof boot.fonts === 'object' ? boot.fonts : {};
+  const PROMPT_SUGGEST_TRIGGER_MODE = boot.promptSuggestionTriggerMode === 'all' ? 'all' : 'live';
   const MODULES = Object.assign(
     {
       theme: true,

@@ -11,12 +11,22 @@ import { fileURLToPath } from 'node:url';
 import {
   PROMPT_SUGGEST_SYSTEM_INSTRUCTION,
   buildPromptSuggestionPrompt,
+  cleanOrphanedPromptSuggestDbs,
+  compactHeadTail,
+  extractConversationContextFromDb,
+  parsePromptSuggestionResponse,
   cleanPromptSuggestionText,
   createPromptSuggestionEngine,
   deriveEffortFromModelId,
   parseAgyModelsOutput,
   resolveAgyCliBinary
 } from '../core/daemon/prompt-suggest.mjs';
+import {
+  normalizePromptSuggestionEndpoint,
+  redactPromptSuggestionEndpointForUi,
+  sanitizeConfigPatch
+} from '../core/daemon/paths.mjs';
+import { pbBytesField as encodeProtoBytes } from './helpers/protobuf-builder.mjs';
 import { createCdpManager } from '../core/daemon/cdp-bridge.mjs';
 import {
   createMockChild,
@@ -839,7 +849,7 @@ class MockElement {
   }
 }
 
-function createPromptSuggestionsHarness({ modules = {}, historyObj = null, withRaf = true, promptSuggestionModel = '' } = {}) {
+function createPromptSuggestionsHarness({ modules = {}, historyObj = null, withRaf = true, promptSuggestionModel = '', triggerMode = 'live' } = {}) {
   const part70Src = fs.readFileSync(
     path.join(ROOT_DIR, 'core', 'runtime', '70-prompt-suggestions.js'),
     'utf8'
@@ -1072,6 +1082,7 @@ function createPromptSuggestionsHarness({ modules = {}, historyObj = null, withR
     ENABLED: true,
     MODULES: Object.assign({ promptSuggestions: true, i18n: true }, modules),
     boot: { userConfig: { promptSuggestionModel } },
+    PROMPT_SUGGEST_TRIGGER_MODE: triggerMode,
     console
   };
 
@@ -1819,13 +1830,13 @@ test('frontend tracks background generation completion per cascadeId (arm once, 
   for (const fn of h.window.__ag_cleanup_fns) fn();
 });
 
-test('frontend truncates long lastAssistant using 400-char head + ellipsis + 1000-char tail', () => {
+test('frontend truncates long lastAssistant using 800-char head + ellipsis + 2397-char tail', () => {
   const h = createPromptSuggestionsHarness();
-  const head = 'HEAD_CONCLUSION_' + 'A'.repeat(384); // exactly 400 chars
+  const head = 'HEAD_CONCLUSION_' + 'A'.repeat(784); // exactly 800 chars
   const middle = 'MIDDLE_BODY_' + 'M'.repeat(600);
-  const tail = 'B'.repeat(984) + '_TAIL_QUESTION_?'; // exactly 1000 chars
-  assert.equal(head.length, 400);
-  assert.equal(tail.length, 1000);
+  const tail = 'B'.repeat(2381) + '_TAIL_QUESTION_?'; // exactly 2397 chars
+  assert.equal(head.length, 800);
+  assert.equal(tail.length, 2397);
 
   const pane = h.makePane({
     cascadeId: 'conv-truncate-1',
@@ -1835,33 +1846,33 @@ test('frontend truncates long lastAssistant using 400-char head + ellipsis + 100
   h.body.appendChild(pane.view);
   h.finishGeneration(pane);
   assert.equal(h.requests.length, 1);
-  assert.equal(h.requests[0].lastAssistant, `${head}\n...\n${tail}`);
-  assert.equal(h.requests[0].lastAssistant.length, 1405);
+  assert.equal(h.requests[0].lastAssistant, `${head}\n…\n${tail}`);
+  assert.equal(h.requests[0].lastAssistant.length, 3200);
 
-  // At or below 1400 chars -> preserved verbatim without ellipsis
-  const exact1400 = 'X'.repeat(1400);
-  pane.assistantEl.textContent = exact1400;
+  // At or below 3200 chars -> preserved verbatim without ellipsis
+  const exact3200 = 'X'.repeat(3200);
+  pane.assistantEl.textContent = exact3200;
   h.finishGeneration(pane);
   assert.equal(h.requests.length, 2);
-  assert.equal(h.requests[1].lastAssistant, exact1400);
+  assert.equal(h.requests[1].lastAssistant, exact3200);
 
-  // Surrogate pairs (e.g. non-BMP emoji) straddling index 400 or -1000 must not emit unpaired surrogates
-  const headStraddle = 'A'.repeat(399) + '🚀'; // high at 399, low at 400
-  const tailStraddle = '🎉' + 'B'.repeat(999); // high at len-1001, low at len-1000
+  // Surrogate pairs (e.g. non-BMP emoji) straddling index 800 or -2397 must not emit unpaired surrogates
+  const headStraddle = 'A'.repeat(799) + '🚀'; // high at 799, low at 800
+  const tailStraddle = '🎉' + 'B'.repeat(2396); // high at len-2398, low at len-2397
   pane.assistantEl.textContent = headStraddle + 'M'.repeat(200) + tailStraddle;
   h.finishGeneration(pane);
   assert.equal(h.requests.length, 3);
   const truncatedEmoji = h.requests[2].lastAssistant;
-  assert.equal(truncatedEmoji, `${'A'.repeat(399)}\n...\n${'B'.repeat(999)}`);
+  assert.equal(truncatedEmoji, `${'A'.repeat(799)}\n…\n${'B'.repeat(2396)}`);
   assert.equal(truncatedEmoji.isWellFormed(), true, 'truncated text must contain no unpaired UTF-16 surrogates');
 
-  // Complete surrogate pairs just inside the 400 / -1000 boundaries are kept intact
-  const headExactPair = 'A'.repeat(398) + '🚀'; // high at 398, low at 399
-  const tailExactPair = '🎉' + 'C'.repeat(998); // high at len-1000, low at len-999 (distinct tail for fingerprint)
+  // Complete surrogate pairs just inside the 800 / -2397 boundaries are kept intact
+  const headExactPair = 'A'.repeat(798) + '🚀'; // high at 798, low at 799
+  const tailExactPair = '🎉' + 'C'.repeat(2395); // high at len-2397, low at len-2396 (distinct tail for fingerprint)
   pane.assistantEl.textContent = headExactPair + 'M'.repeat(200) + tailExactPair;
   h.finishGeneration(pane);
   assert.equal(h.requests.length, 4);
-  assert.equal(h.requests[3].lastAssistant, `${headExactPair}\n...\n${tailExactPair}`);
+  assert.equal(h.requests[3].lastAssistant, `${headExactPair}\n…\n${tailExactPair}`);
   assert.equal(h.requests[3].lastAssistant.isWellFormed(), true);
 
   for (const fn of h.window.__ag_cleanup_fns) fn();
@@ -3665,4 +3676,868 @@ test('frontend pre-warms on submit/generation and catches <280ms fast edges, in-
   assert.equal(h.requests.length, 5, 'ending Fiber-only run must arm and issue suggestion request');
 
   for (const fn of h.window.__ag_cleanup_fns) fn();
+});
+
+test('structured predictions validate confidence, filter assistant replies and retain both ends of long messages', () => {
+  const high = parsePromptSuggestionResponse('{"suggestion":"帮我跑一下单测并推送","confidence":0.91}');
+  assert.equal(high.suggestion, '帮我跑一下单测并推送');
+  assert.equal(high.confidence, 0.91);
+  assert.equal(high.abstained, false);
+
+  const fenced = parsePromptSuggestionResponse('```json\n{"suggestion":"Run npm test and commit the fix to main","confidence_score":86}\n```');
+  assert.equal(fenced.suggestion, 'Run npm test and commit the fix to main');
+  assert.equal(fenced.confidence, 0.86);
+
+  const abstainedNull = parsePromptSuggestionResponse('{"suggestion":null,"confidence":0.15}');
+  assert.equal(abstainedNull.suggestion, '');
+  assert.equal(abstainedNull.abstained, true);
+
+  const lowConf = parsePromptSuggestionResponse('{"suggestion":"继续看看","confidence":0.42}');
+  assert.equal(lowConf.suggestion, '');
+  assert.equal(lowConf.abstained, true);
+
+  // Pleasantries & assistant-voice leaks are filtered out
+  assert.equal(cleanPromptSuggestionText('{"suggestion":"谢谢！","confidence":0.95}'), '');
+  assert.equal(cleanPromptSuggestionText('{"suggestion":"Thanks!","confidence":0.9}'), '');
+  assert.equal(cleanPromptSuggestionText('{"suggestion":"请问还有什么可以帮您？","confidence":0.9}'), '');
+  assert.equal(cleanPromptSuggestionText('{"suggestion":"Let me know if you need anything else","confidence":0.9}'), '');
+
+  // Longer specific English prompt (>60 chars, <=110 chars) is preserved
+  const longEng = 'Run the unit tests in tests/prompt-suggestions.test.mjs and deploy locally';
+  assert.equal(cleanPromptSuggestionText(JSON.stringify({ suggestion: longEng, confidence: 0.88 })), longEng);
+
+  // compactHeadTail preserves both opening summary and closing offer/question
+  const longReply = 'HEAD_SUMMARY: Fixed all 5 review items cleanly.\n' + 'x'.repeat(2600) + '\nTAIL_OFFER: 要不要我帮你点 Ready for review？';
+  const compacted = compactHeadTail(longReply, 400);
+  assert.ok(compacted.length <= 400);
+  assert.ok(compacted.includes('HEAD_SUMMARY'));
+  assert.ok(compacted.includes('TAIL_OFFER'));
+});
+
+test('SQLite dialogue and tool context matches rendered Markdown and handles a lagging WAL', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ps-db-'));
+  const cid = '51e75af1-3b3e-44e6-8fec-ac8ea6bea2e7';
+  const dbPath = path.join(tmpDir, `${cid}.db`);
+
+  try {
+    const db = new DatabaseSync(dbPath);
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, error_details BLOB, step_payload BLOB)');
+    const ins = db.prepare('INSERT INTO steps (idx, step_type, status, error_details, step_payload) VALUES (?, ?, ?, ?, ?)');
+
+    const makeUserStep = (text) => encodeProtoBytes(19, encodeProtoBytes(2, text));
+    const makeAssistStep = (text, thought = '') =>
+      encodeProtoBytes(20, Buffer.concat([thought ? encodeProtoBytes(3, thought) : Buffer.alloc(0), encodeProtoBytes(8, text)]));
+    const makeToolStep = (toolName, argsObj) =>
+      encodeProtoBytes(
+        5,
+        encodeProtoBytes(4, Buffer.concat([encodeProtoBytes(2, toolName), encodeProtoBytes(3, JSON.stringify(argsObj))]))
+      );
+
+    // Turn 1
+    ins.run(1, 14, 3, null, makeUserStep('帮我优化 Prompt Suggestions，改完跑单测并部署到本地'));
+    ins.run(2, 15, 3, null, makeAssistStep('好的，我先改 prompt-suggest.mjs。', 'secret thinking text'));
+    // Turn 2 (latest in DB) with tools (including a noisy meta tool and a failed command)
+    ins.run(3, 14, 3, null, makeUserStep('继续'));
+    ins.run(4, 132, 3, null, makeToolStep('update_focus', { focus: 'ignored' }));
+    ins.run(5, 132, 3, null, makeToolStep('edit_file', { Path: '/repo/core/daemon/prompt-suggest.mjs' }));
+    ins.run(6, 132, 7, null, makeToolStep('run_command', { CommandLine: 'npm test', toolSummary: 'Run unit tests' }));
+    ins.run(7, 15, 3, null, makeAssistStep('已完成 [prompt-suggest.mjs](src/prompt-suggest.mjs) 的修改，但**单测**有一处失败。'));
+    ins.run(8, 17, 7, Buffer.from('AssertionError: expected 1 to equal 2'), Buffer.alloc(0));
+
+    const ctx = extractConversationContextFromDb(db);
+    db.close();
+
+    assert.ok(ctx);
+    assert.equal(ctx.recentTurns.length, 2);
+    assert.equal(ctx.recentTurns[0].role, 'user');
+    assert.match(ctx.recentTurns[0].text, /改完跑单测并部署到本地/);
+    assert.equal(ctx.recentTurns[1].role, 'assistant');
+    assert.doesNotMatch(ctx.recentTurns[1].text, /secret thinking text/);
+    assert.equal(ctx.lastUser, '继续');
+    assert.match(ctx.lastAssistant, /已完成 \[prompt-suggest\.mjs\]/);
+    assert.deepEqual(ctx.recentTools, ['edit_file(prompt-suggest.mjs)', 'run_command(Run unit tests)[failed]']);
+    assert.match(ctx.tailError, /AssertionError/);
+
+    // Now test suggestWithMeta using the SQLite DB
+    const spawned = [];
+    const engine = createPromptSuggestionEngine({
+      getConfig: () => ({ enabled: true, promptSuggestionModel: 'gemini-4-neon-low', modules: { promptSuggestions: true } }),
+      getDatabaseSync: () => DatabaseSync,
+      resolveBin: () => '/usr/local/bin/agy',
+      spawnImpl: (bin, args) => {
+        const c = createMockChild(bin, args);
+        spawned.push(c);
+        return c;
+      }
+    });
+    engine.syncState({ eagerStart: true });
+    const worker = spawned[0];
+    worker.emitStdout({ event: 'init' });
+    worker.emitStdout({ event: 'result', result: { response: 'OK' } });
+
+    // Case A: DB matches live DOM -> includes <recent_turns>, <recent_tools>, <tail_error>
+    const p1 = engine.suggestWithMeta({
+      fingerprint: 'fp-db-match',
+      conversationId: cid,
+      conversationsDir: tmpDir,
+      lastUser: '继续',
+      lastAssistant: '已完成 prompt-suggest.mjs 的修改，但单测有一处失败。'
+    });
+    const sent1 = JSON.parse(worker.written[1]).message.content;
+    assert.ok(sent1.includes('<recent_turns>'));
+    assert.ok(sent1.includes('改完跑单测并部署到本地'));
+    assert.ok(sent1.includes('<recent_tools>edit_file(prompt-suggest.mjs), run_command(Run unit tests)[failed]</recent_tools>'));
+    assert.ok(sent1.includes('<tail_error>AssertionError'));
+    worker.emitStdout({ event: 'result', result: { response: '{"suggestion":"修一下失败的单测再重跑","confidence":0.91}' } });
+    assert.deepEqual(await p1, { completed: true, suggestion: '修一下失败的单测再重跑' });
+
+    // Case B: DOM is 1 turn ahead of SQLite WAL -> keeps DOM latest turn, pushes DB latest turn into <recent_turns>, omits stale tools/errors
+    const p2 = engine.suggestWithMeta({
+      fingerprint: 'fp-dom-ahead',
+      conversationId: cid,
+      conversationsDir: tmpDir,
+      lastUser: '修一下失败的单测',
+      lastAssistant: '单测已全部修复并通过，204/204 全绿！'
+    });
+    const sent2 = JSON.parse(worker.written[2]).message.content;
+    assert.ok(sent2.includes('单测已全部修复并通过'));
+    assert.ok(sent2.includes('已完成 [prompt-suggest.mjs](src/prompt-suggest.mjs) 的修改'));
+    assert.ok(!sent2.includes('<recent_tools>'), 'must not attach stale DB tools when DOM is ahead of WAL');
+    assert.ok(!sent2.includes('<tail_error>'), 'must not attach stale DB error when DOM is ahead of WAL');
+    worker.emitStdout({ event: 'result', result: { response: '{"suggestion":"部署到本地验证一下","confidence":0.88}' } });
+    assert.deepEqual(await p2, { completed: true, suggestion: '部署到本地验证一下' });
+
+    engine.stop({ terminateAll: true });
+    worker.finishExit(0, 'SIGTERM');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('inline prefix acceptance respects IME, blocking cards and rapid chat navigation', () => {
+  const h = createPromptSuggestionsHarness({ triggerMode: 'all' });
+  const pane = h.makePane({
+    cascadeId: 'conv-codex-ux',
+    userText: '帮我修完并跑单测',
+    assistantText: '代码已经修改完成了。'
+  });
+
+  // Add a historical turn BEFORE the latest turn to verify multi-turn DOM fallback without touching getBoundingClientRect
+  let oldRectReads = 0;
+  const histUser = h.document.createElement('DIV');
+  histUser.setAttribute('data-testid', 'user-message-content');
+  histUser.textContent = '先看下 PR #34 的问题';
+  histUser.getBoundingClientRect = () => {
+    oldRectReads += 1;
+    return { width: 300, height: 20 };
+  };
+  pane.view.removeChild(pane.userEl);
+  pane.view.removeChild(pane.assistantEl);
+  pane.view.removeChild(pane.composer);
+  pane.view.appendChild(histUser);
+  pane.view.appendChild(pane.userEl);
+  pane.view.appendChild(pane.assistantEl);
+  pane.view.appendChild(pane.composer);
+  h.body.appendChild(pane.view);
+
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 1);
+  assert.equal(oldRectReads, 0, 'multi-turn DOM fallback must never call getBoundingClientRect on historical nodes');
+  assert.equal(h.requests[0].recentTurns.length, 1);
+  assert.equal(h.requests[0].recentTurns[0].text, '先看下 PR #34 的问题');
+
+  // Deliver suggestion
+  h.window.__ag_on_prompt_suggestion(h.requests[0].reqId, {
+    ok: true,
+    completed: true,
+    suggestion: '跑一下单测并提交 PR'
+  });
+  assert.equal(h.getVisibleOverlayText(pane.host), '跑一下单测并提交 PR');
+
+  // 1) Prefix-match continuation: user types "跑一下" -> ghost overlay stays visible with hidden prefix + visible suffix
+  pane.editor.focus();
+  pane.editor.textContent = '跑一下';
+  h.document.dispatchEvent('input');
+  const ov = pane.host.querySelector('.ag-prompt-ghost-overlay');
+  assert.equal(ov.hidden, false, 'matching prefix must keep ghost overlay visible');
+  assert.equal(ov.getAttribute('data-prefix-match'), 'true');
+  assert.equal(ov.querySelector('.ag-prompt-ghost-prefix').textContent, '跑一下');
+  assert.equal(ov.querySelector('.ag-prompt-ghost-suffix').textContent, '单测并提交 PR');
+
+  // Typing non-matching text hides overlay
+  pane.editor.textContent = '取消';
+  h.document.dispatchEvent('input');
+  assert.equal(ov.hidden, true);
+
+  // Back to matching prefix -> IME keyCode 229 immediately hides overlay before compositionstart
+  pane.editor.textContent = '跑一下';
+  h.document.dispatchEvent('input');
+  assert.equal(ov.hidden, false);
+  h.document.dispatchEvent('keydown', { key: 'Process', keyCode: 229 });
+  assert.equal(ov.hidden, true, 'keyCode 229 must immediately hide overlay');
+  h.flushRafs();
+  assert.equal(ov.hidden, false, 'next rAF restores overlay if compositionstart did not activate');
+
+  // 2) Pressing Tab during prefix match inserts ONLY the remaining suffix!
+  const tabEv = h.document.dispatchEvent('keydown', { key: 'Tab' });
+  assert.equal(tabEv.defaultPrevented, true);
+  assert.equal(pane.editor.dispatchedEvents.length, 1);
+  assert.equal(pane.editor.dispatchedEvents[0].data, '单测并提交 PR');
+  h.flushRafs();
+
+  // 3) Blocking permission/question card suppresses suggestion overlay
+  pane.editor.textContent = '';
+  pane.view.setAttribute('data-cascade-id', 'conv-perm-guard');
+  h.location.pathname = '/c/conv-perm-guard';
+  pane.assistantEl.textContent = '准备执行命令，请确认权限。';
+  const permCard = h.document.createElement('DIV');
+  permCard.setAttribute('data-testid', 'permission-card');
+  pane.view.appendChild(permCard);
+  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [permCard], removedNodes: [] }]);
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 1, 'blocking permission card must suppress new suggestion requests');
+  pane.view.removeChild(permCard);
+
+  // 4) Rapid consecutive navigations debounce to 650ms (catch-up burst protection)
+  h.history.pushState({}, '', '/c/conv-rapid-1');
+  pane.view.setAttribute('data-cascade-id', 'conv-rapid-1');
+  pane.assistantEl.textContent = '对话 1 已完成。';
+  h.advanceTime(50);
+  h.history.pushState({}, '', '/c/conv-rapid-2');
+  pane.view.setAttribute('data-cascade-id', 'conv-rapid-2');
+  pane.assistantEl.textContent = '对话 2 已完成。';
+  h.advanceTime(200);
+  assert.equal(h.requests.length, 1, 'rapid sidebar clicking must wait 650ms catch-up debounce instead of flooding worker');
+  h.advanceTime(500);
+  assert.equal(h.requests.length, 2, 'after pausing >=650ms, request fires only for the final active conversation');
+  assert.equal(h.requests[1].conversationId, 'conv-rapid-2');
+
+  for (const fn of h.window.__ag_cleanup_fns) fn();
+});
+
+test('byte-budgeted SQLite skips oversized BLOBs, never leaks failed planner Field-3 thinking, recovers prior turns across 300 tools, decodes @[Quote] & resets empty user boundary', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ps-audit-db-'));
+  const cid = '51e75af1-3b3e-44e6-8fec-ac8ea6bea2e7';
+  const dbPath = path.join(tmpDir, `${cid}.db`);
+
+  try {
+    const db = new DatabaseSync(dbPath);
+    db.exec(
+      'CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, error_details BLOB, step_payload BLOB);' +
+        'CREATE INDEX idx_steps_step_type ON steps(step_type);'
+    );
+    const ins = db.prepare(
+      'INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (?, ?, ?, ?, ?, ?)'
+    );
+
+    const makeUserDirect = (text) => encodeProtoBytes(19, encodeProtoBytes(2, text));
+    const makeUserQuoteMultipart = (quotedText, followUpText, filePath = '') => {
+      const f3Items = [
+        encodeProtoBytes(3, encodeProtoBytes(2, encodeProtoBytes(11, Buffer.concat([encodeProtoBytes(1, quotedText), encodeProtoBytes(3, 'Quote')])))),
+        encodeProtoBytes(3, encodeProtoBytes(1, followUpText))
+      ];
+      if (filePath) {
+        f3Items.push(encodeProtoBytes(3, encodeProtoBytes(2, encodeProtoBytes(1, encodeProtoBytes(1, filePath)))));
+      }
+      return encodeProtoBytes(
+        19,
+        Buffer.concat([encodeProtoBytes(2, `@[Quote]${followUpText}`), ...f3Items])
+      );
+    };
+    const makeAssistStep = (text, thought = '') =>
+      encodeProtoBytes(20, Buffer.concat([thought ? encodeProtoBytes(3, thought) : Buffer.alloc(0), text ? encodeProtoBytes(8, text) : Buffer.alloc(0)]));
+    const makeToolMeta = (toolName, argsObj) =>
+      encodeProtoBytes(4, Buffer.concat([encodeProtoBytes(2, toolName), encodeProtoBytes(3, JSON.stringify(argsObj))]));
+    const makeStep17Payload = (msg) =>
+      encodeProtoBytes(24, encodeProtoBytes(3, encodeProtoBytes(2, msg)));
+
+    // Turn 1
+    ins.run(1, 14, 3, null, null, makeUserDirect('第一轮任务：重构调度器'));
+    ins.run(2, 15, 3, null, null, makeAssistStep('好的，先读核心代码。'));
+
+    // Turn 2: failed planner step with Field 3 ONLY private thinking -> then recovered assistant reply!
+    ins.run(3, 14, 3, null, null, makeUserDirect('第二轮：检查报错'));
+    ins.run(4, 15, 7, null, null, makeAssistStep('', 'SYNTHETIC_PRIVATE_THOUGHT_MUST_NEVER_LEAK'));
+    ins.run(5, 17, 3, null, null, makeStep17Payload('transient EOF error before recovery'));
+    ins.run(6, 15, 3, null, null, makeAssistStep('Succeeded after retry.'));
+
+    // Turn 3 (latest): multipart @[Quote] + file mention + 280 tool steps (including a >1MB oversized step_payload read via small metadata!)
+    ins.run(7, 14, 3, null, null, makeUserQuoteMultipart('两者 system 前缀 100% 字节一致', ' 为什么一致 ', '/repo/core/scheduler.mjs'));
+    for (let i = 0; i < 280; i++) {
+      const idx = 8 + i;
+      const hugePayload = i === 279 ? Buffer.alloc(1024 * 1024, 0x41) : Buffer.alloc(64, 0x42);
+      const toolName = i === 279 ? 'read_file' : 'grep_search';
+      const args = i === 279 ? { Path: '/repo/core/daemon/prompt-suggest.mjs' } : { toolSummary: `scan-${i}` };
+      ins.run(idx, 132, 3, makeToolMeta(toolName, args), null, hugePayload);
+    }
+    ins.run(300, 15, 7, null, null, makeAssistStep('', 'ANOTHER_PRIVATE_THOUGHT_AFTER_TOOLS'));
+    ins.run(301, 15, 3, null, null, makeAssistStep('因为两者共享相同前缀模板，只在结尾追加思考标签。'));
+
+    const ctx = extractConversationContextFromDb(db);
+    assert.ok(ctx);
+    // Recovered prior turns despite 280 tool calls in Turn 3!
+    assert.ok(ctx.recentTurns.length >= 4, `expected >=4 prior turns despite 280 tools, got ${ctx.recentTurns.length}`);
+    assert.match(ctx.recentTurns[0].text, /重构调度器/);
+    // Multipart @[Quote] + file mention decoded
+    assert.match(ctx.lastUser, /\[引用：两者 system 前缀 100% 字节一致\]/);
+    assert.match(ctx.lastUser, /为什么一致/);
+    assert.match(ctx.lastUser, /@scheduler\.mjs/);
+    // Private thinking NEVER leaked and recovered reply cleared earlier transient step 17 error
+    assert.equal(ctx.tailError, '', 'failed planner Field-3 thinking must never leak and recovery must clear prior errors');
+    assert.doesNotMatch(JSON.stringify(ctx), /SYNTHETIC_PRIVATE_THOUGHT|ANOTHER_PRIVATE_THOUGHT/);
+    // Metadata column allowed decoding tool even though its step_payload was 1MB
+    assert.ok(ctx.recentTools.includes('read_file(prompt-suggest.mjs)'));
+
+    // Now test an empty/image-only user boundary (idx=310) followed by assistant reply (idx=312):
+    // Previous turn's tools & error MUST NOT bleed into the new turn, and lastUser must be empty (not Turn 3's user).
+    ins.run(302, 17, 3, null, null, makeStep17Payload('stale turn 3 error'));
+    ins.run(310, 14, 3, null, null, encodeProtoBytes(19, Buffer.alloc(0)));
+    ins.run(312, 15, 3, null, null, makeAssistStep('已收到截图，我来看一下界面问题。'));
+
+    const ctxAfterEmptyUser = extractConversationContextFromDb(db);
+    db.close();
+    assert.equal(ctxAfterEmptyUser.lastUser, '', 'empty user boundary must prevent pairing with older turn user text');
+    assert.deepEqual(ctxAfterEmptyUser.recentTools, [], 'empty user boundary must reset turn tools');
+    assert.equal(ctxAfterEmptyUser.tailError, '', 'empty user boundary must reset prior turn error');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('predictions wait for the terminal result, isolate ambiguous DB turns and prioritize live work', async () => {
+  // P2 #8: Malformed JSON rejected, stringified confidence parsed, trailing quote preserved
+  assert.deepEqual(parsePromptSuggestionResponse('{"suggestion":"Run tests'), {
+    suggestion: '',
+    confidence: null,
+    abstained: true
+  });
+  assert.deepEqual(parsePromptSuggestionResponse('{"suggestion":"继续","confidence":"0.1"}'), {
+    suggestion: '',
+    confidence: 0.1,
+    abstained: true
+  });
+  assert.equal(
+    parsePromptSuggestionResponse('{"suggestion":"git log --format=\'%h\'","confidence":"0.92"}').suggestion,
+    "git log --format='%h'"
+  );
+
+  const { DatabaseSync } = await import('node:sqlite');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ps-match-'));
+  const cid = '22222222-2222-2222-2222-222222222222';
+  const dbPath = path.join(tmpDir, `${cid}.db`);
+
+  try {
+    const db = new DatabaseSync(dbPath);
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, error_details BLOB, step_payload BLOB)');
+    const ins = db.prepare('INSERT INTO steps (idx, step_type, status, error_details, step_payload) VALUES (?, ?, ?, ?, ?)');
+    const makeU = (t) => encodeProtoBytes(19, encodeProtoBytes(2, t));
+    const makeA = (t) => encodeProtoBytes(20, encodeProtoBytes(8, t));
+    const makeT = (n, a) => encodeProtoBytes(5, encodeProtoBytes(4, Buffer.concat([encodeProtoBytes(2, n), encodeProtoBytes(3, JSON.stringify(a))])));
+    ins.run(1, 14, 3, null, makeU('修复旧任务 A 的登录逻辑并加单测'));
+    ins.run(2, 132, 3, null, makeT('edit_file', { Path: '/repo/old-login.js' }));
+    ins.run(3, 15, 3, null, makeA('Done'));
+    db.close();
+
+    const modelName = 'gemini-4-neon-low';
+    const spawned = [];
+    const engine = createPromptSuggestionEngine({
+      getConfig: () => ({ enabled: true, promptSuggestionModel: modelName, modules: { promptSuggestions: true } }),
+      getDatabaseSync: () => DatabaseSync,
+      resolveBin: () => '/usr/local/bin/agy',
+      spawnImpl: (bin, args) => {
+        const c = createMockChild(bin, args);
+        spawned.push(c);
+        return c;
+      },
+      restartGraceMs: 10
+    });
+
+    engine.syncState({ eagerStart: true });
+    const w1 = spawned[0];
+    w1.emitStdout({ event: 'init' });
+    w1.emitStdout({ event: 'result', result: { response: 'OK' } });
+
+    // P2 #6: Short live reply "Done" with DIFFERENT live user message must NOT match old DB "Done" or import old tools/overwrite user!
+    const pShort = engine.suggestWithMeta({
+      fingerprint: 'fp-short-1',
+      conversationId: cid,
+      conversationsDir: tmpDir,
+      lastUser: '更新 README',
+      lastAssistant: 'Done'
+    });
+    const sentShort = JSON.parse(w1.written[1]).message.content;
+    assert.ok(sentShort.includes('用户：更新 README'), 'must preserve live user message instead of overwriting with longer DB user');
+    assert.ok(!sentShort.includes('old-login.js'), 'must NOT attach stale DB tools on ambiguous short reply mismatch');
+
+    // P2 #8: step_update DONE must NOT settle early when final result reports is_error: true!
+    w1.emitStdout({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: '{"suggestion":"bad draft","confidence":0.9}', state: 'DONE' } });
+    w1.emitStdout({ event: 'result', is_error: true, result: { is_error: true, error: 'rate limit' } });
+    assert.deepEqual(await pShort, { completed: false, suggestion: '' });
+    assert.equal(engine.getStatus().cacheSize, 0, 'error result after DONE delta must not settle or cache');
+
+    // P2 #12: Enqueue catch_up first, then live -> live jumps ahead of catch_up while w1 is busy!
+    const pBusy = engine.suggestWithMeta({
+      fingerprint: 'fp-busy',
+      conversationId: 'conv-busy',
+      trigger: 'catch_up',
+      lastUser: 'u0',
+      lastAssistant: 'a0'
+    });
+    const pCatchUp = engine.suggestWithMeta({
+      fingerprint: 'fp-cu',
+      conversationId: 'conv-cu',
+      trigger: 'catch_up',
+      lastUser: 'u-cu',
+      lastAssistant: 'a-cu'
+    });
+    const pLive = engine.suggestWithMeta({
+      fingerprint: 'fp-live',
+      conversationId: 'conv-live',
+      trigger: 'live',
+      lastUser: 'u-live',
+      lastAssistant: 'a-live'
+    });
+    w1.emitStdout({ event: 'result', result: { response: '{"suggestion":"next 0","confidence":0.9}' } });
+    assert.equal((await pBusy).suggestion, 'next 0');
+    // Next written turn MUST be live (conv-live), ahead of catch_up (conv-cu)!
+    const nextPrompt = JSON.parse(w1.written[3]).message.content;
+    assert.ok(nextPrompt.includes('session="conv-live"'), 'live trigger must jump ahead of queued catch_up requests');
+    w1.emitStdout({ event: 'result', result: { response: '{"suggestion":"next live","confidence":0.9}' } });
+    w1.emitStdout({ event: 'result', result: { response: '{"suggestion":"next cu","confidence":0.9}' } });
+    assert.equal((await pLive).suggestion, 'next live');
+    assert.equal((await pCatchUp).suggestion, 'next cu');
+
+    engine.stop({ terminateAll: true });
+    w1.finishExit(0, 'SIGTERM');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Inline multi-line ghost wrapping, auto-expand minHeight, Opt+Right clause partial accept, and live-only default trigger mode', () => {
+  // 1) Parser: long (>110 chars) and multi-line structured JSON suggestions preserved; runaway essays rejected
+  const longMultiLine = [
+    '把刚才查出的这三处问题一起改掉：',
+    '1. SQLite 查询改为两阶段字节预算，避免大 BLOB 卡顿主线程',
+    '2. 冷启动遇到已下线模型时自动探测 agy models 并回退',
+    '3. 补齐对应回归单测，改完跑全量测试并热部署到本地验证效果'
+  ].join('\n');
+  assert.ok(longMultiLine.length > 110 && longMultiLine.length < 420);
+  const parsedMulti = parsePromptSuggestionResponse(JSON.stringify({ suggestion: longMultiLine, confidence: 0.92 }));
+  assert.equal(parsedMulti.suggestion, longMultiLine);
+  assert.equal(parsedMulti.abstained, false);
+
+  assert.equal(
+    parsePromptSuggestionResponse(JSON.stringify({ suggestion: '请'.repeat(430), confidence: 0.9 })).suggestion,
+    ''
+  );
+  assert.equal(
+    parsePromptSuggestionResponse(JSON.stringify({ suggestion: '1\n2\n3\n4\n5\n6\n7', confidence: 0.9 })).suggestion,
+    ''
+  );
+
+  // 2) Frontend: clean inline multi-line ghost inside editor (no floating bar), auto-expands up to 220px, Opt+Right partial accept!
+  const h = createPromptSuggestionsHarness({ triggerMode: 'all' });
+  const pane = h.makePane({
+    cascadeId: 'conv-long-multiline',
+    userText: '帮我分析一下架构改进方案',
+    assistantText: '已整理出 3 个具体改动点，要不要一起实施并跑全量回归测试？'
+  });
+  pane.editor.style.minHeight = '36px';
+  h.body.appendChild(pane.view);
+
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 1);
+
+  h.window.__ag_on_prompt_suggestion(h.requests[0].reqId, {
+    ok: true,
+    completed: true,
+    suggestion: longMultiLine
+  });
+  const ov = pane.host.querySelector('.ag-prompt-ghost-overlay');
+  assert.ok(ov);
+  assert.equal(ov.hidden, false);
+  assert.equal(ov.getAttribute('data-mode'), null, 'inline ghost must not render as a floating bar');
+  assert.equal(pane.host.getAttribute('data-ag-suggestion-mode'), null);
+  assert.equal(ov.querySelector('.ag-prompt-ghost-text').textContent, longMultiLine);
+
+  // Short 1-line height (24px <= base 36px) must NOT shrink editor minHeight
+  ov.scrollHeight = 24;
+  h.window.dispatchEvent('resize');
+  assert.equal(pane.editor.style.minHeight, '36px', 'short ghost must not shrink editor minHeight');
+
+  // Multi-line ghost expands editor minHeight smoothly, clamped at 220px
+  ov.scrollHeight = 112;
+  h.window.dispatchEvent('resize');
+  assert.equal(pane.editor.style.minHeight, '112px');
+  assert.equal(ov.getAttribute('data-clamped'), null);
+
+  ov.scrollHeight = 280;
+  h.window.dispatchEvent('resize');
+  assert.equal(pane.editor.style.minHeight, '220px');
+  assert.equal(ov.getAttribute('data-clamped'), 'true');
+
+  // Wire mock Lexical editor to accept both beforeinput and paste
+  const origDispatch = pane.editor.dispatchEvent.bind(pane.editor);
+  pane.editor.dispatchEvent = (ev) => {
+    const res = origDispatch(ev);
+    if (ev && ev.type === 'beforeinput' && ev.data) {
+      pane.editor.textContent += ev.data;
+    } else if (ev && ev.type === 'paste' && ev.clipboardData) {
+      pane.editor.textContent += ev.clipboardData.getData('text/plain');
+    }
+    return res;
+  };
+
+  // Opt+Right (Alt+ArrowRight) silently accepts ONLY clause 1 and keeps inline ghost synced via prefix/suffix!
+  pane.editor.focus();
+  const optEv1 = h.document.dispatchEvent('keydown', { key: 'ArrowRight', altKey: true });
+  assert.equal(optEv1.defaultPrevented, true);
+  h.flushRafs();
+  assert.equal(pane.editor.textContent, '把刚才查出的这三处问题一起改掉：');
+  assert.equal(ov.hidden, false, 'inline ghost must remain visible with remaining clauses after Opt+Right');
+  assert.equal(ov.getAttribute('data-prefix-match'), 'true');
+  assert.equal(ov.querySelector('.ag-prompt-ghost-prefix').textContent, '把刚才查出的这三处问题一起改掉：');
+  assert.ok(ov.querySelector('.ag-prompt-ghost-suffix').textContent.startsWith('\n1. SQLite'));
+
+  // Opt+Right again accepts line 2 (multi-line prefix still matches cleanly inline!)
+  const optEv2 = h.document.dispatchEvent('keydown', { key: 'ArrowRight', altKey: true });
+  assert.equal(optEv2.defaultPrevented, true);
+  h.flushRafs();
+  assert.ok(pane.editor.textContent.includes('1. SQLite 查询改为两阶段字节预算，'));
+  assert.equal(ov.hidden, false);
+  assert.equal(ov.getAttribute('data-prefix-match'), 'true');
+
+  // Pressing Tab accepts the remaining multi-line suffix via paste, hides ghost, and restores editor minHeight!
+  const tabEv = h.document.dispatchEvent('keydown', { key: 'Tab' });
+  assert.equal(tabEv.defaultPrevented, true);
+  h.flushRafs();
+  assert.equal(pane.editor.textContent, longMultiLine);
+  assert.equal(ov.hidden, true, 'final Tab must dismiss inline ghost');
+  assert.equal(pane.editor.style.minHeight, '36px', 'editor minHeight must restore cleanly on accept');
+  pane.editor.dispatchEvent = origDispatch;
+  for (const fn of h.window.__ag_cleanup_fns) fn();
+
+  // 3) Default `live`-only trigger mode: browsing old ended chats fires 0 requests; finishing live generation fires immediately!
+  const hLive = createPromptSuggestionsHarness({ triggerMode: 'live' });
+  const livePane = hLive.makePane({
+    cascadeId: 'conv-old-history-1',
+    userText: '昨天的问题',
+    assistantText: '昨天已经修复完成了。'
+  });
+  hLive.body.appendChild(livePane.view);
+  hLive.flushTimers({ maxDelay: 1500 });
+  assert.equal(hLive.requests.length, 0, 'live-only mode must NOT fire catch_up requests on old ended chats');
+
+  // Switch to another old chat -> still 0 requests
+  livePane.view.setAttribute('data-cascade-id', 'conv-old-history-2');
+  hLive.location.pathname = '/c/conv-old-history-2';
+  livePane.assistantEl.textContent = '另一个历史对话也结束了。';
+  hLive.observers[0].trigger([{ type: 'attributes', attributeName: 'data-cascade-id', target: livePane.view }]);
+  hLive.flushTimers({ maxDelay: 1500 });
+  assert.equal(hLive.requests.length, 0, 'browsing history in live-only mode must waste 0 quota');
+
+  // Now agent starts generating (cancel button appears) and finishes -> fires live request immediately!
+  const cancelBtn = hLive.document.createElement('BUTTON');
+  cancelBtn.setAttribute('data-testid', 'input-cancel-button');
+  livePane.composer.appendChild(cancelBtn);
+  hLive.observers[0].trigger([{ type: 'childList', target: livePane.composer, addedNodes: [cancelBtn], removedNodes: [] }]);
+  hLive.flushTimers({ maxDelay: 500 });
+  livePane.composer.removeChild(cancelBtn);
+  livePane.assistantEl.textContent = '刚刚完成修复，要不要跑全量单测？';
+  hLive.observers[0].trigger([{ type: 'childList', target: livePane.composer, addedNodes: [], removedNodes: [cancelBtn] }]);
+  hLive.flushTimers({ maxDelay: 1000 });
+  assert.equal(hLive.requests.length, 1, 'live-only mode must fire immediately after live generation ends');
+  assert.equal(hLive.requests[0].trigger, 'live');
+  for (const fn of hLive.window.__ag_cleanup_fns) fn();
+});
+
+test('semantic cache survives WAL and DOM drift, preserves tool highlights and reclaims worker DBs', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ps-optb-'));
+  const cliDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ps-cli-'));
+  const cid = '33333333-3333-3333-3333-333333333333';
+  const dbPath = path.join(tmpDir, `${cid}.db`);
+
+  try {
+    const db = new DatabaseSync(dbPath);
+    db.exec(
+      'CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, error_details BLOB, step_payload BLOB);' +
+        'CREATE INDEX idx_steps_step_type ON steps(step_type);'
+    );
+    const ins = db.prepare(
+      'INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (?, ?, ?, ?, ?, ?)'
+    );
+    const makeUser = (text) => encodeProtoBytes(19, encodeProtoBytes(2, text));
+    const makeAssist = (text) => encodeProtoBytes(20, encodeProtoBytes(8, text));
+    const makeToolMeta = (name, argsObj) =>
+      encodeProtoBytes(4, Buffer.concat([encodeProtoBytes(2, name), encodeProtoBytes(3, JSON.stringify(argsObj))]));
+    const makeToolPayload = (outputText, runCmdExit = 0) => {
+      const f2Parts = [encodeProtoBytes(1, outputText)];
+      if (runCmdExit > 0) {
+        const rcProto = Buffer.from([0x08, runCmdExit]); // field 1 varint = exit code
+        f2Parts.push(
+          encodeProtoBytes(
+            6,
+            Buffer.concat([
+              encodeProtoBytes(1, 'type.googleapis.com/exa.cortex.core.tools.RunCommand'),
+              encodeProtoBytes(2, rcProto)
+            ])
+          )
+        );
+      }
+      return encodeProtoBytes(140, encodeProtoBytes(2, Buffer.concat(f2Parts)));
+    };
+
+    ins.run(1, 14, 3, null, null, makeUser('改一下缓存键并跑单测'));
+    ins.run(
+      2,
+      132,
+      3,
+      makeToolMeta('edit_file', { Path: '/repo/core/daemon/prompt-suggest.mjs' }),
+      null,
+      makeToolPayload('Created At: 2026-12-07\nMade 1 replacement in prompt-suggest.mjs starting at line 1820 (+24/-6 lines).')
+    );
+    ins.run(
+      3,
+      132,
+      3,
+      makeToolMeta('run_command', { CommandLine: 'npm test', toolSummary: 'Run unit tests' }),
+      null,
+      makeToolPayload('Command exited with code 1\nCommand output:\nAssertionError: expected semantic cache hit\nfail 1', 1)
+    );
+    ins.run(4, 15, 3, null, null, makeAssist('修改已应用，但单测有一条断言失败，需要排查一下。'));
+
+    const ctx = extractConversationContextFromDb(db);
+    db.close();
+    assert.ok(ctx);
+    assert.equal(ctx.lastAssistantStepIdx, 4);
+    assert.ok(ctx.toolHighlights.some((h) => h.includes('prompt-suggest.mjs') && h.includes('+24/-6 lines')));
+    assert.ok(ctx.toolHighlights.some((h) => h.includes('[exit 1]') && h.includes('AssertionError: expected semantic cache hit')));
+
+    // Test semantic cache immunity to `-wal` mtime jitter & DOM virtual-scroll fingerprint changes + worker DB auto-cleanup on idle sleep
+    const cleanedCalls = [];
+    const spawned = [];
+    const engine = createPromptSuggestionEngine({
+      getConfig: () => ({ enabled: true, promptSuggestionModel: 'gemini-4-neon-low', modules: { promptSuggestions: true } }),
+      getDatabaseSync: () => DatabaseSync,
+      resolveBin: () => '/usr/local/bin/agy',
+      execFileImpl: async (_bin, args) => {
+        cleanedCalls.push(args);
+        return { stdout: '' };
+      },
+      spawnImpl: (bin, args) => {
+        const c = createMockChild(bin, args);
+        spawned.push(c);
+        return c;
+      },
+      idleSleepMs: 55,
+      cleanConversationImpl: (_cid, { args }) => cleanedCalls.push(args)
+    });
+
+    engine.syncState({ eagerStart: true });
+    const w1 = spawned[0];
+    const workerCid = '44444444-4444-4444-4444-444444444444';
+    w1.emitStdout({ event: 'init', conversation_id: workerCid });
+    w1.emitStdout({ event: 'result', result: { response: 'OK' } });
+
+    const p1 = engine.suggestWithMeta({
+      fingerprint: 'fp-scroll-ord-10',
+      conversationId: cid,
+      conversationsDir: tmpDir,
+      trigger: 'live',
+      lastUser: '改一下缓存键并跑单测',
+      lastAssistant: '修改已应用，但单测有一条断言失败，需要排查一下。'
+    });
+    const sentPrompt = JSON.parse(w1.written[1]).message.content;
+    assert.ok(sentPrompt.includes('<tool_highlights>'));
+    assert.ok(sentPrompt.includes('AssertionError: expected semantic cache hit'));
+    w1.emitStdout({ event: 'result', result: { response: '{"suggestion":"看一下失败的断言日志并修掉","confidence":0.9}' } });
+    assert.deepEqual(await p1, { completed: true, suggestion: '看一下失败的断言日志并修掉' });
+
+    // Touch `-wal` file on disk AND change DOM fingerprint ordinal -> MUST STILL HIT SEMANTIC CACHE (0 new worker writes!)
+    fs.writeFileSync(`${dbPath}-wal`, Buffer.from('background-presence-touch'));
+    const p2 = await engine.suggestWithMeta({
+      fingerprint: 'fp-scroll-ord-11-drifted',
+      conversationId: cid,
+      conversationsDir: tmpDir,
+      trigger: 'catch_up',
+      lastUser: '改一下缓存键并跑单测',
+      lastAssistant: '修改已应用，但单测有一条断言失败，需要排查一下。'
+    });
+    assert.deepEqual(p2, { completed: true, suggestion: '看一下失败的断言日志并修掉' });
+    assert.equal(w1.written.length, 2, 'semantic cache must block duplicate LLM call despite WAL mtime & DOM fingerprint drift');
+
+    // Idle sleep retires the worker and cleans its conversation.
+    assert.ok(await waitFor(() => w1.signals.includes('SIGTERM')), 'worker must retire after its configured idle sleep');
+    w1.finishExit(0, 'SIGTERM');
+    await wait(15);
+    assert.ok(
+      cleanedCalls.some((a) => a[0] === 'conversations' && a[1] === 'clean' && a[2] === '--yes' && a[3] === workerCid),
+      'exiting worker must automatically clean its own agy conversation DB'
+    );
+
+    // Test cleanOrphanedPromptSuggestDbs: removes ONLY old prompt-suggest DBs and preserves real user CLI DBs!
+    const orphanId = '55555555-5555-5555-5555-555555555555';
+    const userCliId = '66666666-6666-6666-6666-666666666666';
+    const mkCliDb = (id, firstPrompt) => {
+      const p = path.join(cliDir, `${id}.db`);
+      const d = new DatabaseSync(p);
+      d.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)');
+      d.prepare('INSERT INTO steps VALUES (1, 14, ?)').run(makeUser(firstPrompt));
+      d.close();
+      const oldTime = new Date(Date.now() - 5 * 60 * 1000);
+      fs.utimesSync(p, oldTime, oldTime);
+    };
+    mkCliDb(orphanId, '你是一个无状态的聊天输入框「下一句提示词预测器」\n规则...');
+    mkCliDb(userCliId, '帮我写一个 Python 爬虫脚本');
+    const oldHeaderId = '77777777-7777-7777-7777-777777777777';
+    const activeId = '88888888-8888-8888-8888-888888888888';
+    mkCliDb(oldHeaderId, '你是一个聊天输入框的「下一句用户消息预测器」');
+    mkCliDb(activeId, PROMPT_SUGGEST_SYSTEM_INSTRUCTION);
+    fs.writeFileSync(path.join(cliDir, activeId + '.db-wal'), 'recent write');
+
+    const sweepCleaned = [];
+    const sweepRes = await cleanOrphanedPromptSuggestDbs({
+      conversationsDir: cliDir,
+      agyBin: '/usr/local/bin/agy',
+      getDatabaseSync: () => DatabaseSync,
+      execFileImpl: async (_bin, args) => {
+        sweepCleaned.push(args);
+        return { stdout: '' };
+      }
+    });
+    assert.equal(sweepRes.deleted, 2);
+    assert.deepEqual(sweepCleaned[0].slice(0, 3), ['conversations', 'clean', '--yes']);
+    assert.deepEqual(sweepCleaned[0].slice(3).sort(), [orphanId, oldHeaderId]);
+
+    engine.stop({ terminateAll: true });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(cliDir, { recursive: true, force: true });
+  }
+});
+
+test('custom endpoint bypasses agy, retries HTTP 400 without response_format and redacts the key', async () => {
+  // Config sanitization & redaction check
+  const patched = sanitizeConfigPatch(
+    {},
+    {
+      promptSuggestionTriggerMode: 'live',
+      promptSuggestionEndpoint: {
+        enabled: true,
+        baseUrl: 'http://127.0.0.1:8000/v1/',
+        apiKey: 'sk-secret-token-9876',
+        model: 'qwen3-8b',
+        disableThinking: true
+      }
+    }
+  );
+  assert.equal(patched.promptSuggestionTriggerMode, 'live');
+  assert.equal(patched.promptSuggestionEndpoint.baseUrl, 'http://127.0.0.1:8000/v1');
+  assert.equal(patched.promptSuggestionEndpoint.apiKey, 'sk-secret-token-9876');
+  // Reject non-http(s) protocols
+  assert.equal(normalizePromptSuggestionEndpoint({ enabled: true, baseUrl: 'file:///etc/passwd', model: 'x' }).baseUrl, '');
+  // UI redaction must never expose raw apiKey
+  const uiEp = redactPromptSuggestionEndpointForUi(patched.promptSuggestionEndpoint);
+  assert.equal(uiEp.hasApiKey, true);
+  assert.equal(uiEp.apiKeyHint, 'sk-***9876');
+  assert.equal('apiKey' in uiEp, false);
+
+  const fetchCalls = [];
+  let spawnCount = 0;
+  const engine = createPromptSuggestionEngine({
+    getConfig: () => ({
+      enabled: true,
+      promptSuggestionModel: 'gemini-4-neon-low',
+      promptSuggestionEndpoint: patched.promptSuggestionEndpoint,
+      modules: { promptSuggestions: true }
+    }),
+    resolveBin: () => '/usr/local/bin/agy',
+    spawnImpl: () => {
+      spawnCount += 1;
+      throw new Error('must not spawn agy CLI when custom endpoint is active');
+    },
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(init.body);
+      fetchCalls.push({ url, headers: init.headers, body });
+      // First call simulates strict OpenAI server rejecting chat_template_kwargs with HTTP 400 -> engine retries cleanly!
+      if (fetchCalls.length === 1 && body.chat_template_kwargs) {
+        return { ok: false, status: 400, json: async () => ({ error: 'unknown field' }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{ message: { content: '{"suggestion":"跑完单测直接 commit 并推送到远端吧","confidence":0.93}' } }]
+        })
+      };
+    }
+  });
+
+  engine.syncState({ eagerStart: true });
+  assert.equal(spawnCount, 0, 'custom endpoint mode must not spawn agy CLI');
+  assert.equal(engine.getStatus().mode, 'endpoint');
+  assert.equal(engine.getStatus().warmed, true);
+  assert.equal(engine.getStatus().activeModel, 'qwen3-8b');
+
+  const res = await engine.suggestWithMeta({
+    fingerprint: 'fp-ep-1',
+    conversationId: 'conv-ep',
+    lastUser: '改完测试了吗',
+    lastAssistant: '全部 210 条测试已通过，是否提交推送？'
+  });
+  assert.deepEqual(res, { completed: true, suggestion: '跑完单测直接 commit 并推送到远端吧' });
+  assert.equal(fetchCalls.length, 2, 'must retry once without extra params on HTTP 400');
+  assert.equal(fetchCalls[0].url, 'http://127.0.0.1:8000/v1/chat/completions');
+  assert.equal(fetchCalls[0].headers.Authorization, 'Bearer sk-secret-token-9876');
+  assert.deepEqual(fetchCalls[0].body.response_format, { type: 'json_object' });
+  assert.equal(fetchCalls[1].body.response_format, undefined);
+  assert.equal(fetchCalls[1].body.chat_template_kwargs, undefined);
+  engine.stop();
+});
+
+test('multiline paste fallback inserts each paragraph at the last paragraph caret', (t) => {
+  const h = createPromptSuggestionsHarness({ triggerMode: 'all' });
+  t.after(() => h.window.__ag_cleanup_fns.forEach((cleanup) => cleanup()));
+  const pane = h.makePane({ cascadeId: 'conv-paragraphs', userText: 'Review this', assistantText: 'Which tests should I run?' });
+  const paragraph = () => h.document.createElement('p');
+  const first = paragraph();
+  const last = paragraph();
+  first.textContent = 'Start';
+  last.textContent = 'here';
+  pane.editor.appendChild(first);
+  pane.editor.appendChild(last);
+  h.body.appendChild(pane.view);
+  h.flushTimers({ maxDelay: 1000 });
+  h.window.__ag_on_prompt_suggestion(h.requests[0].reqId, {
+    ok: true, completed: true, suggestion: 'Start\nhere and run\nthe tests'
+  });
+
+  let insertionTarget;
+  h.document.createRange = () => ({
+    selectNodeContents(node) { insertionTarget = node; },
+    collapse() {}
+  });
+  let current = last;
+  const events = [];
+  pane.editor.dispatchEvent = (event) => {
+    events.push(event.inputType || event.type);
+    if (event.inputType === 'insertText') current.textContent += event.data;
+    if (event.inputType === 'insertParagraph') {
+      current = paragraph();
+      pane.editor.appendChild(current);
+    }
+    return true;
+  };
+  pane.editor.focus();
+  assert.equal(h.document.dispatchEvent('keydown', { key: 'Tab' }).defaultPrevented, true);
+  assert.deepEqual(events, ['paste']);
+  h.flushRafs();
+  assert.equal(insertionTarget, last);
+  assert.deepEqual(events, ['paste', 'insertText', 'insertParagraph', 'insertText']);
+  assert.deepEqual(pane.editor.children.map((p) => p.textContent), ['Start', 'here and run', 'the tests']);
+  assert.equal(h.getVisibleOverlayText(pane.host), '');
 });

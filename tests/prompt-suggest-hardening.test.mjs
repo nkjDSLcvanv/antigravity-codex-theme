@@ -56,6 +56,7 @@ test('spawns agy with locked-down inline --settings JSON and classifies older CL
 
   const idx = spawned[0].args.indexOf('--settings');
   assert.ok(idx !== -1, '--settings flag must be passed');
+  assert.ok(!spawned[0].args.includes('--json-schema'));
   assert.equal(spawned[0].args[idx + 1], expectedSettings);
 
   // Older agy rejects --settings key -> surfaces worker_error and applies backoff
@@ -540,37 +541,26 @@ test('lazy start skips routine syncState spawns, sleeps on idle with .db cleanup
   assert.equal(engine.getStatus().standby, false);
 });
 
-test('cleanPromptSuggestionText enforces 100-char cap for CJK/mixed and 150-char cap for ASCII-dominant English text', () => {
-  assert.match(PROMPT_SUGGEST_SYSTEM_INSTRUCTION, /中文控制在 4~28 字以内，英文控制在 3~14 词以内/);
-  const builtPrompt = buildPromptSuggestionPrompt({ lastUser: 'hi', lastAssistant: 'done' });
-  assert.match(builtPrompt, /中文 4~28 字 \/ 英文 3~14 词/);
+test('adaptive predictions accept up to 420 characters and six lines when confidence reaches 0.6', () => {
+  assert.match(PROMPT_SUGGEST_SYSTEM_INSTRUCTION, /长度与详略自适应/);
+  assert.match(buildPromptSuggestionPrompt({ lastUser: 'hi', lastAssistant: 'done' }), /"confidence": 0\.\.1/);
+  const prediction = (suggestion, confidence = 0.6) =>
+    cleanPromptSuggestionText(JSON.stringify({ suggestion, confidence }));
 
-  const cjk100 = '请'.repeat(100);
-  const cjk101 = '请'.repeat(101);
-  assert.equal(cleanPromptSuggestionText(cjk100), cjk100);
-  assert.equal(cleanPromptSuggestionText(cjk101), '');
-
-  const mixedCliBetween61And100 = '运行 node --disable-warning=ExperimentalWarning install.mjs doctor 检查注入状态';
-  assert.ok(mixedCliBetween61And100.length > 60 && mixedCliBetween61And100.length <= 100);
-  assert.equal(cleanPromptSuggestionText(mixedCliBetween61And100), mixedCliBetween61And100);
-
-  const mixedCjkOver100 = `帮我检查一下 ${'a'.repeat(95)}`;
-  assert.ok(mixedCjkOver100.length > 100);
-  assert.equal(cleanPromptSuggestionText(mixedCjkOver100), '');
-
-  const english10Words = 'Run the unit tests and check whether any snapshots need updating now.';
-  assert.ok(english10Words.length > 60 && english10Words.length <= 150);
-  assert.equal(cleanPromptSuggestionText(english10Words), english10Words);
-
-  const ascii150 = 'a'.repeat(150);
-  const ascii151 = 'a'.repeat(151);
-  assert.equal(cleanPromptSuggestionText(ascii150), ascii150);
-  assert.equal(cleanPromptSuggestionText(ascii151), '');
-
-  const englishSmartQuote =
-    'Run the unit tests in tests/prompt-suggest-hardening.test.mjs and verify it’s passing across macOS, Linux, and Windows';
-  assert.ok(englishSmartQuote.length > 90 && englishSmartQuote.length <= 150);
-  assert.equal(cleanPromptSuggestionText(englishSmartQuote), englishSmartQuote);
+  for (const character of ['请', 'x']) {
+    assert.equal(prediction(character.repeat(420)), character.repeat(420));
+    assert.equal(prediction(character.repeat(421)), '');
+  }
+  const mixedCli = '运行 node --disable-warning=ExperimentalWarning install.mjs doctor 检查注入状态';
+  assert.equal(prediction(mixedCli), mixedCli);
+  assert.equal(prediction(mixedCli, 0.599), '');
+  assert.equal(prediction(mixedCli, null), '');
+  assert.equal(prediction('Run the unit tests and verify it’s passing'), 'Run the unit tests and verify it’s passing');
+  const sixLines = Array(6).fill('Check this').join('\n');
+  assert.equal(prediction(sixLines), sixLines);
+  assert.equal(prediction(sixLines + '\nOne more'), '');
+  assert.equal(cleanPromptSuggestionText(sixLines + '\nOne more'), '');
+  assert.equal(prediction(sixLines.replace('\n', '\n\n')), '');
 });
 
 test('cdp-bridge keeps worker in lazy standby on routine Settings open and toggle ON, starting eagerly only on explicit refresh/retry', async () => {
@@ -799,7 +789,11 @@ test('cdp-bridge preserves 1405-char head+tail lastAssistant verbatim and slices
     await manager.sync();
 
     const sendReq = async (reqId, lastUser, lastAssistant) => {
-      await cdp.callPromptBinding({ reqId, fingerprint: reqId, conversationId: UUID_A, lastUser, lastAssistant });
+      await cdp.callPromptBinding({
+        reqId, fingerprint: reqId, conversationId: UUID_A, lastUser, lastAssistant,
+        trigger: 'live', recentTurns: [{ role: 'user', text: 'Earlier request' }],
+        conversationsDir: '/renderer-supplied-directory'
+      });
       return received.at(-1);
     };
 
@@ -811,19 +805,22 @@ test('cdp-bridge preserves 1405-char head+tail lastAssistant verbatim and slices
     const r1 = await sendReq('r-1405', 'u'.repeat(600), exact1405);
     assert.equal(r1.lastAssistant, exact1405, '1405-char truncated assistant payload must not drop leading 5 chars');
     assert.equal(r1.lastUser.length, 600);
+    assert.equal(r1.conversationsDir, cfg.endpoints[0].conversationsDir);
+    assert.equal(r1.trigger, 'live');
+    assert.deepEqual(r1.recentTurns, [{ role: 'user', text: 'Earlier request' }]);
 
-    // 2) Overlong payloads with surrogate pair ('🚀', 2 code units) straddling exact slice boundary
-    // Place '🚀' at indices [9, 10] so length = 11 + 1404 = 1415 -> start = 10 lands on low surrogate!
-    const overAssistant = 'a'.repeat(9) + '🚀' + 'b'.repeat(1404);
-    assert.equal(overAssistant.length, 1415);
-    // Place '🎉' at indices [4, 5] so length = 6 + 599 = 605 -> start = 5 lands on low surrogate!
-    const overUser = 'x'.repeat(4) + '🎉' + 'y'.repeat(599);
-    assert.equal(overUser.length, 605);
+    // Both ends of the omission can cut a non-BMP character in half.
+    const head = 'a'.repeat(799);
+    const tail = 'b'.repeat(2396);
+    const overAssistant = head + '🚀' + 'middle' + '🎉' + tail;
+    const userHead = 'x'.repeat(299);
+    const userTail = 'y'.repeat(896);
+    const overUser = userHead + '🚀' + 'middle' + '🎉' + userTail;
     const r2 = await sendReq('r-surrogate', overUser, overAssistant);
-    assert.equal(r2.lastAssistant.isWellFormed(), true, 'sliced lastAssistant must not emit unpaired low surrogate');
-    assert.equal(r2.lastAssistant, 'b'.repeat(1404));
-    assert.equal(r2.lastUser.isWellFormed(), true, 'sliced lastUser must not emit unpaired low surrogate');
-    assert.equal(r2.lastUser, 'y'.repeat(599));
+    assert.equal(r2.lastAssistant.isWellFormed(), true);
+    assert.equal(r2.lastAssistant, head + '\n…\n' + tail);
+    assert.equal(r2.lastUser.isWellFormed(), true);
+    assert.equal(r2.lastUser, userHead + '\n…\n' + userTail);
   } finally {
     await cdp.close(manager);
   }
@@ -1131,5 +1128,116 @@ test('Windows worker retirement avoids TerminateProcess orphan leaks and uses pr
     ]);
   } finally {
     fs.rmSync(baseTmp, { recursive: true, force: true });
+  }
+});
+
+test('switching to an endpoint retires the worker and isolates HTTP cancellation by pane', async (t) => {
+  const cfg = { enabled: true, modules: { promptSuggestions: true } };
+  const child = createMockChild('agy', []);
+  const requests = [];
+  let spawnCount = 0;
+  const engine = createPromptSuggestionEngine({
+    getConfig: () => cfg,
+    resolveBin: () => 'agy',
+    spawnImpl: () => { spawnCount++; return child; },
+    fetchImpl: (url, { signal }) => new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      requests.push({ url, signal, finish: () => resolve({
+        ok: true, json: async () => ({ choices: [{ message: { content: '{"suggestion":"Run tests","confidence":0.8}' } }] })
+      }) });
+    })
+  });
+  t.after(() => engine.stop({ terminateAll: true }));
+  const suggest = (scopeId, lastAssistant) => engine.suggestWithMeta({ conversationId: UUID_A, scopeId, lastAssistant });
+  assert.equal(engine.warmup(), true);
+  warmWorker(child);
+  cfg.promptSuggestionEndpoint = { enabled: true };
+  assert.equal(engine.warmup(), false);
+  assert.ok(child.stdin.ended);
+  child.finishExit(0);
+  assert.equal((await suggest('main', 'Missing endpoint configuration')).completed, false);
+  Object.assign(cfg.promptSuggestionEndpoint, { baseUrl: 'http://localhost:8000/v1', model: 'model-a' });
+  const oldMain = suggest('main', 'Old question?');
+  const side = suggest('side', 'Side question?');
+  const newMain = suggest('main', 'New question?');
+  assert.equal((await oldMain).completed, false);
+  assert.deepEqual(requests.map((r) => r.signal.aborted), [true, false, false]);
+  engine.syncState();
+  requests[1].finish();
+  requests[2].finish();
+  assert.deepEqual((await Promise.all([side, newMain])).map((r) => r.suggestion), ['Run tests', 'Run tests']);
+
+  const superseded = suggest('main', 'Unanswered question?');
+  assert.equal((await suggest('main', 'New question?')).suggestion, 'Run tests');
+  assert.equal((await superseded).completed, false, 'a newer cache hit also cancels an older HTTP request');
+  cfg.promptSuggestionEndpoint.timeoutMs = 15;
+  const timeout = suggest('main', 'Slow question?');
+  await wait(30);
+  assert.equal((await timeout).completed, false);
+  assert.equal(requests.at(-1).signal.aborted, true);
+
+  const onOldUrl = suggest('side', 'Switch server?');
+  cfg.promptSuggestionEndpoint.baseUrl = 'http://localhost:8100/v1';
+  engine.syncState();
+  assert.equal((await onOldUrl).completed, false);
+  const last = suggest('side', 'Stop all requests?');
+  engine.stop({ terminateAll: true });
+  assert.equal((await last).completed, false);
+  assert.equal(spawnCount, 1);
+});
+
+test('catch-up cannot evict queued live predictions from a full worker queue', async (t) => {
+  const child = createMockChild('agy', []);
+  const engine = createPromptSuggestionEngine({
+    getConfig: () => ({ enabled: true, modules: { promptSuggestions: true } }),
+    resolveBin: () => 'agy', spawnImpl: () => child, maxQueueSize: 2
+  });
+  t.after(() => { engine.stop(); child.finishExit(0); });
+  const request = (conversationId, trigger) => engine.suggestWithMeta({ conversationId, trigger, lastAssistant: 'What next?' });
+  const catchUp = request('history', 'catch_up');
+  const liveA = request('live-a', 'live');
+  const liveB = request('live-b', 'live');
+  assert.equal((await catchUp).completed, false);
+  for (const scope of ['another-history', 'live-a']) {
+    assert.equal((await request(scope, 'catch_up')).completed, false);
+  }
+  warmWorker(child);
+  assert.ok(child.written.at(-1).includes('session=\\"live-a\\"'));
+  child.emitStdout({ event: 'result', result: { response: 'Run A' } });
+  assert.ok(child.written.at(-1).includes('session=\\"live-b\\"'));
+  child.emitStdout({ event: 'result', result: { response: 'Run B' } });
+  assert.deepEqual((await Promise.all([liveA, liveB])).map((r) => r.suggestion), ['Run A', 'Run B']);
+});
+
+test('settings read and update bindings return only the redacted endpoint', async () => {
+  const cdp = await createSingleTargetCdpHarness();
+  const cfg = {
+    enabled: true, channel: 'stable', allowedOrigins: ['https://127.0.0.1'],
+    modules: { promptSuggestions: true }, endpoints: [cdp.makeEndpoint()],
+    promptSuggestionTriggerMode: 'all',
+    promptSuggestionEndpoint: {
+      enabled: true, apiKey: 'renderer-must-never-receive-this', baseUrl: 'http://localhost:8080/v1', model: 'local'
+    }
+  };
+  const manager = createCdpManager({
+    bundleCtrl: {
+      rebuildBundleIfNeeded: () => false,
+      updateUserConfig: () => ({ ok: true, config: cfg }),
+      getState: () => ({ activeConfig: cfg, cachedInjectScript: 'void 0;', cachedPatchVersion: '1.5.10-settings-test' })
+    },
+    hasSqlite: () => false, runOnce: true
+  });
+  try {
+    await manager.sync();
+    for (const name of ['__agGetSettingsState', '__agUpdateSettings']) {
+      const { payload } = await cdp.callSettingsBinding(name, { reqId: name, patch: {} });
+      assert.equal(payload.ok, true);
+      assert.equal(payload.config.promptSuggestionTriggerMode, 'all');
+      assert.equal(payload.config.promptSuggestionEndpoint.hasApiKey, true);
+      assert.equal(Object.hasOwn(payload.config.promptSuggestionEndpoint, 'apiKey'), false);
+      assert.ok(!JSON.stringify(payload).includes(cfg.promptSuggestionEndpoint.apiKey));
+    }
+  } finally {
+    await cdp.close(manager);
   }
 });

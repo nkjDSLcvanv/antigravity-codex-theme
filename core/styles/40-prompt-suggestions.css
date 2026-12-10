@@ -1,5 +1,5 @@
 /*
- * Part 40: Claude Code-style Prompt Suggestions (Ghost Text + Tab Badge)
+ * Part 40: Claude Code / Codex-style Inline Prompt Suggestions (Multi-line Ghost Text + Tab Badge)
  */
 
 [data-ag-has-suggestion="true"] > p.pointer-events-none,
@@ -7,19 +7,36 @@
   opacity: 0 !important;
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  [data-ag-has-suggestion="true"] > [data-lexical-editor="true"] {
+    transition: min-height 120ms ease;
+  }
+}
+
 .ag-prompt-ghost-overlay {
   position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: auto;
+  box-sizing: border-box;
+  display: block;
+  max-height: 220px;
   pointer-events: none;
   z-index: 2;
   overflow: hidden;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
   user-select: none;
   -webkit-user-select: none;
   opacity: 1;
   transition: opacity 120ms ease;
+}
+
+.ag-prompt-ghost-overlay[data-clamped="true"] {
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 22px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 22px), transparent);
 }
 
 .ag-prompt-ghost-overlay[hidden] {
@@ -28,30 +45,38 @@
 
 #antigravity\.agentSidePanelInputBox .ag-prompt-ghost-text,
 .ag-prompt-ghost-text {
+  display: inline;
   color: rgba(140, 140, 148, 0.68) !important;
-  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, sans-serif) !important;
-  font-weight: 400 !important;
+  font-family: inherit !important;
+  font-weight: inherit !important;
   font-size: inherit !important;
   line-height: inherit !important;
-  letter-spacing: normal !important;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
-  flex: 0 1 auto;
+  letter-spacing: inherit !important;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.ag-prompt-ghost-prefix {
+  visibility: hidden;
+  white-space: pre-wrap;
+}
+
+.ag-prompt-ghost-suffix {
+  white-space: pre-wrap;
 }
 
 #antigravity\.agentSidePanelInputBox .ag-prompt-ghost-kbd,
 .ag-prompt-ghost-kbd {
   pointer-events: auto;
   cursor: pointer;
-  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  vertical-align: 1px;
   height: 18px;
   padding: 0 5px;
-  margin-top: 2px;
+  margin-left: 6px;
   border-radius: 5px;
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace) !important;
   font-size: 10.5px !important;

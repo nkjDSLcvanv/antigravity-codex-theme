@@ -171,6 +171,63 @@ const VALID_QUOTA_OTHER_STYLES = new Set(['lines', 'text', 'segments', 'rings', 
 const VALID_FONT_MODES = new Set(['global', 'split']);
 const VALID_SSH_HOST_RE = /^[a-zA-Z0-9_@][a-zA-Z0-9._:@-]{0,127}$/;
 const VALID_SUGGEST_MODEL_RE = /^[a-zA-Z0-9._:/-]{2,80}$/;
+const VALID_SUGGEST_TRIGGER_MODES = new Set(['live', 'all']);
+const VALID_ENDPOINT_MODEL_RE = /^[a-zA-Z0-9._:/-]{1,120}$/;
+
+export function compactHeadTail(raw, maxChars = 1200, headRatio = 0.25) {
+  const text = String(raw || '').trim();
+  if (text.length <= maxChars) return text;
+  const marker = '\n…\n';
+  const headEnd = Math.floor(maxChars * headRatio);
+  const tailStart = text.length - (maxChars - headEnd - marker.length);
+  const head = text.slice(0, headEnd).replace(/[\uD800-\uDBFF]$/, '');
+  const tail = text.slice(tailStart).replace(/^[\uDC00-\uDFFF]/, '');
+  return head + marker + tail;
+}
+
+export function normalizePromptSuggestionEndpoint(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const enabled = src.enabled === true;
+  let baseUrl = typeof src.baseUrl === 'string' ? src.baseUrl.trim() : '';
+  if (baseUrl) {
+    try {
+      const parsed = new URL(baseUrl);
+      if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+        baseUrl = '';
+      } else {
+        baseUrl = baseUrl.replace(/\/+$/, '');
+      }
+    } catch {
+      baseUrl = '';
+    }
+  }
+  const apiKey = typeof src.apiKey === 'string' ? src.apiKey.trim().slice(0, 256) : '';
+  const rawModel = typeof src.model === 'string' ? src.model.trim() : '';
+  const model =
+    rawModel && !rawModel.startsWith('-') && VALID_ENDPOINT_MODEL_RE.test(rawModel) ? rawModel : '';
+  const disableThinking = src.disableThinking !== false;
+  const timeoutMs = Number.isFinite(src.timeoutMs) && src.timeoutMs > 0
+    ? Math.max(1, Math.min(120000, Math.round(src.timeoutMs)))
+    : 12000;
+  return { enabled, baseUrl, apiKey, model, timeoutMs, disableThinking };
+}
+
+export function redactPromptSuggestionEndpointForUi(raw) {
+  const ep = normalizePromptSuggestionEndpoint(raw);
+  let apiKeyHint = '';
+  if (ep.apiKey) {
+    apiKeyHint = ep.apiKey.length >= 8 ? `${ep.apiKey.slice(0, 3)}***${ep.apiKey.slice(-4)}` : '***';
+  }
+  return {
+    enabled: ep.enabled,
+    baseUrl: ep.baseUrl,
+    hasApiKey: Boolean(ep.apiKey),
+    apiKeyHint,
+    model: ep.model,
+    timeoutMs: ep.timeoutMs,
+    disableThinking: ep.disableThinking
+  };
+}
 
 function sanitizeFontField(raw) {
   let s = String(raw || '')
@@ -249,6 +306,34 @@ export function sanitizeConfigPatch(currentCfg, patch) {
       base.promptSuggestionModel = m;
     }
   }
+  if (VALID_SUGGEST_TRIGGER_MODES.has(patch.promptSuggestionTriggerMode)) {
+    base.promptSuggestionTriggerMode = patch.promptSuggestionTriggerMode;
+  }
+  if (patch.promptSuggestionEndpoint && typeof patch.promptSuggestionEndpoint === 'object') {
+    const prevEp = normalizePromptSuggestionEndpoint(base.promptSuggestionEndpoint);
+    const mergedEp = { ...prevEp };
+    if (typeof patch.promptSuggestionEndpoint.enabled === 'boolean') {
+      mergedEp.enabled = patch.promptSuggestionEndpoint.enabled;
+    }
+    if (typeof patch.promptSuggestionEndpoint.baseUrl === 'string') {
+      mergedEp.baseUrl = patch.promptSuggestionEndpoint.baseUrl;
+    }
+    if (patch.promptSuggestionEndpoint.clearApiKey === true) {
+      mergedEp.apiKey = '';
+    } else if (typeof patch.promptSuggestionEndpoint.apiKey === 'string' && patch.promptSuggestionEndpoint.apiKey.trim()) {
+      mergedEp.apiKey = patch.promptSuggestionEndpoint.apiKey;
+    }
+    if (Number.isFinite(patch.promptSuggestionEndpoint.timeoutMs)) {
+      mergedEp.timeoutMs = patch.promptSuggestionEndpoint.timeoutMs;
+    }
+    if (typeof patch.promptSuggestionEndpoint.model === 'string') {
+      mergedEp.model = patch.promptSuggestionEndpoint.model;
+    }
+    if (typeof patch.promptSuggestionEndpoint.disableThinking === 'boolean') {
+      mergedEp.disableThinking = patch.promptSuggestionEndpoint.disableThinking;
+    }
+    base.promptSuggestionEndpoint = normalizePromptSuggestionEndpoint(mergedEp);
+  }
   if (Array.isArray(patch.sshHosts)) {
     const out = [];
     const seen = new Set();
@@ -303,6 +388,8 @@ export function createBundleController({
     manualContextLimit: 0,
     fallbackContextLimit: 256000,
     promptSuggestionModel: 'gemini-4-hydrogen-low',
+    promptSuggestionTriggerMode: 'live',
+    promptSuggestionEndpoint: normalizePromptSuggestionEndpoint({}),
     modules: {
       theme: true,
       i18n: true,
@@ -464,6 +551,11 @@ export function createBundleController({
       rawPromptModel && !rawPromptModel.startsWith('-') && /^[a-zA-Z0-9._:/-]+$/.test(rawPromptModel)
         ? rawPromptModel
         : 'gemini-4-hydrogen-low';
+    const promptSuggestionTriggerMode = userCfg.promptSuggestionTriggerMode === 'all' ? 'all' : 'live';
+    const promptSuggestionEndpoint = safeMode
+      ? normalizePromptSuggestionEndpoint({})
+      : normalizePromptSuggestionEndpoint(userCfg.promptSuggestionEndpoint);
+    const redactedPromptEndpoint = redactPromptSuggestionEndpointForUi(promptSuggestionEndpoint);
 
     activeConfig = {
       enabled,
@@ -480,6 +572,8 @@ export function createBundleController({
       manualContextLimit,
       fallbackContextLimit,
       promptSuggestionModel,
+      promptSuggestionTriggerMode,
+      promptSuggestionEndpoint,
       modules,
       sshHosts: Array.isArray(userCfg.sshHosts) ? userCfg.sshHosts : [],
       themeVars,
@@ -552,6 +646,8 @@ export function createBundleController({
           quotaOtherStyle,
           fonts,
           promptSuggestionModel,
+          promptSuggestionTriggerMode,
+          promptSuggestionEndpoint: redactedPromptEndpoint,
           sshHosts: activeConfig.sshHosts,
           modules,
           themeVars,
@@ -578,6 +674,7 @@ export function createBundleController({
       activityView,
       activityViewConfigured,
       fonts,
+      promptSuggestionTriggerMode,
       cssText: baseCss,
       customCss,
       themeVars,
@@ -596,6 +693,8 @@ export function createBundleController({
         fonts,
         contextLimit,
         promptSuggestionModel,
+        promptSuggestionTriggerMode,
+        promptSuggestionEndpoint: redactedPromptEndpoint,
         sshHosts: activeConfig.sshHosts,
         modules,
         themeVars
@@ -620,11 +719,11 @@ export function createBundleController({
       const next = sanitizeConfigPatch(current, patch);
       const serialized = JSON.stringify(next, null, 2) + '\n';
       const tmpPath = `${cfgPath}.tmp.${process.pid}.${Date.now()}`;
-      fs.writeFileSync(tmpPath, serialized, 'utf8');
+      fs.writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 });
       try {
         fs.renameSync(tmpPath, cfgPath);
       } catch {
-        fs.writeFileSync(cfgPath, serialized, 'utf8');
+        fs.writeFileSync(cfgPath, serialized, { encoding: 'utf8', mode: 0o600 });
         try {
           fs.unlinkSync(tmpPath);
         } catch {}

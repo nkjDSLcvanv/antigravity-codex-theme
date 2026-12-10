@@ -16,7 +16,7 @@ import {
   getDaemonPidCandidateDirs,
   terminateDaemonPids
 } from '../shared.mjs';
-import { ROOT_DIR, scanUserInstalledFonts } from './paths.mjs';
+import { ROOT_DIR, compactHeadTail, redactPromptSuggestionEndpointForUi, scanUserInstalledFonts } from './paths.mjs';
 import { createCdpRelaunchController } from './cdp-relaunch.mjs';
 
 export const ALLOWED_EXTERNAL_LINKS = Object.freeze({
@@ -1037,9 +1037,17 @@ export function createCdpManager({
               }
               const fingerprint = String(req?.fingerprint || '').trim();
               const conversationId = String(req?.conversationId || '').trim().slice(0, 128);
-              const scopeId = conversationId || (target && target.id ? `target:${target.id}` : '');
-              const lastUser = sliceTailUtf16(req?.lastUser, 600);
-              const lastAssistant = sliceTailUtf16(req?.lastAssistant, 1405);
+              const scopeId = String(req?.scopeId || '').slice(0, 180) || conversationId || (target && target.id ? `target:${target.id}` : '');
+              const trigger = req?.trigger === 'live' ? 'live' : 'catch_up';
+              const lastUser = compactHeadTail(req?.lastUser, 1200);
+              const lastAssistant = compactHeadTail(req?.lastAssistant, 3200);
+              const recentTurns = Array.isArray(req?.recentTurns)
+                ? req.recentTurns
+                    .slice(-6)
+                    .filter((t) => t && (t.role === 'user' || t.role === 'assistant') && typeof t.text === 'string' && t.text.trim())
+                    .map((t) => ({ role: t.role, text: sliceTailUtf16(t.text, 600) }))
+                : [];
+              const conversationsDir = endpoint && endpoint.conversationsDir ? endpoint.conversationsDir : '';
               void (async () => {
                 let out;
                 try {
@@ -1048,8 +1056,11 @@ export function createCdpManager({
                       fingerprint,
                       conversationId,
                       scopeId,
+                      conversationsDir,
+                      trigger,
                       lastUser,
-                      lastAssistant
+                      lastAssistant,
+                      recentTurns
                     });
                     out = {
                       ok: true,
@@ -1061,8 +1072,11 @@ export function createCdpManager({
                       fingerprint,
                       conversationId,
                       scopeId,
+                      conversationsDir,
+                      trigger,
                       lastUser,
-                      lastAssistant
+                      lastAssistant,
+                      recentTurns
                     });
                     out = { ok: true, completed: true, suggestion: String(suggestion || '') };
                   }
@@ -1332,6 +1346,8 @@ export function createCdpManager({
                     activityView: activeConfig.activityView,
                     fonts: Object.assign({ mode: 'global', global: '', ui: '', chat: '', code: '' }, activeConfig.fonts || {}),
                     promptSuggestionModel: activeConfig.promptSuggestionModel,
+                    promptSuggestionTriggerMode: activeConfig.promptSuggestionTriggerMode || 'live',
+                    promptSuggestionEndpoint: redactPromptSuggestionEndpointForUi(activeConfig.promptSuggestionEndpoint),
                     sshHosts: Array.isArray(activeConfig.sshHosts) ? activeConfig.sshHosts : [],
                     modules: Object.assign({}, activeConfig.modules)
                   },
@@ -1420,6 +1436,8 @@ export function createCdpManager({
                     activityView: activeConfig.activityView,
                     fonts: Object.assign({ mode: 'global', global: '', ui: '', chat: '', code: '' }, activeConfig.fonts || {}),
                     promptSuggestionModel: activeConfig.promptSuggestionModel,
+                    promptSuggestionTriggerMode: activeConfig.promptSuggestionTriggerMode || 'live',
+                    promptSuggestionEndpoint: redactPromptSuggestionEndpointForUi(activeConfig.promptSuggestionEndpoint),
                     sshHosts: Array.isArray(activeConfig.sshHosts) ? activeConfig.sshHosts : [],
                     modules: Object.assign({}, activeConfig.modules)
                   },

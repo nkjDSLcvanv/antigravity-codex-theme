@@ -1583,3 +1583,63 @@ test('00-head.js enabled:false sets exact PATCH_VERSION (no -disabled loop) and 
     ' || (window.__ag_body_ready === true && !!document.getElementById("ag-codex-theme"))))';
   assert.equal(vm.runInContext(hbExpr, sandbox), true, 'Heartbeat check must return true once disabled teardown ran');
 });
+
+test('Audit P2 #16: 75-settings-ui reads uiState.families for dynamic recommendation and shows active fallback model when running model differs from saved preference', () => {
+  const src = fs.readFileSync(path.join(ROOT_DIR, 'core', 'runtime', '75-settings-ui.js'), 'utf8');
+  assert.doesNotMatch(src, /uiState\.modelFamilies/, 'typo uiState.modelFamilies must be completely removed');
+  assert.match(src, /const recFam = \(uiState\.families \|\| AG_SETTINGS_FALLBACK_FAMILIES \|\| \[\]\)\.find\(/);
+  assert.match(src, /activeModelId !== cfg\.promptSuggestionModel/);
+  assert.match(src, /ag-s-model-fallback/);
+  assert.match(src, /suggestModelFallbackPre/);
+});
+
+test('endpoint settings keep credentials in the daemon and support an explicit key clear', async (t) => {
+  const userDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-settings-endpoint-'));
+  t.after(() => fs.rmSync(userDir, { recursive: true, force: true }));
+  const controller = createBundleController({ userDir });
+  const secret = 'test-only-secret-for-renderer-isolation';
+  const write = (patch) => assert.equal(controller.updateUserConfig(patch).ok, true);
+  const state = () => controller.getState();
+  write({
+    modules: { promptSuggestions: true },
+    promptSuggestionEndpoint: { enabled: true, apiKey: secret, model: 'local-model', baseUrl: 'http://localhost:8080/v1', timeoutMs: 4200 }
+  });
+  assert.equal(state().activeConfig.promptSuggestionTriggerMode, 'live');
+  write({ promptSuggestionTriggerMode: 'all', promptSuggestionEndpoint: { apiKey: '  ' } });
+  write({ promptSuggestionEndpoint: { model: 'local-model-v2' } });
+  assert.equal(state().activeConfig.promptSuggestionEndpoint.apiKey, secret);
+  assert.equal(state().activeConfig.promptSuggestionEndpoint.timeoutMs, 4200);
+  assert.equal(state().activeConfig.promptSuggestionTriggerMode, 'all');
+  assert.ok(!state().cachedInjectScript.includes(secret));
+  assert.ok(state().cachedInjectScript.includes('"hasApiKey":true'));
+  write({ promptSuggestionEndpoint: { clearApiKey: true } });
+  assert.equal(state().activeConfig.promptSuggestionEndpoint.apiKey, '');
+  assert.ok(state().cachedInjectScript.includes('"hasApiKey":false'));
+});
+
+test('settings render trigger choices, a blank key field, and endpoint status independently of agy', async (t) => {
+  const h = createSettingsUiHarness();
+  t.after(h.cleanup);
+  h.mount('1.5.10-endpoint', { enabled: true, modules: { promptSuggestions: true, i18n: false } });
+  const req = h.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  h.sandbox.__ag_on_settings_state(req.payload.reqId, {
+    ok: true,
+    config: {
+      modules: { promptSuggestions: true, i18n: false }, promptSuggestionTriggerMode: 'all',
+      promptSuggestionEndpoint: { enabled: true, baseUrl: 'http://localhost:8080/v1', model: 'local-model', hasApiKey: true }
+    },
+    agyStatus: { mode: 'endpoint', available: true, ready: true, warmed: true }
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  const html = h.getPaneHtml();
+  assert.match(html, /data-val="live" aria-pressed="false">Live only</);
+  assert.match(html, /data-val="all" aria-pressed="true">All chats</);
+  assert.match(html, /id="ag-s-ep-key"[^>]*value=""/);
+  assert.match(html, /id="ag-s-ep-model"[^>]*value="local-model"/);
+  assert.match(html, /API Ready/);
+  assert.doesNotMatch(html, /id="ag-s-agy-missing-banner"/);
+  let saved;
+  h.sandbox.__agUpdateSettings = (raw) => { saved = JSON.parse(raw).patch; };
+  h.clickInPane('#ag-s-ep-clear');
+  assert.deepEqual(saved, { promptSuggestionEndpoint: { clearApiKey: true } });
+});

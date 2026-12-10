@@ -4,11 +4,15 @@
   function cleanupPromptSuggestionsDom() {
     try {
       document.querySelectorAll('.ag-prompt-ghost-overlay').forEach((el) => {
-        if (el.parentElement) el.parentElement.removeAttribute('data-ag-has-suggestion');
+        if (el.parentElement) {
+          el.parentElement.removeAttribute('data-ag-has-suggestion');
+          el.parentElement.removeAttribute('data-ag-suggestion-mode');
+        }
         el.remove();
       });
-      document.querySelectorAll('[data-ag-has-suggestion]').forEach((el) => {
+      document.querySelectorAll('[data-ag-has-suggestion], [data-ag-suggestion-mode]').forEach((el) => {
         el.removeAttribute('data-ag-has-suggestion');
+        el.removeAttribute('data-ag-suggestion-mode');
       });
     } catch {}
     try {
@@ -59,8 +63,13 @@
     (function initPromptSuggestions() {
       const OVERLAY_CLASS = 'ag-prompt-ghost-overlay';
       const HAS_SUGGESTION_ATTR = 'data-ag-has-suggestion';
+      const TRIGGER_MODE =
+        typeof PROMPT_SUGGEST_TRIGGER_MODE === 'string' ? PROMPT_SUGGEST_TRIGGER_MODE : 'live';
+      const MAX_EXPANDED_GHOST_HEIGHT = 220;
       const CANCEL_BTN_SELECTOR =
         '[data-testid="input-cancel-button"], [data-tooltip-id="input-send-button-cancel-tooltip"], [aria-label^="Cancel ("], [aria-label^="取消生成"]';
+      const BLOCKING_CARD_SELECTOR =
+        '[data-testid="inline-permission-card"], [data-testid="computer-confirmation-card"], [data-testid="ask-question-option"], [data-testid="permission-card"], [data-testid="ask-question-card"], [data-testid="tool-confirmation-panel"]';
       const SIDE_CONTAINER_SELECTOR = '[data-testid="side-question-tab-content"]';
       const SIDE_COMPOSER_SELECTOR = '[data-testid="side-question-tab-composer"]';
       const SUBAGENT_CONTAINER_SELECTOR = '[data-media-drop-scope="subpane"]';
@@ -68,20 +77,18 @@
       const SUBAGENT_CONV_SELECTOR = '[data-testid="subagent-tab-conversation"]';
       const CONV_VIEW_SELECTOR = '[data-testid="conversation-view"]';
       const USER_MSG_SELECTOR = '[data-testid="user-message-content"], .agy-user-bubble';
+      const NON_ASSISTANT_MARKDOWN_ANCESTOR_SELECTOR =
+        USER_MSG_SELECTOR +
+        ', [data-lexical-editor="true"], [data-testid="markdown-code-block-preview"], [data-testid="tool-group-collapsible"]';
       const MAX_DISMISSED_CACHE = 64;
       const MAX_SUGGESTION_CACHE = 64;
       const MAX_BG_GENERATING_CACHE = 32;
-      const activeModelKey =
-        typeof boot !== 'undefined' &&
-        boot &&
-        boot.userConfig &&
-        typeof boot.userConfig.promptSuggestionModel === 'string'
-          ? boot.userConfig.promptSuggestionModel.trim()
-          : '';
+      const config = (typeof boot !== 'undefined' && boot && boot.userConfig) || {};
+      const endpoint = config.promptSuggestionEndpoint;
+      const activeModelKey = endpoint && endpoint.enabled
+        ? JSON.stringify(['endpoint', endpoint.baseUrl, endpoint.model])
+        : config.promptSuggestionModel || '';
       const persisted = getPersistedPromptSuggestions(activeModelKey);
-      const ASSISTANT_MAX_CHARS = 1400;
-      const ASSISTANT_HEAD_CHARS = 400;
-      const ASSISTANT_TAIL_CHARS = 1000;
       const TRIVIAL_REPLY_MAX_CHARS = 24;
       const TRIVIAL_ACK_RE =
         /^(?:ok|okay|done|sure|got it|understood|noted|thanks|thank you|thx|好的|好哒|收到|明白|明白了|了解|知道了|完成|已完成|搞定|已搞定|谢谢|感谢|嗯|嗯嗯)$/i;
@@ -93,6 +100,8 @@
       const WARMUP_EDGE_COOLDOWN_MS = 5000;
       const WARMUP_KEEPALIVE_MS = 60000;
       const CANCEL_OBSERVED_ATTRS = new Set(['data-testid', 'data-tooltip-id', 'aria-label']);
+      const RAPID_NAV_WINDOW_MS = 700;
+      const RAPID_NAV_CATCHUP_DELAY_MS = 650;
       const CASCADE_PLACEHOLDER_RE =
         /^(?:conversation|new|draft|empty|none|null|undefined|unknown|placeholder|default|pending)$/i;
       const CASCADE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -101,12 +110,17 @@
       let disposed = false;
       let reqSeq = 0;
       let isComposing = false;
+      let hiddenForImeKey229 = false;
+      let imeKey229RafId = null;
       let isAccepting = false;
       let scanTimer = null;
       let scanFirstScheduledAt = 0;
       let scanUrgentDueAt = 0;
       let lastWarmupPingAt = 0;
       let fastReconcileRafId = null;
+      let lastNavAt = 0;
+      let catchUpNotBeforeMs = 0;
+      let transcriptMutationSeq = 0;
       const paneStates = new Map();
       const backgroundGenerating = new Map();
       const suggestionCache = persisted.suggestions;
@@ -117,6 +131,17 @@
       const inflightRequests = new Map();
       const createdOverlays = new Set();
       const pendingRafs = new Set();
+
+      function cancelImeKey229Raf() {
+        if (imeKey229RafId === null) return;
+        const id = imeKey229RafId;
+        imeKey229RafId = null;
+        pendingRafs.delete(id);
+        try {
+          if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id);
+          else clearTimeout(id);
+        } catch {}
+      }
 
       function isValidCascadeId(raw) {
         const s = String(raw || '').trim();
@@ -289,21 +314,6 @@
         }
       }
 
-      function truncateAssistantText(text) {
-        if (!text || text.length <= ASSISTANT_MAX_CHARS) return text;
-        let headEnd = ASSISTANT_HEAD_CHARS;
-        const lastHeadCode = text.charCodeAt(headEnd - 1);
-        if (lastHeadCode >= 0xd800 && lastHeadCode <= 0xdbff) {
-          headEnd -= 1;
-        }
-        let tailStart = text.length - ASSISTANT_TAIL_CHARS;
-        const firstTailCode = text.charCodeAt(tailStart);
-        if (firstTailCode >= 0xdc00 && firstTailCode <= 0xdfff) {
-          tailStart += 1;
-        }
-        return `${text.slice(0, headEnd)}\n...\n${text.slice(tailStart)}`;
-      }
-
       function isTrivialAssistantReply(text) {
         const trimmed = String(text || '').trim();
         if (!trimmed) return true;
@@ -329,11 +339,117 @@
           retryAfterMs: 0,
           retryCount: 0,
           retryTimer: null,
+          verifiedMutationSeq: -1,
+          savedEditorMinHeight: null,
+          savedBaseEditorHeight: 0,
+          expandedForGhost: false,
           wasGenerating: false,
           seenIdleFingerprint: '',
           awaitingReply: false,
           armedFingerprint: ''
         };
+      }
+
+      function restoreEditorMinHeight(editor, state) {
+        if (!state || !state.expandedForGhost) return;
+        try {
+          if (editor && editor.style) {
+            editor.style.minHeight = state.savedEditorMinHeight || '';
+          }
+        } catch {}
+        state.expandedForGhost = false;
+        state.savedEditorMinHeight = null;
+        state.savedBaseEditorHeight = 0;
+      }
+
+      function measureEditorBaseHeight(editor) {
+        let baseH = 0;
+        try {
+          if (editor && editor.offsetHeight) {
+            baseH = Math.max(baseH, Math.ceil(editor.offsetHeight));
+          }
+          if (editor && editor.style && editor.style.minHeight) {
+            const parsed = parseFloat(editor.style.minHeight);
+            if (Number.isFinite(parsed) && parsed > 0) baseH = Math.max(baseH, Math.ceil(parsed));
+          }
+          if (typeof getComputedStyle === 'function' && editor) {
+            const cs = getComputedStyle(editor);
+            const parsed = cs && cs.minHeight ? parseFloat(cs.minHeight) : NaN;
+            if (Number.isFinite(parsed) && parsed > 0) baseH = Math.max(baseH, Math.ceil(parsed));
+          }
+        } catch {}
+        return baseH;
+      }
+
+      function syncExpandedEditorHeight(editor, overlay, state) {
+        if (!editor || !overlay || !state) return;
+        const rawH = Math.ceil(overlay.scrollHeight || overlay.offsetHeight || 0);
+        if (rawH > MAX_EXPANDED_GHOST_HEIGHT) {
+          overlay.setAttribute('data-clamped', 'true');
+        } else {
+          overlay.removeAttribute('data-clamped');
+        }
+        if (rawH <= 0) {
+          restoreEditorMinHeight(editor, state);
+          return;
+        }
+        const targetH = Math.min(MAX_EXPANDED_GHOST_HEIGHT, rawH);
+        const baseH = state.expandedForGhost ? state.savedBaseEditorHeight : measureEditorBaseHeight(editor);
+        if (targetH <= baseH) {
+          restoreEditorMinHeight(editor, state);
+          return;
+        }
+        try {
+          if (editor.style) {
+            if (!state.expandedForGhost) {
+              state.savedEditorMinHeight = editor.style.minHeight || '';
+              state.savedBaseEditorHeight = baseH;
+            }
+            editor.style.minHeight = `${targetH}px`;
+            state.expandedForGhost = true;
+          }
+        } catch {}
+      }
+
+      function extractNextSuggestionClause(remainingText) {
+        const s = String(remainingText || '');
+        if (!s) return '';
+        let leadLen = 0;
+        while (leadLen < s.length && (s[leadLen] === '\n' || s[leadLen] === '\r')) {
+          leadLen += 1;
+        }
+        const body = s.slice(leadLen);
+        if (!body) return s;
+
+        let splitIdx = -1;
+        // 1) Natural newline boundary (keeps clean line-by-line acceptance for numbered lists)
+        const nlIdx = body.indexOf('\n');
+        if (nlIdx >= 4) {
+          splitIdx = nlIdx;
+        }
+        // 2) Natural CJK or English clause/sentence punctuation boundary
+        const punctRe = /[。！？；，：.!?;:,][ \t]*/g;
+        let m;
+        while ((m = punctRe.exec(body)) !== null) {
+          const endIdx = m.index + m[0].length;
+          if (endIdx >= 6) {
+            if (splitIdx === -1 || endIdx < splitIdx) {
+              splitIdx = endIdx;
+            }
+            break;
+          }
+        }
+        // 3) Punctuation-free English fallback: split at a word boundary around 22-40 chars
+        if (splitIdx === -1 && body.length > 36) {
+          const wsIdx = body.indexOf(' ', 22);
+          if (wsIdx > 0 && wsIdx < body.length - 6) {
+            splitIdx = wsIdx + 1;
+          }
+        }
+        if (splitIdx === -1) return s;
+        const candidateLen = leadLen + splitIdx;
+        if (s.length - candidateLen < 4) return s;
+        return s.slice(0, candidateLen);
       }
 
       function getOrCreatePaneState(pane) {
@@ -392,6 +508,7 @@
         if (!state) return;
         state.currentSuggestion = '';
         state.currentFingerprint = '';
+        state.verifiedMutationSeq = -1;
         clearRetryState(state);
         if (clearInflight) {
           clearInflightState(state);
@@ -416,6 +533,7 @@
         for (const editor of Array.from(paneStates.keys())) {
           if (!activeEditors.has(editor)) {
             const st = paneStates.get(editor);
+            restoreEditorMinHeight(editor, st);
             clearInflightState(st);
             clearRetryState(st);
             paneStates.delete(editor);
@@ -928,14 +1046,181 @@
         return false;
       }
 
+      function isActionableBlockingControl(el) {
+        if (!el || isElementHidden(el)) return false;
+        const resolved = el.getAttribute && (el.getAttribute('data-resolved') || el.getAttribute('data-settled'));
+        if (resolved === 'true') return false;
+        if (el.disabled === true || (el.getAttribute && el.getAttribute('aria-disabled') === 'true')) {
+          return false;
+        }
+        const testId = el.getAttribute ? el.getAttribute('data-testid') : '';
+        if (testId === 'ask-question-option') {
+          if (el.closest && el.closest('[data-resolved="true"], [data-settled="true"]')) return false;
+          return true;
+        }
+        const buttons = el.querySelectorAll ? el.querySelectorAll('button, [role="button"]') : null;
+        if (buttons && buttons.length > 0) {
+          for (let i = 0; i < buttons.length; i++) {
+            const btn = buttons[i];
+            if (
+              !isElementHidden(btn) &&
+              btn.disabled !== true &&
+              (!btn.getAttribute || btn.getAttribute('aria-disabled') !== 'true')
+            ) {
+              return true;
+            }
+          }
+          return false;
+        }
+        return true;
+      }
+
+      function hasBlockingInteractionCard(pane) {
+        if (!pane || !pane.container || !pane.container.querySelectorAll) return false;
+        const cards = pane.container.querySelectorAll(BLOCKING_CARD_SELECTOR);
+        for (let i = 0; i < cards.length; i++) {
+          const card = cards[i];
+          if (belongsToPane(card, pane) && isActionableBlockingControl(card)) return true;
+        }
+        return false;
+      }
+
+      function isAssistantMarkdownRoot(el) {
+        if (!el) return false;
+        if (el.closest && el.closest(NON_ASSISTANT_MARKDOWN_ANCESTOR_SELECTOR)) {
+          return false;
+        }
+        if (
+          el.parentElement &&
+          el.parentElement.closest &&
+          el.parentElement.closest('[data-markdown-root]')
+        ) {
+          return false;
+        }
+        return true;
+      }
+
+      function getEditorText(editor) {
+        if (!editor) return '';
+        // Chromium's innerText adds a blank line between <p> elements. Lexical
+        // represents a single paragraph break with those same two elements.
+        const blocks = Array.from(editor.children || []);
+        const lineText = (el) => String(el.innerText ?? el.textContent ?? '').replace(/\r\n?/g, '\n').replace(/\n$/, '');
+        const raw = blocks.length && blocks.every((el) => el.tagName === 'P')
+          ? blocks.map(lineText).join('\n')
+          : lineText(editor);
+        return raw.replace(/[\u200B-\u200D\uFEFF]/g, '');
+      }
+
       function isEditorEmpty(editor) {
         if (!editor) return false;
-        const raw =
-          editor.innerText !== undefined && editor.innerText !== null ? editor.innerText : editor.textContent || '';
-        const text = String(raw)
-          .replace(/[\u200B-\u200D\uFEFF\n\r]/g, '')
-          .trim();
-        return text.length === 0;
+        return getEditorText(editor).replace(/\n/g, '').trim().length === 0;
+      }
+
+      function isCaretAtEditorEnd(editor) {
+        if (!editor || typeof window.getSelection !== 'function') return true;
+        try {
+          const sel = window.getSelection();
+          if (!sel || sel.rangeCount === 0) return true;
+          const range = sel.getRangeAt(0);
+          if (!range || !range.collapsed) return false;
+          if (editor.contains && !editor.contains(range.endContainer)) return false;
+          const after = document.createRange();
+          after.selectNodeContents(editor);
+          after.setStart(range.endContainer, range.endOffset);
+          const trailing = String(after.toString() || '').replace(/[\u200B-\u200D\uFEFF\n\r]/g, '');
+          return trailing.length === 0;
+        } catch {
+          return true;
+        }
+      }
+
+      function getMatchingGhostParts(editor, suggestion) {
+        if (!editor || !suggestion) return null;
+        const typed = getEditorText(editor);
+        if (typed.replace(/\n/g, '').trim().length === 0) {
+          return { prefix: '', suffix: suggestion, isPrefixMatch: false };
+        }
+        if (typed.length >= suggestion.length) {
+          return null;
+        }
+        if (!suggestion.toLowerCase().startsWith(typed.toLowerCase())) {
+          return null;
+        }
+        if (!isCaretAtEditorEnd(editor)) {
+          return null;
+        }
+        if ((editor.scrollLeft || 0) > 0 || (editor.scrollTop || 0) > 0) {
+          return null;
+        }
+        const suffix = suggestion.slice(typed.length);
+        return suffix ? { prefix: typed, suffix, isPrefixMatch: true } : null;
+      }
+
+      function compactHeadTailDom(raw, maxChars) {
+        const s = String(raw || '').trim();
+        if (!s || s.length <= maxChars) return s;
+        const headLen = Math.floor(maxChars * 0.25);
+        const tailLen = maxChars - headLen - 3;
+        return `${s.slice(0, headLen).replace(/[\uD800-\uDBFF]$/, '')}\n…\n${s.slice(-tailLen).replace(/^[\uDC00-\uDFFF]/, '')}`;
+      }
+
+      function extractRecentDomTurns(pane, lastUserEl, lastAssistantEl) {
+        if (!pane || !pane.container || !pane.container.querySelectorAll) return [];
+        const FOLLOWING_BIT = (typeof Node !== 'undefined' && Node.DOCUMENT_POSITION_FOLLOWING) || 4;
+        const priorUsers = [];
+        const rawUserNodes = pane.container.querySelectorAll(USER_MSG_SELECTOR);
+        for (let i = rawUserNodes.length - 1; i >= 0 && priorUsers.length < 3; i--) {
+          const el = rawUserNodes[i];
+          if (el === lastUserEl) continue;
+          if (!belongsToPane(el, pane) || isElementHidden(el)) continue;
+          if (
+            lastUserEl &&
+            typeof el.compareDocumentPosition === 'function' &&
+            !(el.compareDocumentPosition(lastUserEl) & FOLLOWING_BIT)
+          ) {
+            continue;
+          }
+          const txt = getNodeText(el);
+          if (txt) priorUsers.push({ el, role: 'user', text: compactHeadTailDom(txt, 420) });
+        }
+
+        const priorAssistants = [];
+        const rawAssistantNodes = pane.container.querySelectorAll('[data-markdown-root]');
+        for (let i = rawAssistantNodes.length - 1; i >= 0 && priorAssistants.length < 3; i--) {
+          const el = rawAssistantNodes[i];
+          if (el === lastAssistantEl) continue;
+          if (!belongsToPane(el, pane) || isElementHidden(el)) continue;
+          if (!isAssistantMarkdownRoot(el)) continue;
+          if (
+            lastAssistantEl &&
+            typeof el.compareDocumentPosition === 'function' &&
+            !(el.compareDocumentPosition(lastAssistantEl) & FOLLOWING_BIT)
+          ) {
+            continue;
+          }
+          if (
+            lastUserEl &&
+            typeof el.compareDocumentPosition === 'function' &&
+            !(el.compareDocumentPosition(lastUserEl) & FOLLOWING_BIT)
+          ) {
+            continue;
+          }
+          const txt = getNodeText(el);
+          if (txt) priorAssistants.push({ el, role: 'assistant', text: compactHeadTailDom(txt, 520) });
+        }
+
+        const merged = [...priorUsers, ...priorAssistants];
+        merged.sort((a, b) => {
+          if (a.el === b.el) return 0;
+          if (typeof a.el.compareDocumentPosition === 'function') {
+            const pos = a.el.compareDocumentPosition(b.el);
+            if (pos & FOLLOWING_BIT) return -1;
+            return 1;
+          }
+          return 0;
+        });
+        return merged.slice(-4).map((item) => ({ role: item.role, text: item.text }));
       }
 
       function extractLatestTurn(pane) {
@@ -947,15 +1232,7 @@
         for (let i = rawAssistantNodes.length - 1; i >= 0; i--) {
           const el = rawAssistantNodes[i];
           if (!belongsToPane(el, pane)) continue;
-          if (
-            el.closest &&
-            el.closest(USER_MSG_SELECTOR + ', [data-lexical-editor="true"], [data-testid="markdown-code-block-preview"]')
-          ) {
-            continue;
-          }
-          if (el.parentElement && el.parentElement.closest && el.parentElement.closest('[data-markdown-root]')) {
-            continue;
-          }
+          if (!isAssistantMarkdownRoot(el)) continue;
           if (!isVisibleNode(el)) continue;
           const text = getNodeText(el);
           if (text.length > 0) {
@@ -994,14 +1271,17 @@
           assistantTailHash,
           conversationId: pane.conversationId,
           scopeKey: pane.scopeKey,
-          lastUser: lastUser.slice(-600),
-          lastAssistant: truncateAssistantText(lastAssistant)
+          lastUser: compactHeadTailDom(lastUser, 1200),
+          lastAssistant: compactHeadTailDom(lastAssistant, 3200),
+          lastUserEl,
+          lastAssistantEl
         };
       }
 
       function evaluatePane(pane) {
         pane.generating = isPaneGenerating(pane);
-        pane.turn = pane.generating ? null : extractLatestTurn(pane);
+        pane.blockedByCard = !pane.generating && hasBlockingInteractionCard(pane);
+        pane.turn = pane.generating || pane.blockedByCard ? null : extractLatestTurn(pane);
         return pane;
       }
 
@@ -1030,6 +1310,13 @@
           state.armedFingerprint = '';
           clearPaneState(state, { clearInflight: true });
           maybePrewarmDaemon(!wasAlreadyGenerating);
+          return;
+        }
+
+        // A blocking card can temporarily cover an ended turn. Preserve the
+        // generation edge without arming historical chats when the card closes.
+        if (pane.blockedByCard) {
+          clearPaneState(state, { clearInflight: true });
           return;
         }
 
@@ -1139,6 +1426,7 @@
           matchedState.scopeKey = matchedPane.scopeKey;
           matchedState.currentFingerprint = '';
           matchedState.currentSuggestion = '';
+          matchedState.verifiedMutationSeq = -1;
           scheduleRetryAfterBackoff(matchedState, expectedFp);
           syncOverlays(panes);
           return;
@@ -1222,6 +1510,8 @@
         if (typeof window.__agRequestPromptSuggestion !== 'function') return;
 
         clearInflightState(state);
+        const trigger = state.armedFingerprint === turn.fingerprint ? 'live' : 'catch_up';
+        const recentTurns = extractRecentDomTurns(pane, turn.lastUserEl, turn.lastAssistantEl);
         reqSeq += 1;
         const reqId = `ps-${Date.now()}-${reqSeq}`;
         const meta = {
@@ -1251,8 +1541,11 @@
               reqId,
               fingerprint: turn.fingerprint,
               conversationId: turn.conversationId,
+              scopeId: pane.scopeKey,
+              trigger,
               lastUser: turn.lastUser,
-              lastAssistant: turn.lastAssistant
+              lastAssistant: turn.lastAssistant,
+              recentTurns
             })
           );
         } catch {
@@ -1266,6 +1559,7 @@
       function insertTextIntoLexical(editor, text, onDone) {
         if (!editor || !text || isAccepting) return false;
         isAccepting = true;
+        const beforeText = getEditorText(editor);
         try {
           editor.focus();
         } catch {}
@@ -1274,7 +1568,9 @@
           const sel = window.getSelection();
           if (sel) {
             const range = document.createRange();
-            const target = editor.querySelector('p') || editor;
+            const paragraphs = editor.querySelectorAll ? editor.querySelectorAll('p') : null;
+            const target =
+              paragraphs && paragraphs.length > 0 ? paragraphs[paragraphs.length - 1] : editor.querySelector('p') || editor;
             range.selectNodeContents(target);
             range.collapse(false);
             sel.removeAllRanges();
@@ -1282,16 +1578,58 @@
           }
         } catch {}
 
-        try {
-          editor.dispatchEvent(
-            new InputEvent('beforeinput', {
-              inputType: 'insertText',
-              data: text,
-              bubbles: true,
-              cancelable: true
-            })
-          );
-        } catch {}
+        const dispatchBeforeInput = (chunk) => {
+          try {
+            editor.dispatchEvent(
+              new InputEvent('beforeinput', {
+                inputType: 'insertText',
+                data: chunk,
+                bubbles: true,
+                cancelable: true
+              })
+            );
+          } catch {}
+        };
+        const dispatchLineByLineBeforeInput = () => {
+          const lines = text.split('\n');
+          for (let i = 0; i < lines.length; i++) {
+            if (lines[i]) dispatchBeforeInput(lines[i]);
+            if (i < lines.length - 1) {
+              try {
+                editor.dispatchEvent(
+                  new InputEvent('beforeinput', {
+                    inputType: 'insertParagraph',
+                    data: null,
+                    bubbles: true,
+                    cancelable: true
+                  })
+                );
+              } catch {}
+            }
+          }
+        };
+        const dispatchPaste = () => {
+          try {
+            const dt = new DataTransfer();
+            dt.setData('text/plain', text);
+            editor.dispatchEvent(
+              new ClipboardEvent('paste', {
+                clipboardData: dt,
+                bubbles: true,
+                cancelable: true
+              })
+            );
+          } catch {}
+        };
+
+        // Multi-line suggestions use paste first so Lexical converts `\n` into real paragraphs/line breaks,
+        // falling back to sequential beforeinput + insertParagraph if synthetic ClipboardEvent is ignored.
+        const isMultiline = text.includes('\n');
+        if (isMultiline) {
+          dispatchPaste();
+        } else {
+          dispatchBeforeInput(text);
+        }
 
         const rafFn =
           typeof requestAnimationFrame === 'function'
@@ -1304,27 +1642,21 @@
             isAccepting = false;
             return;
           }
-          if (isEditorEmpty(editor)) {
-            try {
-              const dt = new DataTransfer();
-              dt.setData('text/plain', text);
-              editor.dispatchEvent(
-                new ClipboardEvent('paste', {
-                  clipboardData: dt,
-                  bubbles: true,
-                  cancelable: true
-                })
-              );
-            } catch {}
+          if (getEditorText(editor) === beforeText) {
+            if (isMultiline) {
+              dispatchLineByLineBeforeInput();
+            } else {
+              dispatchPaste();
+            }
           }
           isAccepting = false;
-          if (typeof onDone === 'function') onDone(!isEditorEmpty(editor));
+          if (typeof onDone === 'function') onDone(getEditorText(editor) !== beforeText);
         });
         pendingRafs.add(rafId);
         return true;
       }
 
-      function syncOverlays(existingPanes) {
+      function syncOverlays(existingPanes, { useCachedVerify = false } = {}) {
         if (disposed) return;
         const panes = Array.isArray(existingPanes) ? existingPanes : discoverPanes();
         prunePaneStates(panes);
@@ -1338,7 +1670,7 @@
 
           const state = paneStates.get(editor);
           let overlay = host.querySelector('.' + OVERLAY_CLASS);
-          let activeText = '';
+          let activeParts = null;
 
           if (
             state &&
@@ -1346,22 +1678,40 @@
             state.currentFingerprint &&
             !dismissedFingerprints.has(state.currentFingerprint) &&
             !isComposing &&
-            isEditorEmpty(editor)
+            !hiddenForImeKey229
           ) {
-            if (pane.turn === undefined || pane.generating === undefined) {
-              evaluatePane(pane);
-            }
-            const scopeMatches = !state.scopeKey || state.scopeKey === pane.scopeKey;
-            const fpMatches = Boolean(pane.turn && pane.turn.fingerprint === state.currentFingerprint);
-            if (!pane.generating && scopeMatches && fpMatches) {
-              activeText = state.currentSuggestion;
-            } else {
-              reconcilePaneState(pane, state);
+            const candidateParts = getMatchingGhostParts(editor, state.currentSuggestion);
+            if (candidateParts) {
+              const scopeMatches = !state.scopeKey || state.scopeKey === pane.scopeKey;
+              if (
+                useCachedVerify &&
+                scopeMatches &&
+                !state.wasGenerating &&
+                state.verifiedMutationSeq === transcriptMutationSeq
+              ) {
+                activeParts = candidateParts;
+              } else {
+                if (pane.turn === undefined || pane.generating === undefined) {
+                  evaluatePane(pane);
+                }
+                const fpMatches = Boolean(pane.turn && pane.turn.fingerprint === state.currentFingerprint);
+                if (!pane.generating && !pane.blockedByCard && scopeMatches && fpMatches) {
+                  state.verifiedMutationSeq = transcriptMutationSeq;
+                  activeParts = candidateParts;
+                } else {
+                  reconcilePaneState(pane, state);
+                }
+              }
             }
           }
 
-          if (!activeText) {
-            if (overlay) overlay.hidden = true;
+          if (!activeParts) {
+            if (overlay) {
+              overlay.hidden = true;
+              overlay.removeAttribute('data-prefix-match');
+              overlay.removeAttribute('data-clamped');
+            }
+            restoreEditorMinHeight(editor, state);
             host.removeAttribute(HAS_SUGGESTION_ATTR);
             continue;
           }
@@ -1375,7 +1725,7 @@
             overlay = document.createElement('div');
             overlay.className = OVERLAY_CLASS;
 
-            const textEl = document.createElement('div');
+            const textEl = document.createElement('span');
             textEl.className = 'ag-prompt-ghost-text';
 
             const kbd = document.createElement('kbd');
@@ -1386,7 +1736,7 @@
               ev.preventDefault();
               ev.stopPropagation();
               const liveEditor = host.querySelector('[data-lexical-editor="true"]') || editor;
-              acceptSuggestion(liveEditor);
+              acceptSuggestion(liveEditor, { partial: false });
             });
 
             overlay.appendChild(textEl);
@@ -1400,35 +1750,66 @@
               const cs = getComputedStyle(editor);
               if (cs) {
                 overlay.style.paddingTop = cs.paddingTop;
+                overlay.style.paddingBottom = cs.paddingBottom;
                 overlay.style.paddingLeft = cs.paddingLeft;
                 overlay.style.paddingRight = cs.paddingRight;
+                overlay.style.fontFamily = cs.fontFamily;
+                overlay.style.fontWeight = cs.fontWeight;
                 overlay.style.fontSize = cs.fontSize;
                 overlay.style.lineHeight = cs.lineHeight;
+                overlay.style.letterSpacing = cs.letterSpacing;
               }
             }
           } catch {}
 
           const textEl = overlay.querySelector('.ag-prompt-ghost-text');
-          if (textEl && textEl.textContent !== activeText) {
-            textEl.textContent = activeText;
+          if (textEl) {
+            if (activeParts.isPrefixMatch) {
+              const sig = `p:${activeParts.prefix}\u0000${activeParts.suffix}`;
+              if (textEl.getAttribute('data-ghost-sig') !== sig) {
+                textEl.setAttribute('data-ghost-sig', sig);
+                textEl.textContent = '';
+                const prefSpan = document.createElement('span');
+                prefSpan.className = 'ag-prompt-ghost-prefix';
+                prefSpan.setAttribute('aria-hidden', 'true');
+                prefSpan.textContent = activeParts.prefix;
+                const sufSpan = document.createElement('span');
+                sufSpan.className = 'ag-prompt-ghost-suffix';
+                sufSpan.textContent = activeParts.suffix;
+                textEl.appendChild(prefSpan);
+                textEl.appendChild(sufSpan);
+              }
+              overlay.setAttribute('data-prefix-match', 'true');
+            } else {
+              if (textEl.getAttribute('data-ghost-sig') !== `f:${activeParts.suffix}` || textEl.textContent !== activeParts.suffix) {
+                textEl.setAttribute('data-ghost-sig', `f:${activeParts.suffix}`);
+                textEl.textContent = activeParts.suffix;
+              }
+              overlay.removeAttribute('data-prefix-match');
+            }
           }
 
           overlay.hidden = false;
           host.setAttribute(HAS_SUGGESTION_ATTR, 'true');
+          syncExpandedEditorHeight(editor, overlay, state);
           activeOverlays.add(overlay);
         }
 
         for (const ov of Array.from(createdOverlays)) {
           if (!activeOverlays.has(ov)) {
             ov.hidden = true;
-            if (ov.parentElement) ov.parentElement.removeAttribute(HAS_SUGGESTION_ATTR);
+            ov.removeAttribute('data-prefix-match');
+            ov.removeAttribute('data-clamped');
+            if (ov.parentElement) {
+              ov.parentElement.removeAttribute(HAS_SUGGESTION_ATTR);
+            }
             if (!ov.isConnected) createdOverlays.delete(ov);
           }
         }
       }
 
-      function acceptSuggestion(editor) {
-        if (disposed || !editor || isAccepting || !isEditorEmpty(editor)) return false;
+      function acceptSuggestion(editor, { partial = false } = {}) {
+        if (disposed || !editor || isAccepting) return false;
         const panes = discoverPanes();
         prunePaneStates(panes);
         const pane = panes.find((p) => p.editor === editor);
@@ -1437,9 +1818,13 @@
         if (!state || !state.currentSuggestion || !state.currentFingerprint) return false;
         if (dismissedFingerprints.has(state.currentFingerprint)) return false;
 
+        const parts = getMatchingGhostParts(editor, state.currentSuggestion);
+        if (!parts || !parts.suffix) return false;
+
         evaluatePane(pane);
         if (
           pane.generating ||
+          pane.blockedByCard ||
           !pane.turn ||
           pane.turn.fingerprint !== state.currentFingerprint ||
           (state.scopeKey && state.scopeKey !== pane.scopeKey)
@@ -1449,28 +1834,35 @@
           return false;
         }
 
-        const fp = state.currentFingerprint;
-        const scopeKey = pane.scopeKey;
-        const assistantTailHash = pane.turn.assistantTailHash;
-        const hasValidScope = Boolean(getBackgroundGeneratingKey(pane));
-        const text = state.currentSuggestion;
-        state.currentSuggestion = '';
-        syncOverlays(panes);
-        const started = insertTextIntoLexical(editor, text, (inserted) => {
+        const prevFp = state.currentFingerprint;
+        const prevSuggestion = state.currentSuggestion;
+        const insertText = partial ? extractNextSuggestionClause(parts.suffix) : parts.suffix;
+        if (!insertText) return false;
+        const isFinalChunk = insertText === parts.suffix;
+
+        if (isFinalChunk) {
+          // Hide overlay immediately during final insertion, but only permanently dismiss once Lexical confirms the edit landed.
+          state.currentSuggestion = '';
+          syncOverlays(panes);
+        }
+        const started = insertTextIntoLexical(editor, insertText, (inserted) => {
           if (disposed) return;
-          if (inserted) {
-            markDismissed(fp, scopeKey, assistantTailHash, hasValidScope);
-          } else if (
-            paneStates.get(editor) === state &&
-            state.currentFingerprint === fp &&
-            !state.currentSuggestion
-          ) {
-            state.currentSuggestion = text;
+          if (isFinalChunk) {
+            if (inserted) {
+              markDismissed(prevFp, pane.scopeKey, pane.turn.assistantTailHash, Boolean(getBackgroundGeneratingKey(pane)));
+            } else if (
+              paneStates.get(editor) === state &&
+              state.currentFingerprint === prevFp &&
+              !state.currentSuggestion &&
+              !dismissedFingerprints.has(prevFp)
+            ) {
+              state.currentSuggestion = prevSuggestion;
+            }
           }
           syncOverlays();
         });
         if (!started) {
-          state.currentSuggestion = text;
+          state.currentSuggestion = prevSuggestion;
           syncOverlays(panes);
         }
         return started;
@@ -1543,6 +1935,7 @@
         const panes = discoverPanes();
         prunePaneStates(panes);
 
+        const remainingCatchUpDelay = Math.max(0, catchUpNotBeforeMs - Date.now());
         for (let i = 0; i < panes.length; i++) {
           const pane = panes[i];
           const state = getOrCreatePaneState(pane);
@@ -1550,7 +1943,7 @@
           reconcilePaneState(pane, state);
           if (pane.generating || !pane.turn) continue;
           if (
-            pane.turn.fingerprint === state.armedFingerprint &&
+            (pane.turn.fingerprint === state.armedFingerprint || (TRIGGER_MODE === 'all' && remainingCatchUpDelay === 0)) &&
             pane.turn.fingerprint !== state.currentFingerprint &&
             !isTurnDismissed(pane, pane.turn)
           ) {
@@ -1559,6 +1952,7 @@
         }
 
         syncOverlays(panes);
+        if (remainingCatchUpDelay > 0) scheduleTick(remainingCatchUpDelay);
       }
 
       function scheduleTick(delayMs = 260) {
@@ -1569,7 +1963,7 @@
         }
         const elapsed = Math.max(0, now - scanFirstScheduledAt);
         const remainingCap = Math.max(0, MAX_TICK_WAIT_MS - elapsed);
-        const effectiveDelay = Math.min(delayMs, remainingCap);
+        const effectiveDelay = delayMs === RAPID_NAV_CATCHUP_DELAY_MS ? delayMs : Math.min(delayMs, remainingCap);
         const targetDueAt = now + effectiveDelay;
         if (scanTimer && scanUrgentDueAt > 0 && scanUrgentDueAt <= targetDueAt) {
           return;
@@ -1587,15 +1981,58 @@
       }
 
       function onKeyDown(e) {
-        if (disposed || e.isComposing || isComposing) return;
+        if (disposed) return;
+        // Codex TBBz IME fast-hide: track provisional keyCode===229 hiding separately from real compositionstart
+        if (e.keyCode === 229) {
+          if (!isComposing && hasAnyRenderableSuggestion()) {
+            hiddenForImeKey229 = true;
+            syncOverlays(undefined, { useCachedVerify: true });
+            cancelImeKey229Raf();
+            const rafFn =
+              typeof requestAnimationFrame === 'function'
+                ? requestAnimationFrame
+                : (cb) => setTimeout(cb, 0);
+            let localRafId = null;
+            localRafId = rafFn(() => {
+              pendingRafs.delete(localRafId);
+              if (imeKey229RafId === localRafId) imeKey229RafId = null;
+              if (disposed) return;
+              // Only restore if real compositionstart did not take over
+              if (hiddenForImeKey229) {
+                hiddenForImeKey229 = false;
+                if (!isComposing) syncOverlays(undefined, { useCachedVerify: true });
+              }
+            });
+            imeKey229RafId = localRafId;
+            pendingRafs.add(localRafId);
+          }
+          return;
+        }
+        if (e.isComposing || isComposing || hiddenForImeKey229) return;
+
+        // Filter non-action keys BEFORE pane discovery / DOM scans so ordinary typing stays O(1).
+        const isAcceptKey =
+          (e.key === 'Tab' || e.key === 'ArrowRight') &&
+          !e.shiftKey &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.altKey;
+        const isPartialAcceptKey =
+          e.key === 'ArrowRight' &&
+          Boolean(e.altKey) &&
+          !e.shiftKey &&
+          !e.ctrlKey &&
+          !e.metaKey;
+        const isDismissKey = e.key === 'Escape';
+        if (!isAcceptKey && !isPartialAcceptKey && !isDismissKey && e.key !== 'Enter') return;
 
         const activeEl = document.activeElement;
         const editor =
           (activeEl && activeEl.closest && activeEl.closest('[data-lexical-editor="true"]')) || null;
         if (!editor) return;
-        if (!isEditorEmpty(editor)) {
+        if (e.key === 'Enter') {
           if (
-            e.key === 'Enter' &&
+            !isEditorEmpty(editor) &&
             !e.shiftKey &&
             !e.ctrlKey &&
             !e.metaKey &&
@@ -1622,9 +2059,13 @@
           return;
         }
 
+        const parts = getMatchingGhostParts(editor, state.currentSuggestion);
+        if (!parts) return;
+
         evaluatePane(pane);
         if (
           pane.generating ||
+          pane.blockedByCard ||
           !pane.turn ||
           pane.turn.fingerprint !== state.currentFingerprint ||
           (state.scopeKey && state.scopeKey !== pane.scopeKey)
@@ -1634,17 +2075,11 @@
           return;
         }
 
-        if (
-          (e.key === 'Tab' || e.key === 'ArrowRight') &&
-          !e.shiftKey &&
-          !e.ctrlKey &&
-          !e.metaKey &&
-          !e.altKey
-        ) {
+        if (isAcceptKey || isPartialAcceptKey) {
           if (hasOpenPopupMenu()) return;
           e.preventDefault();
           e.stopPropagation();
-          acceptSuggestion(editor);
+          acceptSuggestion(editor, { partial: isPartialAcceptKey });
           return;
         }
 
@@ -1661,26 +2096,60 @@
       }
 
       function onCompositionStart() {
+        cancelImeKey229Raf();
+        hiddenForImeKey229 = false;
         isComposing = true;
-        syncOverlays();
+        syncOverlays(undefined, { useCachedVerify: true });
       }
 
       function onCompositionEnd() {
+        cancelImeKey229Raf();
+        hiddenForImeKey229 = false;
         isComposing = false;
+        const rafFn =
+          typeof requestAnimationFrame === 'function'
+            ? requestAnimationFrame
+            : (cb) => setTimeout(cb, 0);
+        let rafId = null;
+        rafId = rafFn(() => {
+          pendingRafs.delete(rafId);
+          if (!disposed && !isComposing && !hiddenForImeKey229) {
+            syncOverlays(undefined, { useCachedVerify: true });
+          }
+        });
+        pendingRafs.add(rafId);
         scheduleTick(60);
       }
 
       function onInput() {
         if (disposed || !hasAnyRenderableSuggestion()) return;
-        syncOverlays();
+        syncOverlays(undefined, { useCachedVerify: true });
+      }
+
+      function onSelectionChange() {
+        if (disposed) return;
+        const editor = document.activeElement?.closest?.('[data-lexical-editor="true"]');
+        if (!editor || !paneStates.get(editor)?.currentSuggestion || isEditorEmpty(editor)) return;
+        syncOverlays(undefined, { useCachedVerify: true });
       }
 
       function onNavigationChange() {
         if (disposed) return;
+        transcriptMutationSeq += 1;
         if (needsFastReconcile()) {
           reconcileAllPanesFast();
         }
-        scheduleTick(80);
+        const nowTs = Date.now();
+        const isRapidBrowse = TRIGGER_MODE === 'all' && lastNavAt > 0 && nowTs - lastNavAt < RAPID_NAV_WINDOW_MS;
+        lastNavAt = nowTs;
+        if (isRapidBrowse) {
+          catchUpNotBeforeMs = Math.max(catchUpNotBeforeMs, nowTs + RAPID_NAV_CATCHUP_DELAY_MS);
+          cancelScheduledTick();
+          scheduleTick(RAPID_NAV_CATCHUP_DELAY_MS);
+        } else {
+          catchUpNotBeforeMs = 0;
+          scheduleTick(80);
+        }
       }
 
       function onFocusIn() {
@@ -1741,6 +2210,8 @@
           if (isOwnOverlayRecord(r)) continue;
           if (r.type === 'attributes') {
             const attr = r.attributeName || '';
+            if (['disabled', 'aria-disabled', 'data-resolved', 'data-settled'].includes(attr) &&
+                !r.target?.closest?.(BLOCKING_CARD_SELECTOR) && !r.target?.querySelector?.(BLOCKING_CARD_SELECTOR)) continue;
             if (CANCEL_OBSERVED_ATTRS.has(attr)) {
               const wasCancel = isCancelAttrValue(attr, r.oldValue);
               const targetEl = r.target && r.target.nodeType === 1 ? r.target : null;
@@ -1749,7 +2220,14 @@
               const matchesCancelEl = Boolean(
                 targetEl && targetEl.matches && targetEl.matches(CANCEL_BTN_SELECTOR)
               );
-              if (!wasCancel && !isCancelAttrNow && !matchesCancelEl) continue;
+              if (!wasCancel && !isCancelAttrNow && !matchesCancelEl) {
+                if (attr === 'data-testid' && (targetEl?.matches?.(BLOCKING_CARD_SELECTOR) ||
+                    BLOCKING_CARD_SELECTOR.includes(`[data-testid="${r.oldValue}"]`))) {
+                  result.hasRelevant = true;
+                  result.hasNonEditor = true;
+                }
+                continue;
+              }
               const matchesVisibleCancel = Boolean(matchesCancelEl && !isElementHidden(targetEl));
               if (!wasCancel && matchesVisibleCancel) {
                 result.cancelAdded = true;
@@ -1805,6 +2283,7 @@
               if (disposed) return;
               const info = inspectMutationBatch(records);
               if (!info.hasRelevant) return;
+              if (info.hasNonEditor) transcriptMutationSeq += 1;
               if (info.cancelAdded) {
                 tick();
                 if (info.cancelRemoved) {
@@ -1830,7 +2309,7 @@
             'hidden',
             'data-testid',
             'data-tooltip-id',
-            'aria-label'
+            'aria-label', 'disabled', 'aria-disabled', 'data-resolved', 'data-settled'
           ]
         });
       }
@@ -1868,15 +2347,22 @@
         }
       }
 
+      function onResize() {
+        if (disposed || !hasVisibleOverlay()) return;
+        syncOverlays(undefined, { useCachedVerify: true });
+      }
+
       document.addEventListener('keydown', onKeyDown, true);
       document.addEventListener('compositionstart', onCompositionStart, true);
       document.addEventListener('compositionend', onCompositionEnd, true);
       document.addEventListener('input', onInput, true);
       document.addEventListener('focusin', onFocusIn, true);
+      document.addEventListener('selectionchange', onSelectionChange, true);
       if (typeof window.addEventListener === 'function') {
         window.addEventListener('ag-route-change', onNavigationChange);
         window.addEventListener('popstate', onNavigationChange);
         window.addEventListener('hashchange', onNavigationChange);
+        window.addEventListener('resize', onResize);
       }
 
       scheduleTick(400);
@@ -1885,6 +2371,7 @@
         disposed = true;
         cancelScheduledTick();
         cancelScheduledFastReconcile();
+        cancelImeKey229Raf();
         for (const rafId of pendingRafs) {
           try {
             if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
@@ -1899,12 +2386,15 @@
         document.removeEventListener('compositionend', onCompositionEnd, true);
         document.removeEventListener('input', onInput, true);
         document.removeEventListener('focusin', onFocusIn, true);
+        document.removeEventListener('selectionchange', onSelectionChange, true);
         if (typeof window.removeEventListener === 'function') {
           window.removeEventListener('ag-route-change', onNavigationChange);
           window.removeEventListener('popstate', onNavigationChange);
           window.removeEventListener('hashchange', onNavigationChange);
+          window.removeEventListener('resize', onResize);
         }
-        for (const st of paneStates.values()) {
+        for (const [ed, st] of paneStates.entries()) {
+          restoreEditorMinHeight(ed, st);
           clearInflightState(st);
           clearRetryState(st);
         }
@@ -1913,7 +2403,9 @@
         paneStates.clear();
         backgroundGenerating.clear();
         for (const ov of createdOverlays) {
-          if (ov.parentElement) ov.parentElement.removeAttribute(HAS_SUGGESTION_ATTR);
+          if (ov.parentElement) {
+            ov.parentElement.removeAttribute(HAS_SUGGESTION_ATTR);
+          }
           ov.remove();
         }
         createdOverlays.clear();
