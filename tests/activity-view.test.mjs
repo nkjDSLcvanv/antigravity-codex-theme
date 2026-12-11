@@ -888,6 +888,396 @@ test('Right-clicking Activity View cards delegates to native conversation contex
   h.cleanup();
 });
 
+function createSidebarRevealFixture(t) {
+  const cidMounted = '77777777-7777-7777-7777-777777777777';
+  const cid = '88888888-8888-8888-8888-888888888888';
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: Date.now() });
+  const h = createActivityViewHarness({
+    indexes: { topLevel: { [cid]: true } },
+    summaries: {
+      [cid]: {
+        summary: 'Older Conversation',
+        status: 1,
+        lastModifiedTime: { seconds: String(Math.floor(Date.now() / 1000) - 120), nanos: 0 },
+        annotations: {}
+      }
+    }
+  });
+  const { sandbox, document, listEl, activeRafs } = h;
+  Object.assign(sandbox, { Date, setInterval, clearInterval, setTimeout, clearTimeout });
+
+  const overlays = new Set();
+  const querySelector = document.querySelector;
+  document.querySelector = (sel) => {
+    const selectors = sel.split(', ');
+    const menu = h.getOptionsMenu();
+    if (selectors.includes('[role="menu"]') && menu?.getAttribute('role') === 'menu') return menu;
+    if (selectors.some((part) => overlays.has(part))) return {};
+    return querySelector(sel);
+  };
+
+  const nativeRow = h.addNativeRow(cidMounted);
+  const mountedRows = [];
+  sandbox.__ag_set_activity_view_open(true);
+  const panel = h.getPanel();
+  h.autoFlushRaf = false;
+
+  const provider = listEl.__reactFiber$test;
+  listEl.scrollTop = 173;
+  function commit(props, hookState) {
+    // React supplies fresh list props and hook state after a sidebar toggle.
+    listEl.__reactFiber$test = {
+      return: {
+        memoizedProps: props,
+        memoizedState: { next: { memoizedState: hookState } },
+        return: provider
+      }
+    };
+  }
+  function mount(id = cid) {
+    const row = h.addNativeRow(id);
+    mountedRows.push(row);
+    return row;
+  }
+  function click(id = cid, label = 'Outside of Project') {
+    const card = h.makeEl('div');
+    card.setAttribute('data-cascade-id', id);
+    card.querySelector = (sel) => (sel === '.ag-av-workspace' ? { textContent: label } : null);
+    const actions = [];
+    panel.dispatch('contextmenu', {
+      target: { closest: (sel) => (sel === '.ag-av-card[data-cascade-id]' ? card : null) },
+      clientX: 127, clientY: 319, screenX: 721, screenY: 913,
+      preventDefault() { actions.push('prevent'); },
+      stopPropagation() { actions.push('stop'); }
+    });
+    assert.deepEqual(actions, ['prevent', 'stop']);
+    return card;
+  }
+  function frame(count = 1) {
+    for (let i = 0; i < count; i++) {
+      for (const [id, fn] of [...activeRafs]) {
+        if (activeRafs.delete(id)) fn();
+      }
+    }
+  }
+  function tick(ms) {
+    // Give the restore interval each 250 ms clock reading across longer waits.
+    for (let elapsed = 0; elapsed < ms; elapsed += 250) t.mock.timers.tick(250);
+  }
+  const cleanup = () => {
+    h.cleanup();
+    sandbox.__ag_cleanup_fns.length = 0;
+  };
+  t.after(cleanup);
+  return {
+    sandbox, panel, listEl, activeRafs, nativeRow, cidMounted, cid, overlays,
+    storeState: h.storeState, observers: h.observers, docAttrs: h.docAttrs,
+    makeEl: h.makeEl, getOptionsMenu: h.getOptionsMenu,
+    commit, mount, click, frame, tick, cleanup,
+    get events() {
+      return mountedRows.flatMap((row) => row.dispatchedEvents);
+    }
+  };
+}
+
+test('Virtualized row forwards native contextmenu at the original pointer and restores scroll after dismissal', t => {
+  const f = createSidebarRevealFixture(t);
+  const items = Array.from({ length: 41 }, (_, i) => ({ type: 'row', cascadeId: i === 40 ? f.cid : String(i) }));
+  // Exercise the activity popover first. Its hidden DOM must not prolong a native menu.
+  f.click();
+  assert.equal(f.getOptionsMenu().hidden, false);
+  const scrollCalls = [];
+  f.commit({ items }, { current: {
+    getVirtualItems: () => [],
+    scrollToIndex(index, { align }) {
+      scrollCalls.push([index, align]);
+      f.listEl.scrollTop = 1450;
+    }
+  } });
+  const currentList = f.listEl.__reactFiber$test.return;
+  const currentRoot = { stateNode: {} };
+  currentRoot.stateNode.current = currentRoot;
+  currentList.return = currentRoot;
+  f.listEl.__reactFiber$test.return = {
+    memoizedProps: { items: [] }, alternate: currentList,
+    return: { alternate: currentRoot, stateNode: currentRoot.stateNode }
+  };
+  f.click();
+  assert.deepEqual(scrollCalls, [[40, 'center']]);
+  assert.equal(f.listEl.scrollTop, 1450);
+  f.frame(3);
+  assert.equal(f.events.length, 0);
+  f.mount();
+  f.overlays.add('[role="menu"]');
+  f.frame();
+  assert.equal(f.events.length, 1);
+  const [ev] = f.events;
+  assert.ok(ev instanceof f.sandbox.MouseEvent);
+  assert.deepEqual([ev.type, ev.button, ev.bubbles, ev.clientX, ev.clientY, ev.screenX, ev.screenY],
+    ['contextmenu', 2, true, 127, 319, 721, 913]);
+  f.tick(1500);
+  assert.equal(f.listEl.scrollTop, 1450);
+  f.overlays.clear();
+  f.tick(500);
+  assert.equal(f.listEl.scrollTop, 1450);
+  f.tick(250);
+  assert.equal(f.listEl.scrollTop, 173);
+});
+
+test('Workspace URI reveals a collapsed, paginated project and holds it open through a menu, dialog, and inline Rename', t => {
+  const f = createSidebarRevealFixture(t);
+  const gid = 'self-media';
+  const summary = f.storeState.trajectorySummaries.summaries[f.cid];
+  summary.workspaces = [{ workspaceFolderAbsoluteUri: 'file:///Projects/self%20media/' }];
+  f.storeState.sidebarProjects.projects = [{ id: gid, name: 'Media', folderUris: ['file:///Projects/self media'] }];
+  let collapsed = true;
+  let paged = true;
+  let row;
+  const calls = [];
+  function commit() {
+    const items = [{ type: 'header', id: 'header-' + gid, isCollapsed: collapsed }];
+    if (!collapsed) items.push(paged ? { type: 'show-more', groupId: gid } : { type: 'row', cascadeId: f.cid });
+    items.unshift({ type: 'show-more', groupId: 'another-project' });
+    f.commit({
+      items,
+      onToggleCollapseSection(key) { calls.push(['header', key]); collapsed = !collapsed; commit(); },
+      onTogglePagination(key) { calls.push(['page', key]); paged = !paged; commit(); }
+    }, [{
+      getVirtualItems: () => [],
+      scrollToIndex(i, { align }) { calls.push(['scroll', i, align]); f.listEl.scrollTop = 900; row = f.mount(); }
+    }]);
+  }
+  commit();
+  const card = f.click();
+  f.frame(5);
+  const reveal = [['header', gid], ['page', gid], ['scroll', 2, 'center']];
+  assert.deepEqual(calls, reveal);
+  assert.equal(f.events.length, 1);
+  for (const overlay of ['[role="menu"]', '[role="dialog"]']) {
+    f.overlays.clear();
+    f.overlays.add(overlay);
+    f.tick(21000);
+    assert.deepEqual(calls, reveal);
+  }
+  f.overlays.clear();
+  const title = f.makeEl('span');
+  card.appendChild(title);
+  card.querySelector = sel => sel === '.ag-av-title' ? title : null;
+  f.panel.querySelectorAll = () => [card];
+  const observer = f.observers.find(o => o.target === row);
+  const input = f.makeEl('input');
+  row.renameInput = input;
+  observer.cb();
+  assert.equal(card.getAttribute('data-renaming'), 'true');
+  f.frame();
+  f.tick(2000);
+  assert.deepEqual(calls, reveal);
+  assert.equal(f.listEl.scrollTop, 900);
+  row.renameInput = null;
+  observer.cb();
+  f.tick(500);
+  assert.deepEqual(calls, reveal);
+  f.tick(250);
+  assert.deepEqual(calls, [...reveal, ['page', gid], ['header', gid]]);
+  assert.ok(collapsed && paged);
+  assert.equal(f.listEl.scrollTop, 173);
+});
+
+for (const [key, id] of [
+  ['standalone', 'section-standalone'], ['main-section-header', 'main-section-header'], ['pinned', 'section-pinned']
+]) {
+  test('Reveals and restores the matching collapsed native section ' + key, t => {
+    const f = createSidebarRevealFixture(t);
+    const summary = f.storeState.trajectorySummaries.summaries[f.cid];
+    if (key === 'pinned') summary.annotations.pinned = true;
+    if (key === 'main-section-header') summary.annotations.projectId = 'self-media';
+    let collapsed = true;
+    const toggles = [];
+    function commit() {
+      const items = [
+        { type: 'section-header', id, collapseId: key, isCollapsed: collapsed },
+        { type: 'section-header', collapseId: key === 'standalone' ? 'pinned' : 'standalone', isCollapsed: true }
+      ];
+      if (!collapsed) items.push({ type: 'row', cascadeId: f.cid });
+      f.commit({ items, onToggleSectionHeader(k) { toggles.push(k); collapsed = !collapsed; commit(); } });
+    }
+    commit();
+    f.click();
+    assert.deepEqual(toggles, [key]);
+    f.frame(2);
+    assert.equal(f.listEl.scrollTop, 0, 'estimate scroll position without a virtualizer');
+    f.mount();
+    f.frame();
+    assert.equal(f.events.length, 1);
+    f.tick(1000);
+    assert.deepEqual(toggles, [key, key]);
+    assert.equal(f.listEl.scrollTop, 173);
+  });
+}
+
+test('Rapid clicks supersede an uncommitted reveal, share its original scroll, and re-arm restore on a mounted row', t => {
+  const f = createSidebarRevealFixture(t);
+  const second = '99999999-9999-9999-9999-999999999999';
+  let toggles = 0;
+  function commit(collapsed) {
+    const items = [{ type: 'section-header', collapseId: 'standalone', isCollapsed: collapsed }];
+    if (!collapsed) items.push({ type: 'row', cascadeId: second });
+    f.commit({ items, onToggleSectionHeader() { toggles++; } });
+  }
+  commit(true);
+  f.click();
+  f.listEl.scrollTop = 400;
+  f.click(second);
+  assert.equal(toggles, 1, 'both clicks precede the React commit');
+  commit(false);
+  const firstRow = f.mount(f.cid);
+  f.frame(2);
+  const secondRow = f.mount(second);
+  f.frame();
+  assert.equal(f.events.length, 1);
+  assert.equal(firstRow.dispatchedEvents.length, 0);
+  assert.equal(secondRow.dispatchedEvents.length, 1);
+  assert.ok(f.observers.some(o => o.target === secondRow));
+  f.tick(750);
+  f.click(f.cidMounted);
+  assert.equal(f.nativeRow.dispatchedEvents.length, 1, 'mounted fast path is synchronous');
+  f.tick(500);
+  assert.equal(toggles, 1, 'mounted click restarted the grace period');
+  f.tick(500);
+  assert.equal(toggles, 2);
+  assert.equal(f.listEl.scrollTop, 173);
+});
+
+test('An unfindable row immediately restores temporary pagination and opens the fallback menu', t => {
+  const f = createSidebarRevealFixture(t);
+  const toggles = [];
+  function commit(paged) {
+    f.commit({
+      items: paged ? [{ type: 'show-more', groupId: 'unknown' }] : [],
+      onTogglePagination(gid) { toggles.push(gid); f.listEl.scrollTop = 20; commit(!paged); }
+    });
+  }
+  commit(true);
+  f.click();
+  f.frame(2);
+  assert.deepEqual(toggles, ['unknown', 'unknown']);
+  assert.equal(f.events.length, 0);
+  const fallback = f.getOptionsMenu();
+  assert.equal(fallback.hidden, false);
+  assert.match(fallback.innerHTML, /Copy Conversation ID/);
+  assert.equal(f.listEl.scrollTop, 173);
+});
+
+for (const action of ['four-frame timeout', 'close', 'teardown']) {
+  test('Pending row mount releases scroll and frame callbacks on ' + action, t => {
+    const f = createSidebarRevealFixture(t);
+    const items = Array.from({ length: 41 }, (_, i) => ({ type: 'row', cascadeId: i === 40 ? f.cid : String(i) }));
+    f.commit({ items }, { getVirtualItems: () => [], scrollToIndex() {} });
+    f.click();
+    assert.equal(f.listEl.scrollTop, 40 * 36 - 200);
+    f.frame(3);
+    assert.ok(f.activeRafs.size > 0);
+    if (action === 'teardown') f.cleanup();
+    else if (action === 'close') f.sandbox.__ag_set_activity_view_open(false);
+    else {
+      f.frame();
+      assert.match(f.getOptionsMenu().innerHTML, /Copy Conversation ID/);
+    }
+    assert.equal(f.activeRafs.size, 0);
+    assert.equal(f.listEl.scrollTop, 173);
+    assert.equal(f.events.length, 0);
+  });
+}
+
+test('Native Rename keeps the revealed row while Activity View is temporarily closed', t => {
+  const f = createSidebarRevealFixture(t);
+  f.commit({ items: [{ type: 'row', cascadeId: f.cid }], onTogglePagination() {} });
+  f.click();
+  const row = f.mount();
+  f.frame();
+  const observer = f.observers.find(o => o.target === row);
+  const input = f.makeEl('input');
+  row.renameInput = input;
+  observer.cb();
+  assert.equal(f.docAttrs.has('data-ag-activity-open'), false);
+  f.tick(2000);
+  assert.equal(f.listEl.scrollTop, 0);
+  row.renameInput = null;
+  observer.cb();
+  assert.equal(f.docAttrs.get('data-ag-activity-open'), 'true');
+  f.tick(750);
+  assert.equal(f.listEl.scrollTop, 173);
+});
+
+test('A persistent native overlay releases the revealed sidebar at the two-minute deadline', t => {
+  const f = createSidebarRevealFixture(t);
+  f.commit({ items: [{ type: 'row', cascadeId: f.cid }], onTogglePagination() {} });
+  f.click();
+  f.mount();
+  f.frame();
+  f.overlays.add('[data-child-overlay-open]');
+  f.tick(119750);
+  assert.equal(f.listEl.scrollTop, 0);
+  f.tick(250);
+  assert.equal(f.listEl.scrollTop, 173);
+});
+
+test('macOS Electron native OS context menu session (endMenuSession child fiber) holds revealed row open until closed', t => {
+  const f = createSidebarRevealFixture(t);
+  f.storeState.trajectorySummaries.summaries[f.cid].annotations.projectId = 'proj-native';
+  let collapsed = true;
+  const sessionChild = { memoizedProps: { endMenuSession() {}, resolveOpenItems() {} }, sibling: null };
+  const fgFiber = { memoizedProps: { items: () => [] }, child: { memoizedProps: {}, sibling: sessionChild }, return: null };
+  const sync = () => {
+    f.commit(
+      {
+        items: collapsed
+          ? [{ type: 'header', id: 'header-proj-native', label: 'self-media', isCollapsed: true }]
+          : [
+              { type: 'header', id: 'header-proj-native', label: 'self-media', isCollapsed: false },
+              { type: 'row', cascadeId: f.cid }
+            ],
+        onToggleCollapseSection(key) {
+          if (key === 'proj-native') {
+            collapsed = !collapsed;
+            sync();
+          }
+        }
+      },
+      [
+        {
+          getVirtualItems: () => [],
+          scrollToIndex() {
+            f.listEl.scrollTop = 420;
+            const row = f.mount();
+            // Electron exposes the menu session as a child fiber of the context menu wrapper.
+            row.__reactFiber$native = { memoizedProps: {}, return: fgFiber };
+          }
+        }
+      ]
+    );
+  };
+  sync();
+  f.click();
+  assert.equal(collapsed, false);
+  f.frame(3);
+  assert.equal(f.events.length, 1);
+
+  // The OS menu stays open for five seconds without a DOM menu.
+  f.tick(5000);
+  assert.equal(collapsed, false);
+  assert.equal(f.listEl.scrollTop, 420);
+
+  // Dismiss the OS menu by unmounting its session child.
+  fgFiber.child.sibling = null;
+  f.tick(500);
+  assert.equal(collapsed, false);
+  f.tick(500);
+  assert.equal(collapsed, true);
+  assert.equal(f.listEl.scrollTop, 173);
+});
+
+
 test('PR #20 review fixes: Redux slice O(1) skip & closed fast scan, sqliteAvailable=false stop-loop, pending timer/rAF cleanup & safe cid navigation', () => {
   // A. activity-previews returns sqliteAvailable: false when DatabaseSync is unavailable (Node < 22.13)
   const noSqliteReader = createActivityPreviewReader({ getDatabaseSync: () => null });

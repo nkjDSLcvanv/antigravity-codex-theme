@@ -558,6 +558,12 @@
       const pendingPreviewReqs = new Map();
       const prevServerUnread = new Map();
       let renameWatchCleanup = null;
+      let isNativeRenameInProgress = false;
+      let revealedContextCid = '';
+      let revealSeq = 0;
+      let revealRestoreState = null;
+      let revealRestoreTimer = null;
+      const revealFrames = new Set();
 
       let cachedStore = null;
       let storeUnsub = null;
@@ -1231,6 +1237,7 @@
           const wasInterrupted = !fromFinish && inRenameMode;
           const hadPending = pendingRenderAfterRename;
           inRenameMode = false;
+          isNativeRenameInProgress = false;
           activeInlineRename = false;
           pendingRenderAfterRename = false;
           if (idleExpireTimer) {
@@ -1478,6 +1485,7 @@
           const inp = nativeRow.querySelector ? nativeRow.querySelector('input') : null;
           if (inp && !inRenameMode) {
             inRenameMode = true;
+            isNativeRenameInProgress = true;
             if (idleExpireTimer) {
               clearTimeout(idleExpireTimer);
               idleExpireTimer = null;
@@ -1552,10 +1560,16 @@
         } catch {
           return;
         }
-        // Expire observer if user dismissed context menu without clicking Rename
-        idleExpireTimer = setTimeout(() => {
-          if (!inRenameMode) stop();
-        }, 20000);
+        // A revealed row can still enter Rename after the menu has been open for 20s.
+        const expireIdleWatch = () => {
+          if (inRenameMode) return;
+          if (revealRestoreState && isNativeContextInteractionBusy()) {
+            idleExpireTimer = setTimeout(expireIdleWatch, 20000);
+          } else {
+            stop();
+          }
+        };
+        idleExpireTimer = setTimeout(expireIdleWatch, 20000);
         renameWatchCleanup = stop;
       }
 
@@ -1580,6 +1594,186 @@
           } catch {}
         }
         return null;
+      }
+
+      function findSidebarVirtualizer(fiber) {
+        let hook = fiber.memoizedState;
+        for (let i = 0; hook && i < 80; i++, hook = hook.next) {
+          const state = hook.memoizedState;
+          for (const candidate of [state, state?.current, Array.isArray(state) && state[0]]) {
+            if (typeof candidate?.scrollToIndex === 'function' && typeof candidate.getVirtualItems === 'function') {
+              return candidate;
+            }
+          }
+        }
+        return null;
+      }
+
+      function findNativeSidebarListFiber() {
+        const listEl = document.querySelector('[data-testid="conversation-list-sidebar"]');
+        if (!listEl) return null;
+        const key = Object.keys(listEl).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+        let fiber = listEl[key];
+        for (let i = 0; fiber && i <= 35; i++, fiber = fiber.return) {
+          if (!Array.isArray(fiber.memoizedProps?.items)) continue;
+          // React can leave the host node pointing at the previous commit.
+          let current = fiber;
+          if (fiber.alternate) {
+            let root = fiber;
+            while (root.return) root = root.return;
+            if (root.alternate && root.stateNode?.current === root.alternate) current = fiber.alternate;
+          }
+          const props = current.memoizedProps;
+          if (!Array.isArray(props?.items)) continue;
+          const virtualizer = findSidebarVirtualizer(current);
+          if (virtualizer || typeof props.onToggleCollapseSection === 'function' ||
+              typeof props.onToggleSectionHeader === 'function' || typeof props.onTogglePagination === 'function') {
+            return { listEl, fiber: current, props, virtualizer };
+          }
+        }
+        return null;
+      }
+
+      function normalizeSidebarUri(uri) {
+        if (typeof uri !== 'string') return '';
+        let normalized = uri.trim();
+        try { normalized = decodeURIComponent(normalized); } catch {}
+        return normalized.replace(/\/+$/, '');
+      }
+
+      function resolveConversationProjectHints(cid, card) {
+        let st;
+        try { st = cachedStore?.getState(); } catch {}
+        const summaries = st?.trajectorySummaries;
+        const summary = summaries?.summaries?.[cid];
+        const isPinned = Boolean(summaries?.indexes?.pinned?.[cid] || summary?.annotations?.pinned);
+        let projectId = [summary?.trajectoryMetadata?.projectId, summary?.projectId, summary?.annotations?.projectId]
+          .map(id => typeof id === 'string' ? id.trim() : '')
+          .find(id => id && id !== 'outside-of-project');
+        const projects = Array.isArray(st?.sidebarProjects?.projects) ? [...st.sidebarProjects.projects] : [];
+        try {
+          const entries = cachedPms?.projectsStateProvider?.getState();
+          if (Array.isArray(entries)) {
+            for (const entry of entries) {
+              if (entry?.project) projects.push({ ...entry.project, folderUris: entry.project.folderUris ?? entry.folderUris });
+            }
+          }
+        } catch {}
+        if (!projectId && Array.isArray(summary?.workspaces)) {
+          const uris = new Set(summary.workspaces.flatMap(ws => [ws?.workspaceFolderAbsoluteUri, ws?.gitRootAbsoluteUri])
+            .map(normalizeSidebarUri).filter(Boolean));
+          projectId = projects.find(p => p?.id && p.id !== 'outside-of-project' && Array.isArray(p.folderUris) &&
+            p.folderUris.some(uri => uris.has(normalizeSidebarUri(uri))))?.id;
+        }
+        const projectName = projects.find(p => p?.id && p.id === projectId && p.name)?.name || '';
+        const label = card.querySelector?.('.ag-av-workspace')?.textContent?.trim();
+        const workspaceLabel = label && !['Outside of Project', '项目外'].includes(label) ? label : projectName;
+        return { isPinned, projectId, projectName, workspaceLabel, isStandalone: !projectId };
+      }
+
+      function ensureRevealRestoreState(listEl) {
+        if (!revealRestoreState) {
+          revealRestoreState = {
+            savedScrollTop: Number(listEl?.scrollTop) || 0,
+            expandedSections: new Set(),
+            expandedHeaders: new Set(),
+            expandedPaginations: new Set()
+          };
+        }
+        return revealRestoreState;
+      }
+
+      function clearRevealRestoreTimer() {
+        if (revealRestoreTimer !== null) clearInterval(revealRestoreTimer);
+        revealRestoreTimer = null;
+      }
+
+      function restoreRevealedNativeSidebar() {
+        clearRevealRestoreTimer();
+        revealedContextCid = '';
+        const st = revealRestoreState;
+        revealRestoreState = null;
+        if (!st) return;
+        const info = findNativeSidebarListFiber();
+        if (info) {
+          const { props } = info;
+          const items = props.items;
+          const toggleBack = (toggle, key) => {
+            // A failed native action must not prevent the remaining cleanup.
+            if (typeof toggle === 'function') {
+              try { toggle(key); } catch {}
+            }
+          };
+          for (const gid of st.expandedPaginations) {
+            if (!items.some(it => it?.type === 'show-more' && it.groupId === gid)) toggleBack(props.onTogglePagination, gid);
+          }
+          for (const key of st.expandedHeaders) {
+            const hdr = items.find(it => it?.type === 'header' && (it.id === 'header-' + key || it.id === key));
+            if (hdr && !hdr.isCollapsed) toggleBack(props.onToggleCollapseSection, key);
+          }
+          for (const key of st.expandedSections) {
+            const sec = items.find(it => it?.type === 'section-header' &&
+              (it.collapseId === key || it.sectionId === key || it.id === key));
+            if (sec && !sec.isCollapsed) toggleBack(props.onToggleSectionHeader, key);
+          }
+        }
+        const listEl = info?.listEl || document.querySelector('[data-testid="conversation-list-sidebar"]');
+        if (listEl) listEl.scrollTop = st.savedScrollTop;
+      }
+
+      function isElectronNativeMenuOpenForRow(cid) {
+        if (!cid) return false;
+        const row = findNativeConversationRow(cid);
+        if (!row) return false;
+        try {
+          const fk = Object.keys(row).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+          let cur = fk ? row[fk] : null;
+          for (let i = 0; cur && i < 10; i++, cur = cur.return) {
+            let current = cur;
+            if (cur.alternate) {
+              let root = cur;
+              while (root.return) root = root.return;
+              if (root.alternate && root.stateNode?.current === root.alternate) current = cur.alternate;
+            }
+            if (current.memoizedProps && 'items' in current.memoizedProps) {
+              let ch = current.child;
+              while (ch) {
+                if (ch.memoizedProps && (typeof ch.memoizedProps.endMenuSession === 'function' ||
+                    typeof ch.memoizedProps.resolveOpenItems === 'function')) {
+                  return true;
+                }
+                ch = ch.sibling;
+              }
+              break;
+            }
+          }
+        } catch {}
+        return false;
+      }
+
+      function isNativeContextInteractionBusy() {
+        return Boolean(activeInlineRename || isNativeRenameInProgress ||
+          isElectronNativeMenuOpenForRow(revealedContextCid) ||
+          document.querySelector('[role="menu"], [data-child-overlay-open], [role="dialog"], [role="alertdialog"]'));
+      }
+
+      function armRevealRestore() {
+        if (!revealRestoreState) return;
+        clearRevealRestoreTimer();
+        const now = Date.now();
+        const minRestoreAt = now + 500;
+        const deadlineAt = now + 120000;
+        let idleSince = 0;
+        revealRestoreTimer = setInterval(() => {
+          const time = Date.now();
+          if (disposed) clearRevealRestoreTimer();
+          else if (time >= deadlineAt) restoreRevealedNativeSidebar();
+          else if (isNativeContextInteractionBusy()) idleSince = 0;
+          else if (time >= minRestoreAt) {
+            if (!idleSince) idleSince = time;
+            else if (time - idleSince >= 450) restoreRevealedNativeSidebar();
+          }
+        }, 250);
       }
 
       function openFallbackCardContextMenu(card, ev) {
@@ -1628,6 +1822,7 @@
           '"><span>' +
           escHtml(isZhUi() ? '复制对话 ID' : 'Copy Conversation ID') +
           '</span></button>';
+        menu.setAttribute('role', 'menu');
         menu.hidden = false;
         try {
           const mRect = menu.getBoundingClientRect();
@@ -1640,38 +1835,150 @@
         } catch {}
       }
 
+      function dispatchCardContextMenu(nativeRow, cid, evMeta) {
+        try {
+          const Ctor = typeof MouseEvent === 'function' ? MouseEvent : Event;
+          watchNativeRenameForRow(nativeRow, cid);
+          revealedContextCid = cid;
+          nativeRow.dispatchEvent(new Ctor('contextmenu', {
+            ...evMeta, bubbles: true, cancelable: true, button: 2, buttons: 2, view: window
+          }));
+          armRevealRestore();
+          return true;
+        } catch {
+          clearRenameWatch();
+          return false;
+        }
+      }
+
+      function cancelRevealFrames() {
+        for (const id of revealFrames) {
+          try {
+            if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id);
+            else clearTimeout(id);
+          } catch {}
+        }
+        revealFrames.clear();
+      }
+
+      function afterFrames(count, token, callback) {
+        let id;
+        let fired = false;
+        const run = () => {
+          fired = true;
+          revealFrames.delete(id);
+          if (disposed || token !== revealSeq || !isOpen) return;
+          if (count > 1) afterFrames(count - 1, token, callback);
+          else callback();
+        };
+        id = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(run) : setTimeout(run, 16);
+        if (!fired) revealFrames.add(id);
+      }
+
+      function revealAndForwardCardContextMenu(card, cid, evMeta, token) {
+        const hints = resolveConversationProjectHints(cid, card);
+        const triedSections = new Set();
+        const triedHeaders = new Set();
+        const triedPaginations = new Set();
+        let steps = 0;
+
+        const fallback = () => {
+          openFallbackCardContextMenu(card, evMeta);
+          restoreRevealedNativeSidebar();
+        };
+        const forwardIfMounted = () => {
+          const row = findNativeConversationRow(cid);
+          if (!row) return false;
+          if (!dispatchCardContextMenu(row, cid, evMeta)) fallback();
+          return true;
+        };
+        const waitForMount = (remaining) => afterFrames(1, token, () => {
+          if (forwardIfMounted()) return;
+          if (remaining > 1) waitForMount(remaining - 1);
+          else fallback();
+        });
+        const step = () => {
+          if (disposed || token !== revealSeq || !isOpen || forwardIfMounted()) return;
+          const info = findNativeSidebarListFiber();
+          if (!info || ++steps > 8) return fallback();
+          const { listEl, props, virtualizer } = info;
+          const items = props.items;
+          const rowIdx = items.findIndex(it => it?.type === 'row' && it.cascadeId === cid);
+          if (rowIdx >= 0) {
+            ensureRevealRestoreState(listEl);
+            const before = listEl.scrollTop;
+            try { virtualizer?.scrollToIndex(rowIdx, { align: 'center' }); } catch {}
+            if (listEl.scrollTop === before) listEl.scrollTop = Math.max(0, rowIdx * 36 - 200);
+            // This branch only waits for mounting. It never retries the scroll.
+            return waitForMount(4);
+          }
+
+          // A superseded click may have requested the same toggle before React committed it.
+          const expand = (key, tried, expanded, toggle) => {
+            tried.add(key);
+            const saved = ensureRevealRestoreState(listEl)[expanded];
+            if (!saved.has(key)) {
+              saved.add(key);
+              try { toggle(key); } catch { return fallback(); }
+            }
+            afterFrames(2, token, step);
+          };
+          const sectionKey = it => it.collapseId || it.sectionId || it.id;
+          const sections = items.filter(it => it?.type === 'section-header' && it.isCollapsed &&
+            sectionKey(it) && !triedSections.has(sectionKey(it)));
+          const section = (hints.isPinned && sections.find(it => sectionKey(it) === 'pinned' || it.id === 'section-pinned')) ||
+            (hints.isStandalone
+              ? sections.find(it => sectionKey(it) === 'standalone' || it.id === 'section-standalone')
+              : sections.find(it => sectionKey(it) === 'main-section-header' || it.id === 'main-section-header'));
+          if (section && typeof props.onToggleSectionHeader === 'function') {
+            return expand(sectionKey(section), triedSections, 'expandedSections', props.onToggleSectionHeader);
+          }
+
+          const headerKey = it => String(it.id || '').replace(/^header-/, '');
+          const headers = items.filter(it => it?.type === 'header' && it.isCollapsed && headerKey(it) &&
+            !triedHeaders.has(headerKey(it)));
+          const header = headers.find(it => headerKey(it) === hints.projectId) ||
+            (hints.workspaceLabel && headers.find(it => String(it.label || '').trim().toLowerCase() === hints.workspaceLabel.toLowerCase()));
+          if (header && typeof props.onToggleCollapseSection === 'function') {
+            return expand(headerKey(header), triedHeaders, 'expandedHeaders', props.onToggleCollapseSection);
+          }
+
+          const more = items.filter(it => it?.type === 'show-more' && it.groupId && !triedPaginations.has(it.groupId));
+          const page = more.find(it => it.groupId === hints.projectId) ||
+            (hints.isStandalone && more.find(it => ['standalone', 'outside-of-project'].includes(it.groupId))) ||
+            more.find(it => revealRestoreState?.expandedHeaders.has(it.groupId)) || more[0];
+          if (page && typeof props.onTogglePagination === 'function') {
+            return expand(page.groupId, triedPaginations, 'expandedPaginations', props.onTogglePagination);
+          }
+          fallback();
+        };
+        step();
+      }
+
       function forwardCardContextMenu(card, ev) {
         if (disposed || !card) return false;
         const cid = card.getAttribute('data-cascade-id');
         if (!cid) return false;
-        closeOptionsMenu();
-        hideTooltip();
-        const nativeRow = findNativeConversationRow(cid);
-        if (nativeRow && typeof nativeRow.dispatchEvent === 'function') {
-          ev.preventDefault();
-          ev.stopPropagation();
-          watchNativeRenameForRow(nativeRow, cid);
-          try {
-            const Ctor = typeof MouseEvent === 'function' ? MouseEvent : Event;
-            const forwarded = new Ctor('contextmenu', {
-              bubbles: true,
-              cancelable: true,
-              clientX: Number(ev.clientX || 0),
-              clientY: Number(ev.clientY || 0),
-              screenX: Number(ev.screenX || 0),
-              screenY: Number(ev.screenY || 0),
-              button: 2,
-              buttons: 2,
-              view: typeof window !== 'undefined' ? window : undefined
-            });
-            nativeRow.dispatchEvent(forwarded);
-            return true;
-          } catch {}
-        }
-        // Fallback for older conversations not currently mounted in native sidebar DOM
+        const evMeta = {
+          clientX: Number(ev.clientX || 0), clientY: Number(ev.clientY || 0),
+          screenX: Number(ev.screenX || 0), screenY: Number(ev.screenY || 0)
+        };
         ev.preventDefault();
         ev.stopPropagation();
-        openFallbackCardContextMenu(card, ev);
+        const token = ++revealSeq;
+        cancelRevealFrames();
+        closeOptionsMenu();
+        hideTooltip();
+        const row = findNativeConversationRow(cid);
+        if (row) {
+          if (dispatchCardContextMenu(row, cid, evMeta)) return true;
+        } else if (findNativeSidebarListFiber()) {
+          clearRevealRestoreTimer();
+          revealAndForwardCardContextMenu(card, cid, evMeta, token);
+          return true;
+        }
+        openFallbackCardContextMenu(card, evMeta);
+        restoreRevealedNativeSidebar();
         return false;
       }
 
@@ -1774,7 +2081,10 @@
         optionsOpen = false;
         menuMode = '';
         const menu = document.getElementById('ag-activity-options-menu');
-        if (menu) menu.hidden = true;
+        if (menu) {
+          menu.hidden = true;
+          menu.removeAttribute('role');
+        }
         const btn = document.getElementById('ag-activity-options-btn');
         if (btn) btn.setAttribute('aria-expanded', 'false');
       }
@@ -1784,7 +2094,6 @@
         if (!menu && document.body) {
           menu = document.createElement('div');
           menu.id = 'ag-activity-options-menu';
-          menu.setAttribute('role', 'menu');
           menu.hidden = true;
           menu.addEventListener('click', (ev) => {
             const target = ev.target && ev.target.closest ? ev.target.closest('button[data-av-act]') : null;
@@ -1914,6 +2223,7 @@
         optionsOpen = true;
         menuMode = 'options';
         renderOptionsMenuContent();
+        menu.setAttribute('role', 'menu');
         menu.hidden = false;
         anchorBtn.setAttribute('aria-expanded', 'true');
         try {
@@ -2046,6 +2356,10 @@
             } catch {}
           }
           if (!preserveSessionState) {
+            revealSeq++;
+            cancelRevealFrames();
+            if (!isNativeContextInteractionBusy()) restoreRevealedNativeSidebar();
+            else if (revealRestoreTimer === null) armRevealRestore();
             clearRenameWatch();
             activeInlineRename = false;
             pendingRenderAfterRename = false;
@@ -2957,6 +3271,9 @@
       if (Array.isArray(window.__ag_cleanup_fns)) {
         window.__ag_cleanup_fns.push(() => {
           disposed = true;
+          revealSeq++;
+          cancelRevealFrames();
+          restoreRevealedNativeSidebar();
           try {
             window.removeEventListener('keydown', onKeyDown, true);
           } catch {}
