@@ -13,6 +13,7 @@ import {
   getSparseCheckoutPaths,
   getExcludedCoreRelPaths
 } from '../core/installer/features.mjs';
+import { createBundleController } from '../core/daemon/paths.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -398,5 +399,70 @@ test('core/daemon.mjs loads cleanly in --only theme,i18n sparse copy without loa
     assert.equal(parsed.emptyParse, null);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('createBundleController splits core/user stat caching, reuses cached core content across user config edits, and stays bit-identical', () => {
+  const tmpUserDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-bundle-cache-'));
+  try {
+    fs.writeFileSync(
+      path.join(tmpUserDir, 'config.json'),
+      JSON.stringify({ enabled: true, preset: 'codex-pure-white', modules: { theme: true, i18n: true } }, null, 2),
+      'utf8'
+    );
+
+    let nowMs = 1_700_000_000_000;
+    const ctrl = createBundleController({
+      userDir: tmpUserDir,
+      hasSqlite: false,
+      daemonBootId: 'boot-cache-1',
+      coreStatIntervalMs: 15000,
+      nowMsImpl: () => nowMs
+    });
+
+    assert.equal(ctrl.rebuildBundleIfNeeded(false), true, 'Initial build should rebuild');
+    const st1 = ctrl.getState();
+    assert.ok(st1.cachedInjectScript.includes('"i18nDict":{'));
+
+    // Steady-state no-change tick within coreStatIntervalMs skips rebuild
+    nowMs += 2500;
+    assert.equal(ctrl.rebuildBundleIfNeeded(false), false);
+
+    // Editing user/config.json is still detected immediately within coreStatIntervalMs
+    const cfgPath = path.join(tmpUserDir, 'config.json');
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({ enabled: true, preset: 'codex-dark', modules: { theme: true, i18n: false } }, null, 2),
+      'utf8'
+    );
+    const future = new Date(Date.now() + 2000);
+    fs.utimesSync(cfgPath, future, future);
+
+    nowMs += 1000;
+    assert.equal(ctrl.rebuildBundleIfNeeded(false), true, 'User config change must rebuild immediately');
+    const stDisabledI18n = ctrl.getState();
+    assert.equal(stDisabledI18n.cachedCoreHash, st1.cachedCoreHash);
+    assert.notEqual(stDisabledI18n.cachedPatchVersion, st1.cachedPatchVersion);
+    assert.ok(stDisabledI18n.cachedInjectScript.includes('"i18nDict":{}'));
+
+    // Re-enable i18n via updateUserConfig -> cached core output must be bit-identical to a fresh cold build
+    const upd = ctrl.updateUserConfig({ modules: { i18n: true } });
+    assert.equal(upd.ok, true);
+    const stCached = ctrl.getState();
+
+    const freshCtrl = createBundleController({
+      userDir: tmpUserDir,
+      hasSqlite: false,
+      daemonBootId: 'boot-cache-1',
+      coreStatIntervalMs: 0
+    });
+    freshCtrl.rebuildBundleIfNeeded(true);
+    const stFresh = freshCtrl.getState();
+
+    assert.equal(stCached.cachedCoreHash, stFresh.cachedCoreHash);
+    assert.equal(stCached.cachedPatchVersion, stFresh.cachedPatchVersion);
+    assert.equal(stCached.cachedInjectScript, stFresh.cachedInjectScript);
+  } finally {
+    fs.rmSync(tmpUserDir, { recursive: true, force: true });
   }
 });

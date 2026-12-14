@@ -282,13 +282,46 @@ export function createBundleController({
   hasSqlite = false,
   cliOpts = {},
   daemonBootId = DAEMON_BOOT_ID,
-  userDir = USER_DIR
+  userDir = USER_DIR,
+  coreStatIntervalMs = 15000,
+  nowMsImpl = () => Date.now()
 } = {}) {
   const effectiveUserDir = userDir || USER_DIR;
+  const effectiveCoreStatIntervalMs =
+    Number.isFinite(coreStatIntervalMs) && coreStatIntervalMs >= 0 ? coreStatIntervalMs : 15000;
+  const userFiles = safeMode
+    ? []
+    : [
+        path.join(effectiveUserDir, 'config.json'),
+        path.join(effectiveUserDir, 'custom.css'),
+        path.join(effectiveUserDir, 'i18n.override.json'),
+        path.join(effectiveUserDir, 'custom.js')
+      ];
+  const manifestPath = path.join(CORE_DIR, 'manifest.json');
+  const coreI18nPath = path.join(CORE_DIR, 'i18n.json');
+
   let cachedBundleSig = '';
   let cachedInjectScript = '';
   let cachedPatchVersion = '';
   let cachedCoreHash = '';
+
+  let lastCoreStatAtMs = 0;
+  let cachedCoreFilesSig = '';
+  let cachedStyleFiles = [];
+  let cachedRuntimeFiles = [];
+  let cachedFeatureFlags = null;
+
+  let cachedCoreContentSig = '';
+  let cachedRuntimeTemplate = '';
+  let cachedRuntimePrefix = '';
+  let cachedRuntimeSuffix = '';
+  let cachedRuntimeHasMarker = false;
+  let cachedManifestText = null;
+  let cachedBaseI18nText = null;
+  let cachedBaseI18nDict = null;
+  let cachedBaseI18nJson = null;
+  const cachedStyleTextMap = new Map();
+
   let activeConfig = {
     enabled: true,
     channel: 'auto',
@@ -326,25 +359,115 @@ export function createBundleController({
     endpoints: []
   };
 
-  function rebuildBundleIfNeeded(force = false) {
+  function refreshCoreMetadata(nowMs) {
     const styleFiles = listSortedFiles(STYLES_DIR, '.css');
     const runtimeFiles = listSortedFiles(RUNTIME_DIR, '.js');
-    const manifestPath = path.join(CORE_DIR, 'manifest.json');
-    const coreFiles = [...styleFiles, path.join(CORE_DIR, 'i18n.json'), manifestPath, ...runtimeFiles];
-    const userFiles = safeMode
-      ? []
-      : [
-          path.join(effectiveUserDir, 'config.json'),
-          path.join(effectiveUserDir, 'custom.css'),
-          path.join(effectiveUserDir, 'i18n.override.json'),
-          path.join(effectiveUserDir, 'custom.js')
-        ];
+    const coreFiles = [...styleFiles, coreI18nPath, manifestPath, ...runtimeFiles];
+    const coreFilesSig = coreFiles.map(getFileMtimeSig).join('|');
+    const styleBases = new Set(styleFiles.map((f) => path.basename(f)));
+    const runtimeBases = new Set(runtimeFiles.map((f) => path.basename(f)));
 
-    const sig =
-      coreFiles.map(getFileMtimeSig).join('|') +
-      '|' +
-      userFiles.map(getFileMtimeSig).join('|') +
-      `|safe:${safeMode}|cli:${cliChannel || ''}|sqlite:${hasSqlite}`;
+    cachedStyleFiles = styleFiles;
+    cachedRuntimeFiles = runtimeFiles;
+    cachedCoreFilesSig = coreFilesSig;
+    lastCoreStatAtMs = nowMs;
+    cachedFeatureFlags = {
+      hasThemeFiles: styleBases.has('10-light-codex.css') || styleBases.has('00-base.css'),
+      hasI18nFiles: fs.existsSync(coreI18nPath) && runtimeBases.has('60-i18n-engine.js'),
+      hasMetricsFiles:
+        runtimeBases.has('50-telemetry-ui.js') && fs.existsSync(path.join(CORE_DIR, 'daemon', 'sqlite-metrics.mjs')),
+      hasQuotaFiles: runtimeBases.has('55-quota-ui.js'),
+      hasActivityViewFiles: runtimeBases.has('65-activity-view.js'),
+      hasUsageAnalyticsFiles:
+        runtimeBases.has('68-usage-analytics.js') &&
+        styleBases.has('42-usage-analytics.css') &&
+        fs.existsSync(path.join(CORE_DIR, 'daemon', 'usage-analytics.mjs')) &&
+        fs.existsSync(path.join(CORE_DIR, 'daemon', 'protobuf.mjs')),
+      hasPromptSuggestFiles:
+        runtimeBases.has('70-prompt-suggestions.js') &&
+        fs.existsSync(path.join(CORE_DIR, 'daemon', 'prompt-suggest.mjs')),
+      hasGuardsFile: runtimeBases.has('10-guards.js')
+    };
+
+    if (coreFilesSig !== cachedCoreContentSig) {
+      cachedCoreContentSig = coreFilesSig;
+      cachedRuntimeTemplate = '';
+      cachedRuntimePrefix = '';
+      cachedRuntimeSuffix = '';
+      cachedRuntimeHasMarker = false;
+      cachedManifestText = null;
+      cachedCoreHash = '';
+      cachedBaseI18nText = null;
+      cachedBaseI18nDict = null;
+      cachedBaseI18nJson = null;
+      cachedStyleTextMap.clear();
+    }
+  }
+
+  function getCachedStyleText(filePath) {
+    if (cachedStyleTextMap.has(filePath)) return cachedStyleTextMap.get(filePath);
+    const txt = readTextSafe(filePath, '');
+    cachedStyleTextMap.set(filePath, txt);
+    return txt;
+  }
+
+  function getCachedManifestText() {
+    if (cachedManifestText === null) {
+      cachedManifestText = readTextSafe(manifestPath, '');
+    }
+    return cachedManifestText;
+  }
+
+  function getCachedRuntimeTemplate() {
+    if (!cachedRuntimeTemplate && cachedRuntimeFiles.length > 0) {
+      cachedRuntimeTemplate = cachedRuntimeFiles.map((f) => readTextSafe(f, '')).join('\n');
+      const marker = '})(__AG_BOOT_PAYLOAD__);';
+      const idx = cachedRuntimeTemplate.indexOf(marker);
+      if (idx !== -1) {
+        cachedRuntimeHasMarker = true;
+        cachedRuntimePrefix = cachedRuntimeTemplate.slice(0, idx);
+        cachedRuntimeSuffix = cachedRuntimeTemplate.slice(idx + marker.length);
+      } else {
+        cachedRuntimeHasMarker = false;
+        cachedRuntimePrefix = '';
+        cachedRuntimeSuffix = '';
+      }
+    }
+    return cachedRuntimeTemplate;
+  }
+
+  function getCachedBaseI18nText() {
+    if (cachedBaseI18nText === null) {
+      cachedBaseI18nText = readTextSafe(coreI18nPath, '');
+    }
+    return cachedBaseI18nText;
+  }
+
+  function getCachedBaseI18nParsed() {
+    if (cachedBaseI18nDict === null) {
+      const rawI18nText = getCachedBaseI18nText();
+      let parsed = {};
+      if (rawI18nText) {
+        try {
+          parsed = JSON.parse(stripUtf8Bom(rawI18nText));
+        } catch {
+          parsed = {};
+        }
+      }
+      cachedBaseI18nDict = parsed;
+      cachedBaseI18nJson = JSON.stringify(parsed);
+    }
+    return { dict: cachedBaseI18nDict, json: cachedBaseI18nJson };
+  }
+
+  function rebuildBundleIfNeeded(force = false) {
+    const nowMs = nowMsImpl();
+    if (force || !cachedCoreFilesSig || nowMs - lastCoreStatAtMs >= effectiveCoreStatIntervalMs) {
+      refreshCoreMetadata(nowMs);
+    }
+
+    const userSig = safeMode ? '' : userFiles.map(getFileMtimeSig).join('|');
+    const sig = `${cachedCoreFilesSig}|${userSig}|safe:${safeMode}|cli:${cliChannel || ''}|sqlite:${hasSqlite}`;
 
     if (!force && sig === cachedBundleSig && cachedInjectScript) {
       return false;
@@ -399,26 +522,16 @@ export function createBundleController({
       },
       rawModules
     );
-    const hasThemeFiles =
-      fs.existsSync(path.join(STYLES_DIR, '10-light-codex.css')) ||
-      fs.existsSync(path.join(STYLES_DIR, '00-base.css'));
-    const hasI18nFiles =
-      fs.existsSync(path.join(CORE_DIR, 'i18n.json')) &&
-      fs.existsSync(path.join(RUNTIME_DIR, '60-i18n-engine.js'));
-    const hasMetricsFiles =
-      fs.existsSync(path.join(RUNTIME_DIR, '50-telemetry-ui.js')) &&
-      fs.existsSync(path.join(CORE_DIR, 'daemon', 'sqlite-metrics.mjs'));
-    const hasQuotaFiles = fs.existsSync(path.join(RUNTIME_DIR, '55-quota-ui.js'));
-    const hasActivityViewFiles = fs.existsSync(path.join(RUNTIME_DIR, '65-activity-view.js'));
-    const hasUsageAnalyticsFiles =
-      fs.existsSync(path.join(RUNTIME_DIR, '68-usage-analytics.js')) &&
-      fs.existsSync(path.join(STYLES_DIR, '42-usage-analytics.css')) &&
-      fs.existsSync(path.join(CORE_DIR, 'daemon', 'usage-analytics.mjs')) &&
-      fs.existsSync(path.join(CORE_DIR, 'daemon', 'protobuf.mjs'));
-    const hasPromptSuggestFiles =
-      fs.existsSync(path.join(RUNTIME_DIR, '70-prompt-suggestions.js')) &&
-      fs.existsSync(path.join(CORE_DIR, 'daemon', 'prompt-suggest.mjs'));
-    const hasGuardsFile = fs.existsSync(path.join(RUNTIME_DIR, '10-guards.js'));
+    const {
+      hasThemeFiles,
+      hasI18nFiles,
+      hasMetricsFiles,
+      hasQuotaFiles,
+      hasActivityViewFiles,
+      hasUsageAnalyticsFiles,
+      hasPromptSuggestFiles,
+      hasGuardsFile
+    } = cachedFeatureFlags;
     if (!hasThemeFiles) modules.theme = false;
     if (!hasI18nFiles) modules.i18n = false;
     if (!hasSqlite || !hasMetricsFiles) {
@@ -488,12 +601,9 @@ export function createBundleController({
       endpoints
     };
 
-    const allStyleEntries = styleFiles.map((filePath) => ({
-      filePath,
-      base: path.basename(filePath),
-      text: readTextSafe(filePath, '')
-    }));
-    const activeStyleEntries = allStyleEntries.filter(({ base }) => {
+    const manifestText = getCachedManifestText();
+    const activeStyleFiles = cachedStyleFiles.filter((filePath) => {
+      const base = path.basename(filePath);
       if (base === '30-telemetry.css') return Boolean(modules.metrics);
       if (base === '35-quota.css') return Boolean(modules.quota || modules.quotaSidebar);
       if (base === '38-activity-view.css') return Boolean(modules.activityView);
@@ -502,37 +612,42 @@ export function createBundleController({
       if (base === '45-settings-ui.css') return Boolean(enabled);
       return modules.theme !== false;
     });
-    const baseCss = activeStyleEntries.map((entry) => entry.text).join('\n\n');
+    const baseCss = activeStyleFiles.map((filePath) => getCachedStyleText(filePath)).join('\n\n');
     const customCss = !safeMode && modules.customCss ? readTextSafe(path.join(effectiveUserDir, 'custom.css'), '') : '';
-    const rawI18nText = readTextSafe(path.join(CORE_DIR, 'i18n.json'), '');
-    let baseDict = {};
-    if (modules.i18n && rawI18nText) {
-      try {
-        baseDict = JSON.parse(stripUtf8Bom(rawI18nText));
-      } catch {
-        baseDict = {};
+
+    let mergedDict = {};
+    let mergedDictJson = '{}';
+    if (modules.i18n) {
+      const baseParsed = getCachedBaseI18nParsed();
+      const rawOverrideDict = !safeMode ? readJsonSafe(path.join(effectiveUserDir, 'i18n.override.json'), {}) : {};
+      const cleanOverride = normalizeOverrideDict(rawOverrideDict);
+      if (Object.keys(cleanOverride).length === 0) {
+        mergedDict = baseParsed.dict;
+        mergedDictJson = baseParsed.json;
+      } else {
+        mergedDict = Object.assign({}, baseParsed.dict, cleanOverride);
+        mergedDictJson = JSON.stringify(mergedDict);
       }
     }
-    const rawOverrideDict =
-      modules.i18n && !safeMode ? readJsonSafe(path.join(effectiveUserDir, 'i18n.override.json'), {}) : {};
-    const mergedDict = modules.i18n ? Object.assign({}, baseDict, normalizeOverrideDict(rawOverrideDict)) : {};
-    const customJs = !safeMode && modules.customJs ? readTextSafe(path.join(effectiveUserDir, 'custom.js'), '') : '';
-    const runtimeTemplate = runtimeFiles.map((f) => readTextSafe(f, '')).join('\n');
 
-    const manifestText = readTextSafe(manifestPath, '');
-    const coreHasher = crypto.createHash('sha256').update(BASE_VERSION);
-    if (manifestText) {
-      coreHasher.update('\n---manifest---\n').update(manifestText);
-    } else {
-      coreHasher
-        .update('\n---runtime---\n')
-        .update(runtimeTemplate)
-        .update('\n---styles---\n')
-        .update(allStyleEntries.map((entry) => `${entry.base}\n${entry.text}`).join('\n\n'))
-        .update('\n---i18n---\n')
-        .update(rawI18nText);
+    const customJs = !safeMode && modules.customJs ? readTextSafe(path.join(effectiveUserDir, 'custom.js'), '') : '';
+    const runtimeTemplate = getCachedRuntimeTemplate();
+
+    if (!cachedCoreHash) {
+      const coreHasher = crypto.createHash('sha256').update(BASE_VERSION);
+      if (manifestText) {
+        coreHasher.update('\n---manifest---\n').update(manifestText);
+      } else {
+        coreHasher
+          .update('\n---runtime---\n')
+          .update(runtimeTemplate)
+          .update('\n---styles---\n')
+          .update(cachedStyleFiles.map((filePath) => `${path.basename(filePath)}\n${getCachedStyleText(filePath)}`).join('\n\n'))
+          .update('\n---i18n---\n')
+          .update(getCachedBaseI18nText());
+      }
+      cachedCoreHash = coreHasher.digest('hex').slice(0, 12);
     }
-    cachedCoreHash = coreHasher.digest('hex').slice(0, 12);
 
     const hash = crypto
       .createHash('sha256')
@@ -541,7 +656,7 @@ export function createBundleController({
       .update(runtimeTemplate)
       .update(baseCss)
       .update(customCss)
-      .update(JSON.stringify(mergedDict))
+      .update(mergedDictJson)
       .update(customJs)
       .update(
         JSON.stringify({
@@ -564,6 +679,11 @@ export function createBundleController({
     const channelTag = channel === 'insiders' ? 'insiders' : 'stable';
     cachedPatchVersion = `${BASE_VERSION}-${channelTag}-${hash}`;
 
+    const i18nPlaceholder = `__AG_I18N_DICT_PLACEHOLDER_${daemonBootId}__`;
+    const canSpliceI18n =
+      !baseCss.includes(i18nPlaceholder) &&
+      !customCss.includes(i18nPlaceholder) &&
+      !customJs.includes(i18nPlaceholder);
     const bootPayload = {
       version: cachedPatchVersion,
       coreHash: cachedCoreHash,
@@ -581,7 +701,7 @@ export function createBundleController({
       cssText: baseCss,
       customCss,
       themeVars,
-      i18nDict: mergedDict,
+      i18nDict: canSpliceI18n ? i18nPlaceholder : mergedDict,
       modules,
       selectors: activeConfig.selectors,
       userConfig: {
@@ -603,10 +723,24 @@ export function createBundleController({
       customJs
     };
 
-    cachedInjectScript = runtimeTemplate.replace(
-      '})(__AG_BOOT_PAYLOAD__);',
-      () => `})(${JSON.stringify(bootPayload)});`
-    );
+    let serializedBootPayload = JSON.stringify(bootPayload);
+    if (canSpliceI18n) {
+      const quotedToken = JSON.stringify(i18nPlaceholder);
+      const tokenIdx = serializedBootPayload.indexOf(quotedToken);
+      if (tokenIdx !== -1) {
+        serializedBootPayload =
+          serializedBootPayload.slice(0, tokenIdx) +
+          mergedDictJson +
+          serializedBootPayload.slice(tokenIdx + quotedToken.length);
+      } else {
+        bootPayload.i18nDict = mergedDict;
+        serializedBootPayload = JSON.stringify(bootPayload);
+      }
+    }
+
+    cachedInjectScript = cachedRuntimeHasMarker
+      ? `${cachedRuntimePrefix}})(${serializedBootPayload});${cachedRuntimeSuffix}`
+      : runtimeTemplate;
     cachedBundleSig = sig;
     return true;
   }
@@ -650,6 +784,58 @@ export function createBundleController({
   };
 }
 
+function parseSfntNameTable(nb) {
+  if (!nb || nb.length < 6) return '';
+  const count = nb.readUInt16BE(2);
+  const strOff = nb.readUInt16BE(4);
+  let prefEn = '';
+  let famEn = '';
+  let prefAny = '';
+  let famAny = '';
+  for (let i = 0; i < count; i++) {
+    const r = 6 + i * 12;
+    if (r + 12 > nb.length) break;
+    const plat = nb.readUInt16BE(r);
+    const enc = nb.readUInt16BE(r + 2);
+    const lang = nb.readUInt16BE(r + 4);
+    const nameId = nb.readUInt16BE(r + 6);
+    if (nameId !== 1 && nameId !== 16) continue;
+    const len = nb.readUInt16BE(r + 8);
+    const off = strOff + nb.readUInt16BE(r + 10);
+    if (off + len > nb.length || len === 0 || len > 256) continue;
+    let val = '';
+    if (plat === 3 || plat === 0) {
+      for (let p = 0; p + 1 < len; p += 2) val += String.fromCharCode(nb.readUInt16BE(off + p));
+    } else if (plat === 1 && enc === 0) {
+      val = nb.toString('latin1', off, off + len);
+    }
+    val = val.replace(/\0/g, '').trim();
+    if (!val || val.startsWith('.')) continue;
+    const isEn = (plat === 3 && lang === 0x0409) || (plat === 1 && lang === 0) || plat === 0;
+    if (nameId === 16) {
+      if (isEn && !prefEn) prefEn = val;
+      else if (!prefAny) prefAny = val;
+    } else {
+      if (isEn && !famEn) famEn = val;
+      else if (!famAny) famAny = val;
+    }
+  }
+  return prefEn || famEn || prefAny || famAny;
+}
+
+function findSfntTables(tblBuf, numTables) {
+  let nameTbl = null;
+  let postTbl = null;
+  for (let i = 0; i < numTables; i++) {
+    const t = tblBuf.toString('ascii', i * 16, i * 16 + 4);
+    const off = tblBuf.readUInt32BE(i * 16 + 8);
+    const len = tblBuf.readUInt32BE(i * 16 + 12);
+    if (t === 'name') nameTbl = { off, len };
+    else if (t === 'post') postTbl = { off, len };
+  }
+  return { nameTbl, postTbl };
+}
+
 export function readSfntFontMeta(filePath) {
   let fd;
   try {
@@ -681,15 +867,7 @@ export function readSfntFontMeta(filePath) {
       const tblBuf = Buffer.alloc(numTables * 16);
       if (fs.readSync(fd, tblBuf, 0, tblBuf.length, sfntOff + 12) < tblBuf.length) continue;
 
-      let nameTbl = null;
-      let postTbl = null;
-      for (let i = 0; i < numTables; i++) {
-        const t = tblBuf.toString('ascii', i * 16, i * 16 + 4);
-        const off = tblBuf.readUInt32BE(i * 16 + 8);
-        const len = tblBuf.readUInt32BE(i * 16 + 12);
-        if (t === 'name') nameTbl = { off, len };
-        else if (t === 'post') postTbl = { off, len };
-      }
+      const { nameTbl, postTbl } = findSfntTables(tblBuf, numTables);
       if (!nameTbl || nameTbl.len < 6 || nameTbl.len > 524288) continue;
 
       let isMono = false;
@@ -702,41 +880,7 @@ export function readSfntFontMeta(filePath) {
 
       const nb = Buffer.alloc(nameTbl.len);
       if (fs.readSync(fd, nb, 0, nameTbl.len, nameTbl.off) < 6) continue;
-      const count = nb.readUInt16BE(2);
-      const strOff = nb.readUInt16BE(4);
-      let prefEn = '';
-      let famEn = '';
-      let prefAny = '';
-      let famAny = '';
-      for (let i = 0; i < count; i++) {
-        const r = 6 + i * 12;
-        if (r + 12 > nb.length) break;
-        const plat = nb.readUInt16BE(r);
-        const enc = nb.readUInt16BE(r + 2);
-        const lang = nb.readUInt16BE(r + 4);
-        const nameId = nb.readUInt16BE(r + 6);
-        if (nameId !== 1 && nameId !== 16) continue;
-        const len = nb.readUInt16BE(r + 8);
-        const off = strOff + nb.readUInt16BE(r + 10);
-        if (off + len > nb.length || len === 0 || len > 256) continue;
-        let val = '';
-        if (plat === 3 || plat === 0) {
-          for (let p = 0; p + 1 < len; p += 2) val += String.fromCharCode(nb.readUInt16BE(off + p));
-        } else if (plat === 1 && enc === 0) {
-          val = nb.toString('latin1', off, off + len);
-        }
-        val = val.replace(/\0/g, '').trim();
-        if (!val || val.startsWith('.')) continue;
-        const isEn = (plat === 3 && lang === 0x0409) || (plat === 1 && lang === 0) || plat === 0;
-        if (nameId === 16) {
-          if (isEn && !prefEn) prefEn = val;
-          else if (!prefAny) prefAny = val;
-        } else {
-          if (isEn && !famEn) famEn = val;
-          else if (!famAny) famAny = val;
-        }
-      }
-      const family = prefEn || famEn || prefAny || famAny;
+      const family = parseSfntNameTable(nb);
       if (family) results.push({ family, isMono });
     }
     return results;
@@ -749,31 +893,156 @@ export function readSfntFontMeta(filePath) {
   }
 }
 
-let cachedUserFonts = null;
-let cachedUserFontsAt = 0;
-
-export function scanUserInstalledFonts({ dirs = null, force = false } = {}) {
-  const now = Date.now();
-  if (!dirs && !force && cachedUserFonts && now - cachedUserFontsAt < 60000) {
-    return cachedUserFonts;
+export async function readSfntFontMetaAsync(filePath) {
+  let fh;
+  try {
+    fh = await fs.promises.open(filePath, 'r');
+  } catch {
+    return [];
   }
+  try {
+    const hdr = Buffer.alloc(16);
+    const hdrRes = await fh.read(hdr, 0, 16, 0);
+    if (hdrRes.bytesRead < 12) return [];
+    const tag0 = hdr.toString('ascii', 0, 4);
+    const offsets = [];
+    if (tag0 === 'ttcf') {
+      const count = Math.min(hdr.readUInt32BE(8), 16);
+      const offBuf = Buffer.alloc(count * 4);
+      const offRes = await fh.read(offBuf, 0, offBuf.length, 12);
+      if (offRes.bytesRead < offBuf.length) return [];
+      for (let i = 0; i < count; i++) offsets.push(offBuf.readUInt32BE(i * 4));
+    } else if (tag0 === 'OTTO' || tag0 === 'true' || hdr.readUInt32BE(0) === 0x00010000) {
+      offsets.push(0);
+    } else {
+      return [];
+    }
 
+    const results = [];
+    for (const sfntOff of offsets) {
+      const sh = Buffer.alloc(12);
+      if ((await fh.read(sh, 0, 12, sfntOff)).bytesRead < 12) continue;
+      const numTables = Math.min(sh.readUInt16BE(4), 128);
+      const tblBuf = Buffer.alloc(numTables * 16);
+      if ((await fh.read(tblBuf, 0, tblBuf.length, sfntOff + 12)).bytesRead < tblBuf.length) continue;
+
+      const { nameTbl, postTbl } = findSfntTables(tblBuf, numTables);
+      if (!nameTbl || nameTbl.len < 6 || nameTbl.len > 524288) continue;
+
+      let isMono = false;
+      if (postTbl && postTbl.len >= 16) {
+        const pb = Buffer.alloc(16);
+        if ((await fh.read(pb, 0, 16, postTbl.off)).bytesRead >= 16) {
+          isMono = pb.readUInt32BE(12) !== 0;
+        }
+      }
+
+      const nb = Buffer.alloc(nameTbl.len);
+      if ((await fh.read(nb, 0, nameTbl.len, nameTbl.off)).bytesRead < 6) continue;
+      const family = parseSfntNameTable(nb);
+      if (family) results.push({ family, isMono });
+    }
+    return results;
+  } catch {
+    return [];
+  } finally {
+    try {
+      await fh.close();
+    } catch {}
+  }
+}
+
+const FONT_FILE_RE = /\.(ttf|otf|ttc|otc)$/i;
+const FONT_SCAN_MAX_FILES = 400;
+const FONT_CACHE_MAX_ENTRIES = 16;
+const fontScanCache = new Map();
+const inFlightFontScans = new Map();
+
+function resolveFontScanDirs(dirs) {
+  if (Array.isArray(dirs)) return dirs.filter(Boolean);
   const home = os.homedir();
-  const scanDirs = Array.isArray(dirs)
-    ? dirs
-    : process.platform === 'darwin'
+  return process.platform === 'darwin'
     ? [path.join(home, 'Library', 'Fonts'), '/Library/Fonts']
     : process.platform === 'win32'
     ? [path.join(process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'Microsoft', 'Windows', 'Fonts')]
     : [path.join(home, '.local', 'share', 'fonts'), path.join(home, '.fonts')];
+}
+
+function getFontDirsMtimeSigSync(dirs) {
+  return dirs
+    .map((d) => {
+      try {
+        const st = fs.statSync(d, { throwIfNoEntry: false });
+        return st ? `${d}:${st.mtimeMs}` : `${d}:0`;
+      } catch {
+        return `${d}:0`;
+      }
+    })
+    .join('|');
+}
+
+async function getFontDirsMtimeSigAsync(dirs) {
+  const parts = await Promise.all(
+    dirs.map(async (d) => {
+      try {
+        const st = await fs.promises.stat(d);
+        return `${d}:${st.mtimeMs}`;
+      } catch {
+        return `${d}:0`;
+      }
+    })
+  );
+  return parts.join('|');
+}
+
+function collectFontMetaIntoMaps(metas, sansMap, monoMap) {
+  for (const m of metas) {
+    const clean = sanitizeFontField(m.family);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (m.isMono || /\bmono\b|\bcode\b|\bnerd\b|\bterm\b/i.test(clean)) {
+      if (!monoMap.has(key)) monoMap.set(key, clean);
+    } else {
+      if (!sansMap.has(key)) sansMap.set(key, clean);
+    }
+  }
+}
+
+function setFontScanCache(cacheKey, entry) {
+  if (fontScanCache.has(cacheKey)) fontScanCache.delete(cacheKey);
+  fontScanCache.set(cacheKey, entry);
+  if (fontScanCache.size > FONT_CACHE_MAX_ENTRIES) {
+    const oldestKey = fontScanCache.keys().next().value;
+    if (oldestKey !== undefined) fontScanCache.delete(oldestKey);
+  }
+}
+
+export function scanUserInstalledFonts({ dirs = null, force = false } = {}) {
+  const scanDirs = resolveFontScanDirs(dirs);
+  const cacheKey = Array.isArray(dirs) ? `custom:${scanDirs.join('|')}` : 'default';
+  const cached = fontScanCache.get(cacheKey);
+  if (!force && cached) {
+    const currentSig = getFontDirsMtimeSigSync(cached.watchedDirs);
+    if (currentSig === cached.dirSig) {
+      return cached.result;
+    }
+  }
 
   const sansMap = new Map();
   const monoMap = new Map();
+  const watchedDirs = [];
+  const watchedSet = new Set();
+  const trackDir = (d) => {
+    if (d && !watchedSet.has(d)) {
+      watchedSet.add(d);
+      watchedDirs.push(d);
+    }
+  };
   let scannedFiles = 0;
-  const MAX_FILES = 400;
 
   const walk = (dirPath, depth) => {
-    if (depth > 2 || scannedFiles >= MAX_FILES) return;
+    if (depth > 2 || scannedFiles >= FONT_SCAN_MAX_FILES) return;
+    trackDir(dirPath);
     let entries;
     try {
       entries = fs.readdirSync(dirPath, { withFileTypes: true });
@@ -781,24 +1050,14 @@ export function scanUserInstalledFonts({ dirs = null, force = false } = {}) {
       return;
     }
     for (const entry of entries) {
-      if (scannedFiles >= MAX_FILES) break;
+      if (scannedFiles >= FONT_SCAN_MAX_FILES) break;
       if (!entry.name || entry.name.startsWith('.')) continue;
       const full = path.join(dirPath, entry.name);
       if (entry.isDirectory()) {
         walk(full, depth + 1);
-      } else if (/\.(ttf|otf|ttc|otc)$/i.test(entry.name)) {
+      } else if (FONT_FILE_RE.test(entry.name)) {
         scannedFiles += 1;
-        const metas = readSfntFontMeta(full);
-        for (const m of metas) {
-          const clean = sanitizeFontField(m.family);
-          if (!clean) continue;
-          const key = clean.toLowerCase();
-          if (m.isMono || /\bmono\b|\bcode\b|\bnerd\b|\bterm\b/i.test(clean)) {
-            if (!monoMap.has(key)) monoMap.set(key, clean);
-          } else {
-            if (!sansMap.has(key)) sansMap.set(key, clean);
-          }
-        }
+        collectFontMetaIntoMaps(readSfntFontMeta(full), sansMap, monoMap);
       }
     }
   };
@@ -812,9 +1071,97 @@ export function scanUserInstalledFonts({ dirs = null, force = false } = {}) {
     mono: Array.from(monoMap.values()).sort((a, b) => a.localeCompare(b))
   };
 
-  if (!dirs) {
-    cachedUserFonts = result;
-    cachedUserFontsAt = now;
-  }
+  setFontScanCache(cacheKey, {
+    result,
+    watchedDirs,
+    dirSig: getFontDirsMtimeSigSync(watchedDirs)
+  });
   return result;
+}
+
+export async function scanUserInstalledFontsAsync({ dirs = null, force = false } = {}) {
+  const scanDirs = resolveFontScanDirs(dirs);
+  const cacheKey = Array.isArray(dirs) ? `custom:${scanDirs.join('|')}` : 'default';
+  const cached = fontScanCache.get(cacheKey);
+  if (!force && cached) {
+    const currentSig = await getFontDirsMtimeSigAsync(cached.watchedDirs);
+    if (currentSig === cached.dirSig) {
+      return cached.result;
+    }
+  }
+
+  if (!force && inFlightFontScans.has(cacheKey)) {
+    return await inFlightFontScans.get(cacheKey);
+  }
+
+  const runPromise = (async () => {
+    const sansMap = new Map();
+    const monoMap = new Map();
+    const watchedDirs = [];
+    const watchedSet = new Set();
+    const trackDir = (d) => {
+      if (d && !watchedSet.has(d)) {
+        watchedSet.add(d);
+        watchedDirs.push(d);
+      }
+    };
+    const fontFiles = [];
+
+    const walkAsync = async (dirPath, depth) => {
+      if (depth > 2 || fontFiles.length >= FONT_SCAN_MAX_FILES) return;
+      trackDir(dirPath);
+      let entries;
+      try {
+        entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (fontFiles.length >= FONT_SCAN_MAX_FILES) break;
+        if (!entry.name || entry.name.startsWith('.')) continue;
+        const full = path.join(dirPath, entry.name);
+        if (entry.isDirectory()) {
+          await walkAsync(full, depth + 1);
+        } else if (FONT_FILE_RE.test(entry.name)) {
+          fontFiles.push(full);
+        }
+      }
+    };
+
+    for (const d of scanDirs) {
+      if (d) await walkAsync(d, 0);
+    }
+
+    const CONCURRENCY = 8;
+    let idx = 0;
+    const workers = Array.from({ length: Math.min(CONCURRENCY, fontFiles.length) }, async () => {
+      while (idx < fontFiles.length) {
+        const file = fontFiles[idx++];
+        const metas = await readSfntFontMetaAsync(file);
+        collectFontMetaIntoMaps(metas, sansMap, monoMap);
+      }
+    });
+    await Promise.all(workers);
+
+    const result = {
+      sans: Array.from(sansMap.values()).sort((a, b) => a.localeCompare(b)),
+      mono: Array.from(monoMap.values()).sort((a, b) => a.localeCompare(b))
+    };
+
+    setFontScanCache(cacheKey, {
+      result,
+      watchedDirs,
+      dirSig: await getFontDirsMtimeSigAsync(watchedDirs)
+    });
+    return result;
+  })();
+
+  inFlightFontScans.set(cacheKey, runPromise);
+  try {
+    return await runPromise;
+  } finally {
+    if (inFlightFontScans.get(cacheKey) === runPromise) {
+      inFlightFontScans.delete(cacheKey);
+    }
+  }
 }

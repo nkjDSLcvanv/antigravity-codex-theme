@@ -12,8 +12,10 @@ import {
   isSkippedTargetCoolingDown,
   shouldTriggerImmediateTargetDiscovery,
   isColdStartTriggerFile,
+  trimLogFileIfOversized,
   createCdpManager
 } from '../core/daemon/cdp-bridge.mjs';
+import { readRecentLsRetryInfo } from '../core/daemon/ls-log.mjs';
 import {
   createMockCdpServer,
   createMockWebSocketHarness,
@@ -493,7 +495,7 @@ test('createCdpManager enables Target.setDiscoverTargets on host pages and attac
       safeMode: true,
       immediateDiscoveryDelayMs: 8,
       coldStartDiscoveryDelayMs: 5,
-      launchWatchCooldownMs: 25,
+      launchWatchCooldownMs: 80,
       navDebounceMs: 15,
       watchDirImpl: mockWatch.watchDirImpl
     });
@@ -691,7 +693,7 @@ test('createCdpManager ignores foreign apps on fallbackPort (9222) and still tri
         runOnce: false,
         immediateDiscoveryDelayMs: 8,
         coldStartDiscoveryDelayMs: 5,
-        launchWatchCooldownMs: 25,
+        launchWatchCooldownMs: 80,
         navDebounceMs: 15,
         watchDirImpl: mockWatch.watchDirImpl
       });
@@ -830,7 +832,7 @@ test('Idle watchDir triggers immediate cold-start probe on SingletonLock/DevTool
       runOnce: false,
       immediateDiscoveryDelayMs: 8,
       coldStartDiscoveryDelayMs: 5,
-      launchWatchCooldownMs: 25,
+      launchWatchCooldownMs: 80,
       navDebounceMs: 15,
       watchDirImpl: mockWatch.watchDirImpl
     });
@@ -850,13 +852,13 @@ test('Idle watchDir triggers immediate cold-start probe on SingletonLock/DevTool
     await waitUntil(() => relaunchProbes === 2, 300);
     assert.equal(relaunchProbes, 2, 'SingletonLock creation must trigger immediate cold-start relaunch probe');
 
-    // Cooldown assertion: immediate DevToolsActivePort event within launchWatchCooldownMs (25ms) is suppressed
+    // Cooldown assertion: immediate DevToolsActivePort event within launchWatchCooldownMs (80ms) is suppressed
     mockWatch.emit('rename', 'DevToolsActivePort', tmpDir);
     await new Promise((r) => setTimeout(r, 7));
     assert.equal(relaunchProbes, 2, 'Events inside launchWatchCooldownMs must be throttled');
 
     // Once cooldown elapses, DevToolsActivePort event triggers a fresh discovery probe
-    const remainingCooldownMs = Math.max(0, 26 - (Date.now() - lockEmittedAt));
+    const remainingCooldownMs = Math.max(0, 85 - (Date.now() - lockEmittedAt));
     if (remainingCooldownMs > 0) {
       await new Promise((r) => setTimeout(r, remainingCooldownMs));
     }
@@ -873,6 +875,532 @@ test('Idle watchDir triggers immediate cold-start probe on SingletonLock/DevTool
     assert.equal(relaunchProbes, 3, 'Closed manager must not react to subsequent file events');
   } finally {
     if (manager) manager.closeAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('createCdpManager preserves healthy OPEN WebSockets across a single /json/list timeout while still closing vanished targets on valid lists', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cdp-timeout-preserve-'));
+  const portFile = path.join(tmpDir, 'DevToolsActivePort');
+  const cdpServer = createMockCdpServer();
+  const { port } = await cdpServer.start();
+  fs.writeFileSync(portFile, `${port}\n/devtools/browser/test\n`, 'utf8');
+  const wsHarness = createMockWebSocketHarness();
+  const mockWatch = createMockWatchDir();
+  let manager = null;
+
+  try {
+    wsHarness.install();
+    const target1 = {
+      id: 'HOST_KEEP_1',
+      type: 'page',
+      title: 'Antigravity',
+      url: `https://127.0.0.1:${port}/c/keep`,
+      webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/HOST_KEEP_1`
+    };
+    const target2 = {
+      id: 'HOST_KEEP_2',
+      type: 'page',
+      title: 'Antigravity 2',
+      url: `https://127.0.0.1:${port}/c/keep-2`,
+      webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/HOST_KEEP_2`
+    };
+    cdpServer.setTargets([target1, target2]);
+
+    let forceBundleChanged = false;
+    const bundleCtrl = {
+      rebuildBundleIfNeeded: () => forceBundleChanged,
+      getState: () => ({
+        cachedInjectScript: 'void 0;',
+        cachedPatchVersion: '1.5.12-test',
+        activeConfig: {
+          enabled: true,
+          allowedOrigins: ['https://127.0.0.1'],
+          modules: { metrics: false, sshRemote: false, promptSuggestions: false },
+          endpoints: [
+            {
+              channel: 'stable',
+              portFile,
+              fallbackPort: null,
+              channelInstalled: true,
+              conversationsDir: tmpDir,
+              lsLogFile: ''
+            }
+          ]
+        }
+      })
+    };
+
+    manager = createCdpManager({
+      bundleCtrl,
+      metricsReader: { parseConversationMetrics: () => null },
+      hasSqlite: () => false,
+      runOnce: false,
+      safeMode: true,
+      watchDirImpl: mockWatch.watchDirImpl
+    });
+
+    await manager.sync();
+    const ws1 = wsHarness.socketsByUrl.get(target1.webSocketDebuggerUrl);
+    const ws2 = wsHarness.socketsByUrl.get(target2.webSocketDebuggerUrl);
+    assert.equal(ws1.readyState, 1);
+    assert.equal(ws2.readyState, 1);
+
+    // 1. Hold /json/list longer than 450ms so fetchTargetsFromPort times out -> OPEN sockets MUST survive
+    forceBundleChanged = true;
+    const heldPromise = cdpServer.holdNextList();
+    const syncPromise = manager.sync();
+    const release = await heldPromise;
+    await new Promise((r) => setTimeout(r, 520));
+    release();
+    await syncPromise;
+    assert.equal(ws1.readyState, 1, 'Healthy OPEN WS must not be closed on a single /json/list timeout');
+    assert.equal(ws2.readyState, 1);
+
+    // 2. When /json/list succeeds and target2 is genuinely gone, target2 MUST be closed while target1 stays open
+    cdpServer.setTargets([target1]);
+    await manager.sync();
+    assert.equal(ws1.readyState, 1);
+    assert.equal(ws2.readyState, 3, 'Vanished target must be closed when endpoint returns a valid target list');
+  } finally {
+    if (manager) manager.closeAll();
+    wsHarness.restore();
+    cdpServer.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('attachTarget cleans up zombie entry on attach timeout, serializes concurrent updateNewDocScript, and avoids double syncMetrics on bundleChanged', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cdp-lifecycle-'));
+  const portFile = path.join(tmpDir, 'DevToolsActivePort');
+  const cdpServer = createMockCdpServer();
+  const { port } = await cdpServer.start();
+  fs.writeFileSync(portFile, `${port}\n/devtools/browser/test\n`, 'utf8');
+
+  const OrigWebSocket = globalThis.WebSocket;
+  const mockWatch = createMockWatchDir();
+  let manager = null;
+
+  try {
+    let connectAttempt = 0;
+    let addDocCallCount = 0;
+    let metricDomEvalCount = 0;
+    const liveNewDocScripts = new Set();
+    const createdSockets = [];
+
+    class LifecycleMockWS extends EventTarget {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSED = 3;
+      constructor(url) {
+        super();
+        this.url = url;
+        this.attempt = ++connectAttempt;
+        this.closed = false;
+        this.readyState = LifecycleMockWS.CONNECTING;
+        createdSockets.push(this);
+        // Attempt 1 intentionally hangs forever in CONNECTING to verify attachTimeout cleanup
+        if (this.attempt >= 2) {
+          queueMicrotask(() => {
+            if (this.closed) return;
+            this.readyState = LifecycleMockWS.OPEN;
+            this.dispatchEvent(new Event('open'));
+          });
+        }
+      }
+      send(raw) {
+        const msg = JSON.parse(String(raw));
+        if (msg.method === 'Page.addScriptToEvaluateOnNewDocument') {
+          addDocCallCount += 1;
+          const sid = `doc-${addDocCallCount}`;
+          const delay = addDocCallCount === 2 ? 35 : 5;
+          setTimeout(() => {
+            if (this.closed) return;
+            liveNewDocScripts.add(sid);
+            this.dispatchEvent(
+              new MessageEvent('message', { data: JSON.stringify({ id: msg.id, result: { identifier: sid } }) })
+            );
+          }, delay);
+          return;
+        }
+        if (msg.method === 'Page.removeScriptToEvaluateOnNewDocument') {
+          liveNewDocScripts.delete(msg.params.identifier);
+          queueMicrotask(() => {
+            if (this.closed) return;
+            this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id: msg.id, result: {} }) }));
+          });
+          return;
+        }
+        let result = {};
+        if (msg.method === 'Runtime.evaluate') {
+          const expr = String(msg.params?.expression || '');
+          if (expr.includes('__APP_CONFIG__')) {
+            result = { result: { value: true } };
+          } else if (expr.includes('__ag_get_watched_cascade_ids')) {
+            metricDomEvalCount += 1;
+            result = { result: { value: [] } };
+          } else if (expr.includes('__ag_patch_version ===')) {
+            result = { result: { value: true } };
+          } else {
+            result = { result: { value: 'light' } };
+          }
+        }
+        queueMicrotask(() => {
+          if (this.closed) return;
+          this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id: msg.id, result }) }));
+        });
+      }
+      close() {
+        this.closed = true;
+        this.readyState = LifecycleMockWS.CLOSED;
+        queueMicrotask(() => this.dispatchEvent(new Event('close')));
+      }
+    }
+
+    globalThis.WebSocket = LifecycleMockWS;
+
+    const target = {
+      id: 'HOST_LIFE_1',
+      type: 'page',
+      title: 'Antigravity',
+      url: `https://127.0.0.1:${port}/c/life`,
+      webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/HOST_LIFE_1`
+    };
+    cdpServer.setTargets([target]);
+
+    let enabled = true;
+    let bundleChangedFlag = false;
+    let verSeq = 0;
+    const bundleCtrl = {
+      rebuildBundleIfNeeded: () => bundleChangedFlag,
+      updateUserConfig: (patch) => {
+        verSeq += 1;
+        if (patch && typeof patch.enabled === 'boolean') enabled = patch.enabled;
+        return { ok: true };
+      },
+      getState: () => ({
+        cachedInjectScript: `void ${verSeq};`,
+        cachedPatchVersion: `1.5.12-v${verSeq}`,
+        activeConfig: {
+          enabled,
+          allowedOrigins: ['https://127.0.0.1'],
+          modules: { metrics: true, sshRemote: false, promptSuggestions: false },
+          endpoints: [
+            {
+              channel: 'stable',
+              portFile,
+              fallbackPort: null,
+              channelInstalled: true,
+              conversationsDir: tmpDir,
+              lsLogFile: ''
+            }
+          ]
+        }
+      })
+    };
+
+    manager = createCdpManager({
+      bundleCtrl,
+      metricsReader: { parseConversationMetrics: () => null },
+      hasSqlite: () => true,
+      runOnce: false,
+      safeMode: true,
+      attachTimeoutMs: 60,
+      watchDirImpl: mockWatch.watchDirImpl
+    });
+
+    // 1. First sync hits hanging WS -> attachTimeoutMs cleans up zombie entry & closes socket
+    await manager.sync();
+    assert.equal(createdSockets.length, 1);
+    assert.equal(createdSockets[0].closed, true, 'Timed-out unconfirmed WS must be closed');
+
+    // 2. Second sync cleanly re-attaches without permanent deadlock
+    await manager.sync();
+    assert.equal(createdSockets.length, 2);
+    const liveWs = createdSockets[1];
+    assert.equal(liveWs.readyState, LifecycleMockWS.OPEN);
+    assert.equal(liveNewDocScripts.size, 1);
+
+    // 3. Stale close event from old WS #1 must NOT evict live WS #2
+    createdSockets[0].dispatchEvent(new Event('close'));
+    assert.equal(liveWs.readyState, LifecycleMockWS.OPEN);
+
+    // 4. Rapid concurrent __agUpdateSettings must serialize updateNewDocScript with zero leaked scripts
+    liveWs.dispatchEvent(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          method: 'Runtime.bindingCalled',
+          params: { name: '__agUpdateSettings', payload: JSON.stringify({ reqId: 'u1', patch: { telemetryLayout: 'detailed' } }) }
+        })
+      })
+    );
+    liveWs.dispatchEvent(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          method: 'Runtime.bindingCalled',
+          params: { name: '__agUpdateSettings', payload: JSON.stringify({ reqId: 'u2', patch: { telemetryLayout: 'compact' } }) }
+        })
+      })
+    );
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(liveNewDocScripts.size, 1, 'Serialized updateNewDocScript must never leak duplicate scripts');
+
+    // 5. Non-heartbeat sync tick with 0 active cascades skips redundant DOM eval
+    const evalsBeforeIdleSync = metricDomEvalCount;
+    bundleChangedFlag = false;
+    await manager.sync();
+    assert.equal(
+      metricDomEvalCount,
+      evalsBeforeIdleSync,
+      'Empty-cascade non-heartbeat sync tick must skip redundant DOM Runtime.evaluate'
+    );
+
+    // 6. bundleChanged sync runs syncMetricsForSession(true) exactly ONCE (no double call)
+    const evalsBeforeBundleChange = metricDomEvalCount;
+    bundleChangedFlag = true;
+    await manager.sync();
+    assert.equal(
+      metricDomEvalCount - evalsBeforeBundleChange,
+      1,
+      'bundleChanged tick must invoke syncMetricsForSession(true) once instead of twice'
+    );
+  } finally {
+    if (manager) manager.closeAll();
+    globalThis.WebSocket = OrigWebSocket;
+    cdpServer.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('trimLogFileIfOversized and readRecentLsRetryInfo safely bound buffer slices to bytesRead', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-bytesread-'));
+  try {
+    const logPath = path.join(tmpDir, 'daemon.log');
+    fs.writeFileSync(logPath, 'line1\n'.repeat(200), 'utf8');
+    assert.equal(trimLogFileIfOversized(logPath, 512, 128), true);
+    const trimmed = fs.readFileSync(logPath, 'utf8');
+    assert.ok(trimmed.startsWith('[Daemon] Log trimmed at '));
+    assert.ok(trimmed.includes('line1\n'));
+
+    const emptyLs = path.join(tmpDir, 'empty.log');
+    fs.writeFileSync(emptyLs, '', 'utf8');
+    assert.equal(readRecentLsRetryInfo(emptyLs, 0), null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('createCdpManager immediately closes OPEN WebSockets belonging to a channel removed from activeConfig.endpoints', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cdp-channel-switch-'));
+  const stablePortFile = path.join(tmpDir, 'DevToolsActivePort-stable');
+  const insidersPortFile = path.join(tmpDir, 'DevToolsActivePort-insiders');
+  const stableServer = createMockCdpServer();
+  const insidersServer = createMockCdpServer();
+  const { port: stablePort } = await stableServer.start();
+  const { port: insidersPort } = await insidersServer.start();
+  fs.writeFileSync(stablePortFile, `${stablePort}\n/devtools/browser/stable\n`, 'utf8');
+  fs.writeFileSync(insidersPortFile, `${insidersPort}\n/devtools/browser/insiders\n`, 'utf8');
+
+  const wsHarness = createMockWebSocketHarness();
+  const mockWatch = createMockWatchDir();
+  let manager = null;
+
+  try {
+    wsHarness.install();
+    const stableTarget = {
+      id: 'STABLE_HOST',
+      type: 'page',
+      title: 'Antigravity',
+      url: `https://127.0.0.1:${stablePort}/c/s`,
+      webSocketDebuggerUrl: `ws://127.0.0.1:${stablePort}/devtools/page/STABLE_HOST`
+    };
+    const insidersTarget = {
+      id: 'INSIDERS_HOST',
+      type: 'page',
+      title: 'Antigravity - Insiders',
+      url: `https://127.0.0.1:${insidersPort}/c/i`,
+      webSocketDebuggerUrl: `ws://127.0.0.1:${insidersPort}/devtools/page/INSIDERS_HOST`
+    };
+    stableServer.setTargets([stableTarget]);
+    insidersServer.setTargets([insidersTarget]);
+
+    const stableEp = {
+      channel: 'stable',
+      portFile: stablePortFile,
+      fallbackPort: null,
+      channelInstalled: true,
+      conversationsDir: tmpDir,
+      lsLogFile: ''
+    };
+    const insidersEp = {
+      channel: 'insiders',
+      portFile: insidersPortFile,
+      fallbackPort: null,
+      channelInstalled: true,
+      conversationsDir: tmpDir,
+      lsLogFile: ''
+    };
+
+    let currentEndpoints = [stableEp, insidersEp];
+    let forceBundleChanged = false;
+    const bundleCtrl = {
+      rebuildBundleIfNeeded: () => forceBundleChanged,
+      getState: () => ({
+        cachedInjectScript: 'void 0;',
+        cachedPatchVersion: '1.5.12-test',
+        activeConfig: {
+          enabled: true,
+          allowedOrigins: ['https://127.0.0.1'],
+          modules: { metrics: false, sshRemote: false, promptSuggestions: false },
+          endpoints: currentEndpoints
+        }
+      })
+    };
+
+    manager = createCdpManager({
+      bundleCtrl,
+      metricsReader: { parseConversationMetrics: () => null },
+      hasSqlite: () => false,
+      runOnce: false,
+      safeMode: true,
+      watchDirImpl: mockWatch.watchDirImpl
+    });
+
+    await manager.sync();
+    const stableWs = wsHarness.socketsByUrl.get(stableTarget.webSocketDebuggerUrl);
+    const insidersWs = wsHarness.socketsByUrl.get(insidersTarget.webSocketDebuggerUrl);
+    assert.equal(stableWs.readyState, 1);
+    assert.equal(insidersWs.readyState, 1);
+
+    // Switch config from auto (stable + insiders) -> stable only; insiders WS must close immediately
+    currentEndpoints = [stableEp];
+    forceBundleChanged = true;
+    await manager.sync();
+    assert.equal(stableWs.readyState, 1, 'Retained channel WS must stay open');
+    assert.equal(insidersWs.readyState, 3, 'Removed channel OPEN WS must be closed immediately');
+  } finally {
+    if (manager) manager.closeAll();
+    wsHarness.restore();
+    stableServer.close();
+    insidersServer.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('__agUpdateSettings preserves pending full inject when a non-activityView update is immediately followed by an activityView-only update', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cdp-settings-coalesce-'));
+  const portFile = path.join(tmpDir, 'DevToolsActivePort');
+  const cdpServer = createMockCdpServer();
+  const { port } = await cdpServer.start();
+  fs.writeFileSync(portFile, `${port}\n/devtools/browser/test\n`, 'utf8');
+
+  const evalExpressions = [];
+  const wsHarness = createMockWebSocketHarness({
+    onRuntimeEvaluate(expr) {
+      evalExpressions.push(expr);
+      if (expr.includes('window.__APP_CONFIG__')) return { result: { value: true } };
+      if (expr.includes('data-ag-theme-mode')) return { result: { value: 'light' } };
+      if (expr.includes('__ag_get_watched_cascade_ids')) return { result: { value: [] } };
+      return { result: { value: true } };
+    }
+  });
+  const mockWatch = createMockWatchDir();
+  let manager = null;
+
+  try {
+    wsHarness.install();
+    const target = {
+      id: 'HOST_SETTINGS_1',
+      type: 'page',
+      title: 'Antigravity',
+      url: `https://127.0.0.1:${port}/c/settings`,
+      webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/HOST_SETTINGS_1`
+    };
+    cdpServer.setTargets([target]);
+
+    let state = {
+      telemetryLayout: 'compact',
+      activityView: { showPriority: true, showPinned: false, showScheduled: false, unreadOnly: false }
+    };
+    let ver = 0;
+    const bundleCtrl = {
+      rebuildBundleIfNeeded: () => false,
+      updateUserConfig: (patch) => {
+        ver += 1;
+        if (patch.telemetryLayout) state = { ...state, telemetryLayout: patch.telemetryLayout };
+        if (patch.activityView) state = { ...state, activityView: { ...state.activityView, ...patch.activityView } };
+        return { ok: true };
+      },
+      getState: () => ({
+        cachedInjectScript: `window.__ag_injected_layout = ${JSON.stringify(state.telemetryLayout)}; window.__ag_injected_unread = ${JSON.stringify(state.activityView.unreadOnly)};`,
+        cachedPatchVersion: `1.5.12-s${ver}`,
+        activeConfig: {
+          enabled: true,
+          telemetryLayout: state.telemetryLayout,
+          activityView: state.activityView,
+          allowedOrigins: ['https://127.0.0.1'],
+          modules: { metrics: true, sshRemote: false, promptSuggestions: false },
+          endpoints: [
+            {
+              channel: 'stable',
+              portFile,
+              fallbackPort: null,
+              channelInstalled: true,
+              conversationsDir: tmpDir,
+              lsLogFile: ''
+            }
+          ]
+        }
+      })
+    };
+
+    manager = createCdpManager({
+      bundleCtrl,
+      metricsReader: { parseConversationMetrics: () => null },
+      hasSqlite: () => true,
+      runOnce: false,
+      safeMode: true,
+      watchDirImpl: mockWatch.watchDirImpl
+    });
+
+    await manager.sync();
+    const ws = wsHarness.socketsByUrl.get(target.webSocketDebuggerUrl);
+    evalExpressions.length = 0;
+
+    // Enqueue full-reinject settings change (#1) immediately followed by activityView-only change (#2)
+    ws.emitCdpEvent({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agUpdateSettings',
+        payload: JSON.stringify({ reqId: 'req-full', patch: { telemetryLayout: 'detailed' } })
+      }
+    });
+    ws.emitCdpEvent({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agUpdateSettings',
+        payload: JSON.stringify({ reqId: 'req-av', patch: { activityView: { unreadOnly: true } } })
+      }
+    });
+
+    await waitUntil(() => evalExpressions.some((expr) => expr.includes('"req-av"')), 500);
+    const fullInjectExprs = evalExpressions.filter((expr) => expr.includes('window.__ag_injected_layout = "detailed"'));
+    assert.ok(
+      fullInjectExprs.length >= 1,
+      'Full inject for non-activityView update must not be dropped when immediately followed by activityView-only update'
+    );
+    assert.ok(
+      fullInjectExprs[fullInjectExprs.length - 1].includes('window.__ag_injected_unread = true'),
+      'Coalesced full inject must include latest activityView state as well'
+    );
+    assert.ok(
+      evalExpressions.some((expr) => expr.includes('__ag_get_watched_cascade_ids')),
+      'Coalesced full inject must also invoke syncMetricsForSession(true)'
+    );
+  } finally {
+    if (manager) manager.closeAll();
+    wsHarness.restore();
+    cdpServer.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

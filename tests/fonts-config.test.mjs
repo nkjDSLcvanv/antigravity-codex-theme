@@ -11,8 +11,10 @@ import { fileURLToPath } from 'node:url';
 import {
   normalizeFontsConfig,
   readSfntFontMeta,
+  readSfntFontMetaAsync,
   sanitizeConfigPatch,
-  scanUserInstalledFonts
+  scanUserInstalledFonts,
+  scanUserInstalledFontsAsync
 } from '../core/daemon/paths.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -239,7 +241,7 @@ function buildMinimalSfnt(familyName, isMono = false) {
   return out;
 }
 
-test('readSfntFontMeta and scanUserInstalledFonts classify sans and mono fonts cleanly', () => {
+test('readSfntFontMeta and scanUserInstalledFonts classify sans and mono fonts cleanly', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-fonts-test-'));
   try {
     const sansPath = path.join(tmpDir, 'LXGWWenKai.ttf');
@@ -255,6 +257,24 @@ test('readSfntFontMeta and scanUserInstalledFonts classify sans and mono fonts c
 
     const scanned = scanUserInstalledFonts({ dirs: [tmpDir], force: true });
     assert.deepEqual(scanned, { sans: ['LXGW WenKai'], mono: ['Maple Mono'] });
+
+    // Async metadata reader & directory scan match sync output and respect directory mtime cache
+    assert.deepEqual(await readSfntFontMetaAsync(sansPath), [{ family: 'LXGW WenKai', isMono: false }]);
+    assert.deepEqual(await readSfntFontMetaAsync(monoPath), [{ family: 'Maple Mono', isMono: true }]);
+    const scannedAsync1 = await scanUserInstalledFontsAsync({ dirs: [tmpDir] });
+    assert.deepEqual(scannedAsync1, scanned);
+    assert.equal(scannedAsync1, scanned, 'Unchanged font directory mtime must hit shared cache');
+
+    // Adding a new font updates dir mtime (bump explicitly for coarse FS mtime granularity) -> cache refreshes
+    const newMonoPath = path.join(tmpDir, 'JetBrainsMono.ttf');
+    fs.writeFileSync(newMonoPath, buildMinimalSfnt('JetBrains Mono', true));
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(tmpDir, future, future);
+    const scannedAsync2 = await scanUserInstalledFontsAsync({ dirs: [tmpDir] });
+    assert.deepEqual(scannedAsync2, {
+      sans: ['LXGW WenKai'],
+      mono: ['JetBrains Mono', 'Maple Mono']
+    });
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

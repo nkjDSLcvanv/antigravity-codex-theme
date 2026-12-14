@@ -12,7 +12,11 @@ import {
   parsePosixEtimeSeconds,
   stripUtf8Bom
 } from '../core/shared.mjs';
-import { evaluateColdStartDecision, isActiveWalForProcess } from '../core/daemon/cdp-relaunch.mjs';
+import {
+  evaluateColdStartDecision,
+  isActiveWalForProcess,
+  createCdpRelaunchController
+} from '../core/daemon/cdp-relaunch.mjs';
 import { resolveCdpStatus, inspectLiveWindow } from '../core/installer/env.mjs';
 
 test('parsePosixEtimeSeconds parses SS, MM:SS, HH:MM:SS, and D-HH:MM:SS accurately', () => {
@@ -334,4 +338,165 @@ test('inspectLiveWindow rejects foreign apps occupying fallbackPort and falls th
     foreignServer.close();
     agServer.close();
   }
+});
+
+test('createCdpRelaunchController short-circuits exempted & reachable channels on POSIX (darwin/linux) without spawning ps', async () => {
+  for (const platform of ['darwin', 'linux']) {
+    let psCalls = 0;
+    const alivePids = new Set([4242]);
+    const psLine =
+      platform === 'darwin'
+        ? '4242 01:30 /Applications/Antigravity.app/Contents/MacOS/Antigravity\n'
+        : '4242 01:30 /usr/bin/antigravity\n';
+
+    const ctrl = createCdpRelaunchController({
+      platform,
+      isPidAliveImpl: (pid) => alivePids.has(pid),
+      readPortFromFileImpl: () => null,
+      execFileAsyncImpl: async (bin) => {
+        if (bin === 'ps') psCalls += 1;
+        return { status: 0, stdout: psLine };
+      }
+    });
+
+    const activeConfig = {
+      enabled: true,
+      channel: 'stable',
+      modules: { cdpAutoRelaunch: true },
+      endpoints: [{ channel: 'stable', portFile: '', channelInstalled: true, conversationsDir: '' }]
+    };
+
+    // 1. If channel is already reachable, must short-circuit with 0 ps calls
+    await ctrl.maybeAutoRelaunchColdStartWithoutCdp({
+      activeConfig,
+      reachableChannels: new Set(['stable'])
+    });
+    assert.equal(psCalls, 0, `${platform} must not spawn ps when channel is already reachable`);
+
+    // 2. First probe sees 90s uptime -> exempts PID 4242 for stable channel
+    await ctrl.maybeAutoRelaunchColdStartWithoutCdp({
+      activeConfig,
+      reachableChannels: new Set()
+    });
+    assert.equal(psCalls, 1);
+
+    // 3. Subsequent probes while PID 4242 is alive must short-circuit with 0 extra ps calls
+    await ctrl.maybeAutoRelaunchColdStartWithoutCdp({
+      activeConfig,
+      reachableChannels: new Set()
+    });
+    await ctrl.maybeAutoRelaunchColdStartWithoutCdp({
+      activeConfig,
+      reachableChannels: new Set()
+    });
+    assert.equal(psCalls, 1, `${platform} must skip ps while channel host PID is exempted and alive`);
+  }
+});
+
+test('createCdpRelaunchController throttles idle probes when idleWatchersActive, honors forceProbe, and caches transient win32 PIDs', async () => {
+  let nowMs = 1_700_000_000_000;
+  let tasklistCalls = 0;
+  let psCimCalls = 0;
+  const alivePids = new Set([7001, 7002]);
+
+  const ctrl = createCdpRelaunchController({
+    platform: 'win32',
+    idleProbeIntervalMs: 8000,
+    transientSkipTtlMs: 15000,
+    nowMsImpl: () => nowMs,
+    isPidAliveImpl: (pid) => alivePids.has(pid),
+    readPortFromFileImpl: () => null,
+    execFileAsyncImpl: async (bin) => {
+      if (bin === 'tasklist') {
+        tasklistCalls += 1;
+        return {
+          status: 0,
+          stdout: '"Antigravity.exe","7001","Console","1","10,000 K"\r\n"Antigravity.exe","7002","Console","1","10,000 K"\r\n'
+        };
+      }
+      if (bin === 'powershell') {
+        psCimCalls += 1;
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            hosts: [
+              // 7001 has empty exePath (e.g. UAC/restricted), 7002 already has --remote-debugging-port
+              { pid: 7001, name: 'Antigravity.exe', exe: '', cmd: 'Antigravity.exe', elapsedSec: 3 },
+              { pid: 7002, name: 'Antigravity.exe', exe: 'C:\\AG\\Antigravity.exe', cmd: 'Antigravity.exe --remote-debugging-port=0', elapsedSec: 3 }
+            ],
+            nonHostPids: []
+          })
+        };
+      }
+      return { status: 0, stdout: '' };
+    }
+  });
+
+  const activeConfig = {
+    enabled: true,
+    channel: 'stable',
+    modules: { cdpAutoRelaunch: true },
+    endpoints: [{ channel: 'stable', portFile: '', channelInstalled: true, conversationsDir: '' }]
+  };
+
+  // First probe runs tasklist + PowerShell CIM once and caches both PIDs
+  await ctrl.maybeAutoRelaunchColdStartWithoutCdp({
+    activeConfig,
+    reachableChannels: new Set(),
+    idleWatchersActive: true,
+    forceProbe: false
+  });
+  assert.equal(tasklistCalls, 1);
+  assert.equal(psCimCalls, 1);
+
+  // Within idleProbeIntervalMs (8s) with idleWatchersActive=true -> skipped completely
+  nowMs += 2500;
+  await ctrl.maybeAutoRelaunchColdStartWithoutCdp({
+    activeConfig,
+    reachableChannels: new Set(),
+    idleWatchersActive: true,
+    forceProbe: false
+  });
+  assert.equal(tasklistCalls, 1, 'Idle probe within interval must be throttled when idleWatchersActive');
+  assert.equal(psCimCalls, 1);
+
+  // forceProbe=true (from fs.watch cold-start trigger) runs tasklist immediately,
+  // but skips PowerShell CIM because 7001 (empty exePath TTL) & 7002 (hasCdpFlag) are cached!
+  await ctrl.maybeAutoRelaunchColdStartWithoutCdp({
+    activeConfig,
+    reachableChannels: new Set(),
+    idleWatchersActive: true,
+    forceProbe: true
+  });
+  assert.equal(tasklistCalls, 2, 'forceProbe=true must run immediately despite idle throttle');
+  assert.equal(psCimCalls, 1, 'Cached empty-exePath and CDP-flagged PIDs must not re-invoke PowerShell CIM');
+});
+
+test('createCdpRelaunchController guards concurrent async probes with inFlight lock', async () => {
+  let psCalls = 0;
+  let releaseProbe;
+  const ctrl = createCdpRelaunchController({
+    platform: 'linux',
+    isPidAliveImpl: () => false,
+    readPortFromFileImpl: () => null,
+    execFileAsyncImpl: () =>
+      new Promise((resolve) => {
+        psCalls += 1;
+        releaseProbe = () => resolve({ status: 0, stdout: '' });
+      })
+  });
+
+  const activeConfig = {
+    enabled: true,
+    channel: 'stable',
+    modules: { cdpAutoRelaunch: true },
+    endpoints: [{ channel: 'stable', portFile: '', channelInstalled: true, conversationsDir: '' }]
+  };
+
+  const p1 = ctrl.maybeAutoRelaunchColdStartWithoutCdp({ activeConfig, reachableChannels: new Set() });
+  const p2 = ctrl.maybeAutoRelaunchColdStartWithoutCdp({ activeConfig, reachableChannels: new Set() });
+  assert.equal(await p2, false, 'Overlapping call while probe is in-flight must short-circuit');
+  assert.equal(psCalls, 1);
+  releaseProbe();
+  assert.equal(await p1, false);
 });
