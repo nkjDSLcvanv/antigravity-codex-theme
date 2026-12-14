@@ -9,7 +9,8 @@ import {
   extractStepStartMs,
   extractUserStepSig,
   extractStep17Message,
-  isCancelText
+  isCancelText,
+  toBufferView
 } from './protobuf.mjs';
 import { readRecentLsRetryInfo } from './ls-log.mjs';
 import {
@@ -35,6 +36,7 @@ export function getDbSignature(cascadeId, conversationsDir) {
 
 export function createMetricsReader({ getDatabaseSync, getConfig }) {
   const metricsCache = new Map();
+  const dbSnapshotCache = new Map();
   const incrementalMetricsMap = new Map();
   const MAX_METRICS_CACHE_SIZE = 30;
 
@@ -45,8 +47,18 @@ export function createMetricsReader({ getDatabaseSync, getConfig }) {
       const oldestKey = metricsCache.keys().next().value;
       if (oldestKey) {
         metricsCache.delete(oldestKey);
+        dbSnapshotCache.delete(oldestKey);
         incrementalMetricsMap.delete(oldestKey);
       }
+    }
+  }
+
+  function setDbSnapshotCache(dbPath, snap) {
+    if (dbSnapshotCache.has(dbPath)) dbSnapshotCache.delete(dbPath);
+    dbSnapshotCache.set(dbPath, snap);
+    if (dbSnapshotCache.size > MAX_METRICS_CACHE_SIZE) {
+      const oldestKey = dbSnapshotCache.keys().next().value;
+      if (oldestKey) dbSnapshotCache.delete(oldestKey);
     }
   }
 
@@ -89,175 +101,215 @@ export function createMetricsReader({ getDatabaseSync, getConfig }) {
 
     let db;
     try {
-      db = customOpenDb ? customOpenDb() : new DatabaseSync(dbPath, { readOnly: true, timeout: 200 });
-      const metaStat = db.prepare('SELECT COUNT(*) AS cnt, COALESCE(MAX(idx), -1) AS maxIdx FROM gen_metadata').get();
-      const rowCount = metaStat?.cnt ?? 0;
-      const maxIdx = metaStat?.maxIdx ?? -1;
-      if (rowCount === 0 || maxIdx < 0) {
-        db.close();
-        db = null;
-        incrementalMetricsMap.delete(dbPath);
-        const emptyPayload = { cid: cascadeId, cascadeId, hasData: false, sig };
-        setMetricsCache(dbPath, { sig, payload: emptyPayload });
-        return emptyPayload;
-      }
-
-      const userStepRows = db.prepare('SELECT idx FROM steps WHERE step_type = 14 ORDER BY idx ASC').all();
-      const userStepIdxs = userStepRows.map((row) => row.idx);
-      const userStepsCount = userStepIdxs.length;
-      const lastUserStepIdx = userStepsCount > 0 ? userStepIdxs[userStepsCount - 1] : -1;
-      const lastUserMetaRow =
-        lastUserStepIdx >= 0
-          ? db.prepare('SELECT metadata, length(step_payload) AS plen FROM steps WHERE idx = ?').get(lastUserStepIdx)
-          : null;
-      const lastUserStepSig = extractUserStepSig(lastUserStepIdx, lastUserMetaRow);
-
-      const stepStat = db.prepare('SELECT COUNT(*) AS cnt, COALESCE(MAX(idx), -1) AS maxIdx FROM steps').get();
-      const totalStepsCount = stepStat?.cnt ?? 0;
-      const maxStepIdxAll = stepStat?.maxIdx ?? -1;
-
-      const lastCpRow = db
-        .prepare('SELECT idx, status, metadata, step_payload FROM steps WHERE step_type = 23 AND status = 3 ORDER BY idx DESC LIMIT 1')
-        .get();
-      const lastCheckpoint = parseCheckpointStepInfo(lastCpRow);
-      const lastCheckpointIdx = lastCheckpoint ? lastCheckpoint.idx : -1;
-
-      const activeStepRows = db
-        .prepare('SELECT idx, step_type, status, metadata, length(step_payload) AS plen FROM steps WHERE status IN (1, 2, 8, 9, 11) ORDER BY idx DESC LIMIT 10')
-        .all();
-
-      const lastModelStepRow = db
-        .prepare('SELECT idx, step_type, status, error_details, step_payload, metadata FROM steps WHERE step_type IN (15, 17, 23) ORDER BY idx DESC LIMIT 1')
-        .get();
-
-      const latestNonUserStep = db
-        .prepare('SELECT idx, step_type, status, error_details, step_payload, metadata FROM steps WHERE step_type != 14 ORDER BY idx DESC LIMIT 1')
-        .get();
-
-      const lastGenMetaRow = db.prepare('SELECT size, length(data) AS dlen FROM gen_metadata WHERE idx = ?').get(maxIdx);
-      const lastGenSig = lastGenMetaRow ? `${maxIdx}:${lastGenMetaRow.size}:${lastGenMetaRow.dlen}` : '';
-
-      const turnStat = db.prepare('SELECT COUNT(*) AS cnt FROM steps WHERE step_type = 15 AND idx > ?').get(lastUserStepIdx);
-      const rawTurnSteps = turnStat?.cnt ?? 0;
-
-      let inc = incrementalMetricsMap.get(dbPath);
-      if (
-        inc &&
-        (typeof inc.totalCacheWrite !== 'number' ||
-          (inc.items.length > 0 &&
-            (typeof inc.items[0].modelName !== 'string' || typeof inc.items[0].errCode !== 'number')) ||
-          typeof inc.lastGenSig !== 'string' ||
-          rowCount < inc.rowCount ||
-          maxIdx < inc.maxIdx ||
-          totalStepsCount < inc.totalStepsCount ||
-          maxStepIdxAll < inc.maxStepIdxAll ||
-          userStepsCount < inc.userStepsCount ||
-          lastUserStepIdx < inc.lastUserStepIdx ||
-          lastCheckpointIdx < inc.lastCheckpointIdx ||
-          (lastUserStepIdx === inc.lastUserStepIdx && lastUserStepSig !== inc.lastUserStepSig) ||
-          (rowCount === inc.rowCount && maxIdx === inc.maxIdx && lastGenSig !== inc.lastGenSig) ||
-          (lastUserStepIdx !== inc.lastUserStepIdx && userStepsCount <= inc.userStepsCount))
-      ) {
-        inc = null;
-      }
-
-      if (inc) {
-        const startIdx = inc.maxIdx;
-        const deltaRows = db.prepare('SELECT idx, data FROM gen_metadata WHERE idx >= ? ORDER BY idx ASC').all(startIdx);
-        while (inc.items.length > 0 && inc.items[inc.items.length - 1].idx >= startIdx) {
-          const popped = inc.items.pop();
-          inc.totalIn -= popped.inTok;
-          inc.totalCacheWrite -= popped.cacheWrite;
-          inc.totalCache -= popped.cacheRead;
-          inc.totalOut -= popped.outTok;
-          inc.totalThink -= popped.thinkTok;
-          inc.totalResp -= popped.respTok;
+      let snap = dbSnapshotCache.get(dbPath);
+      if (!snap || snap.rawDbSig !== rawDbSig) {
+        db = customOpenDb ? customOpenDb() : new DatabaseSync(dbPath, { readOnly: true, timeout: 200 });
+        if (!customOpenDb && typeof db.exec === 'function') {
+          db.exec('BEGIN');
         }
-        while (inc.validItems.length > 0 && inc.validItems[inc.validItems.length - 1].idx >= startIdx) {
-          inc.validItems.pop();
+        const metaStat = db.prepare('SELECT COUNT(*) AS cnt, COALESCE(MAX(idx), -1) AS maxIdx FROM gen_metadata').get();
+        const rowCount = metaStat?.cnt ?? 0;
+        const maxIdx = metaStat?.maxIdx ?? -1;
+        if (rowCount === 0 || maxIdx < 0) {
+          db.close();
+          db = null;
+          incrementalMetricsMap.delete(dbPath);
+          setDbSnapshotCache(dbPath, { rawDbSig, empty: true });
+          const emptyPayload = { cid: cascadeId, cascadeId, hasData: false, sig };
+          setMetricsCache(dbPath, { sig, payload: emptyPayload });
+          return emptyPayload;
         }
-        if (inc.items.length + deltaRows.length === rowCount) {
-          for (let i = 0; i < deltaRows.length; i++) {
-            const p = parseGenMetadataRow(deltaRows[i]);
-            inc.items.push(p);
-            inc.totalIn += p.inTok;
-            inc.totalCacheWrite += p.cacheWrite;
-            inc.totalCache += p.cacheRead;
-            inc.totalOut += p.outTok;
-            inc.totalThink += p.thinkTok;
-            inc.totalResp += p.respTok;
-            if (p.ctx > 0 || p.outTok > 0) {
-              inc.validItems.push(p);
-            }
-          }
-          inc.rowCount = rowCount;
-          inc.maxIdx = maxIdx;
-          inc.userStepsCount = userStepsCount;
-          inc.lastUserStepIdx = lastUserStepIdx;
-          inc.lastUserStepSig = lastUserStepSig;
-          inc.totalStepsCount = totalStepsCount;
-          inc.maxStepIdxAll = maxStepIdxAll;
-          inc.lastCheckpointIdx = lastCheckpointIdx;
-          inc.lastGenSig = lastGenSig;
-        } else {
+
+        const userStepRows = db.prepare('SELECT idx FROM steps WHERE step_type = 14 ORDER BY idx ASC').all();
+        const userStepIdxs = userStepRows.map((row) => row.idx);
+        const userStepsCount = userStepIdxs.length;
+        const lastUserStepIdx = userStepsCount > 0 ? userStepIdxs[userStepsCount - 1] : -1;
+        const lastUserMetaRow =
+          lastUserStepIdx >= 0
+            ? db.prepare('SELECT metadata, length(step_payload) AS plen FROM steps WHERE idx = ?').get(lastUserStepIdx)
+            : null;
+        const lastUserStepSig = extractUserStepSig(lastUserStepIdx, lastUserMetaRow);
+
+        const stepStat = db.prepare('SELECT COUNT(*) AS cnt, COALESCE(MAX(idx), -1) AS maxIdx FROM steps').get();
+        const totalStepsCount = stepStat?.cnt ?? 0;
+        const maxStepIdxAll = stepStat?.maxIdx ?? -1;
+
+        const lastCpRow = db
+          .prepare('SELECT idx, status, metadata, step_payload FROM steps WHERE step_type = 23 AND status = 3 ORDER BY idx DESC LIMIT 1')
+          .get();
+        const lastCheckpoint = parseCheckpointStepInfo(lastCpRow);
+        const lastCheckpointIdx = lastCheckpoint ? lastCheckpoint.idx : -1;
+
+        const activeStepRows = db
+          .prepare('SELECT idx, step_type, status, metadata, length(step_payload) AS plen FROM steps WHERE status IN (1, 2, 8, 9, 11) ORDER BY idx DESC LIMIT 10')
+          .all();
+
+        const lastModelStepRow = db
+          .prepare('SELECT idx, step_type, status, error_details FROM steps WHERE step_type IN (15, 17, 23) ORDER BY idx DESC LIMIT 1')
+          .get();
+
+        const latestNonUserStep = db
+          .prepare(
+            'SELECT idx, step_type, status, error_details, ' +
+              'CASE WHEN step_type = 17 THEN step_payload ELSE NULL END AS step_payload, ' +
+              'CASE WHEN step_type = 17 THEN metadata ELSE NULL END AS metadata ' +
+              'FROM steps WHERE step_type != 14 ORDER BY idx DESC LIMIT 1'
+          )
+          .get();
+
+        const lastGenMetaRow = db.prepare('SELECT size, length(data) AS dlen FROM gen_metadata WHERE idx = ?').get(maxIdx);
+        const lastGenSig = lastGenMetaRow ? `${maxIdx}:${lastGenMetaRow.size}:${lastGenMetaRow.dlen}` : '';
+
+        const turnStat = db.prepare('SELECT COUNT(*) AS cnt FROM steps WHERE step_type = 15 AND idx > ?').get(lastUserStepIdx);
+        const rawTurnSteps = turnStat?.cnt ?? 0;
+
+        let inc = incrementalMetricsMap.get(dbPath);
+        if (
+          inc &&
+          (typeof inc.totalCacheWrite !== 'number' ||
+            (inc.items.length > 0 &&
+              (typeof inc.items[0].modelName !== 'string' || typeof inc.items[0].errCode !== 'number')) ||
+            typeof inc.lastGenSig !== 'string' ||
+            rowCount < inc.rowCount ||
+            maxIdx < inc.maxIdx ||
+            totalStepsCount < inc.totalStepsCount ||
+            maxStepIdxAll < inc.maxStepIdxAll ||
+            userStepsCount < inc.userStepsCount ||
+            lastUserStepIdx < inc.lastUserStepIdx ||
+            lastCheckpointIdx < inc.lastCheckpointIdx ||
+            (lastUserStepIdx === inc.lastUserStepIdx && lastUserStepSig !== inc.lastUserStepSig) ||
+            (rowCount === inc.rowCount && maxIdx === inc.maxIdx && lastGenSig !== inc.lastGenSig) ||
+            (lastUserStepIdx !== inc.lastUserStepIdx && userStepsCount <= inc.userStepsCount))
+        ) {
           inc = null;
         }
-      }
 
-      if (!inc) {
-        const rows = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx ASC').all();
-        const items = [];
-        const validItems = [];
-        let totalIn = 0;
-        let totalCacheWrite = 0;
-        let totalCache = 0;
-        let totalOut = 0;
-        let totalThink = 0;
-        let totalResp = 0;
-        for (let i = 0; i < rows.length; i++) {
-          const p = parseGenMetadataRow(rows[i]);
-          items.push(p);
-          totalIn += p.inTok;
-          totalCacheWrite += p.cacheWrite;
-          totalCache += p.cacheRead;
-          totalOut += p.outTok;
-          totalThink += p.thinkTok;
-          totalResp += p.respTok;
-          if (p.ctx > 0 || p.outTok > 0) {
-            validItems.push(p);
+        if (inc) {
+          const startIdx = inc.maxIdx;
+          const deltaRows = db.prepare('SELECT idx, data FROM gen_metadata WHERE idx >= ? ORDER BY idx ASC').all(startIdx);
+          while (inc.items.length > 0 && inc.items[inc.items.length - 1].idx >= startIdx) {
+            const popped = inc.items.pop();
+            inc.totalIn -= popped.inTok;
+            inc.totalCacheWrite -= popped.cacheWrite;
+            inc.totalCache -= popped.cacheRead;
+            inc.totalOut -= popped.outTok;
+            inc.totalThink -= popped.thinkTok;
+            inc.totalResp -= popped.respTok;
+          }
+          while (inc.validItems.length > 0 && inc.validItems[inc.validItems.length - 1].idx >= startIdx) {
+            inc.validItems.pop();
+          }
+          if (inc.items.length + deltaRows.length === rowCount) {
+            for (let i = 0; i < deltaRows.length; i++) {
+              const p = parseGenMetadataRow(deltaRows[i]);
+              inc.items.push(p);
+              inc.totalIn += p.inTok;
+              inc.totalCacheWrite += p.cacheWrite;
+              inc.totalCache += p.cacheRead;
+              inc.totalOut += p.outTok;
+              inc.totalThink += p.thinkTok;
+              inc.totalResp += p.respTok;
+              if (p.ctx > 0 || p.outTok > 0) {
+                inc.validItems.push(p);
+              }
+            }
+            inc.rowCount = rowCount;
+            inc.maxIdx = maxIdx;
+            inc.userStepsCount = userStepsCount;
+            inc.lastUserStepIdx = lastUserStepIdx;
+            inc.lastUserStepSig = lastUserStepSig;
+            inc.totalStepsCount = totalStepsCount;
+            inc.maxStepIdxAll = maxStepIdxAll;
+            inc.lastCheckpointIdx = lastCheckpointIdx;
+            inc.lastGenSig = lastGenSig;
+          } else {
+            inc = null;
           }
         }
-        inc = {
-          rowCount: rows.length,
-          maxIdx: rows.length > 0 ? rows[rows.length - 1].idx : -1,
+
+        if (!inc) {
+          const rows = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx ASC').all();
+          const items = [];
+          const validItems = [];
+          let totalIn = 0;
+          let totalCacheWrite = 0;
+          let totalCache = 0;
+          let totalOut = 0;
+          let totalThink = 0;
+          let totalResp = 0;
+          for (let i = 0; i < rows.length; i++) {
+            const p = parseGenMetadataRow(rows[i]);
+            items.push(p);
+            totalIn += p.inTok;
+            totalCacheWrite += p.cacheWrite;
+            totalCache += p.cacheRead;
+            totalOut += p.outTok;
+            totalThink += p.thinkTok;
+            totalResp += p.respTok;
+            if (p.ctx > 0 || p.outTok > 0) {
+              validItems.push(p);
+            }
+          }
+          inc = {
+            rowCount: rows.length,
+            maxIdx: rows.length > 0 ? rows[rows.length - 1].idx : -1,
+            userStepsCount,
+            lastUserStepIdx,
+            lastUserStepSig,
+            totalStepsCount,
+            maxStepIdxAll,
+            lastCheckpointIdx,
+            lastGenSig,
+            items,
+            validItems,
+            totalIn,
+            totalCacheWrite,
+            totalCache,
+            totalOut,
+            totalThink,
+            totalResp
+          };
+        }
+
+        db.close();
+        db = null;
+        setIncrementalMetrics(dbPath, inc);
+        snap = {
+          rawDbSig,
+          empty: inc.validItems.length === 0,
+          inc,
+          userStepIdxs,
           userStepsCount,
           lastUserStepIdx,
-          lastUserStepSig,
           totalStepsCount,
-          maxStepIdxAll,
-          lastCheckpointIdx,
-          lastGenSig,
-          items,
-          validItems,
-          totalIn,
-          totalCacheWrite,
-          totalCache,
-          totalOut,
-          totalThink,
-          totalResp
+          lastCheckpoint,
+          activeStepRows,
+          lastModelStepRow,
+          latestNonUserStep,
+          rawTurnSteps
         };
+        setDbSnapshotCache(dbPath, snap);
       }
 
-      db.close();
-      db = null;
-      setIncrementalMetrics(dbPath, inc);
-
-      const { validItems: valid, totalIn, totalCacheWrite, totalCache, totalOut, totalThink, totalResp } = inc;
-      if (valid.length === 0) {
+      if (snap.empty) {
         const emptyPayload = { cid: cascadeId, cascadeId, hasData: false, sig };
         setMetricsCache(dbPath, { sig, payload: emptyPayload });
         return emptyPayload;
       }
+
+      const {
+        inc,
+        userStepIdxs,
+        userStepsCount,
+        lastUserStepIdx,
+        totalStepsCount,
+        lastCheckpoint,
+        activeStepRows,
+        lastModelStepRow,
+        latestNonUserStep,
+        rawTurnSteps
+      } = snap;
+      const { validItems: valid, totalIn, totalCacheWrite, totalCache, totalOut, totalThink, totalResp } = inc;
 
       let turnSlice;
       if (lastUserStepIdx >= 0 && valid.some((it) => it.maxStepIdx >= 0)) {
@@ -383,7 +435,7 @@ export function createMetricsReader({ getDatabaseSync, getConfig }) {
       if (lastModelStepRow && lastModelStepRow.idx >= lastUserStepIdx) {
         if (lastModelStepRow.status === 7) {
           const rawDetail = lastModelStepRow.error_details
-            ? Buffer.from(lastModelStepRow.error_details)
+            ? toBufferView(lastModelStepRow.error_details)
                 .toString('utf8')
                 .replace(/[^\x20-\x7e\u4e00-\u9fff]+/g, ' ')
                 .trim()

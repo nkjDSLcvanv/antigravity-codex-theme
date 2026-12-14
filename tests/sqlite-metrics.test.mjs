@@ -20,9 +20,21 @@ function makeCascadeId(n) {
   return `bbbbbbbb-1234-4321-abcd-${String(n).padStart(12, '0')}`;
 }
 
+const dirOpenDbs = new Map();
+
 function createTempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-sqlite-metrics-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  dirOpenDbs.set(dir, new Set());
+  t.after(() => {
+    const dbs = dirOpenDbs.get(dir);
+    dirOpenDbs.delete(dir);
+    if (dbs) {
+      for (const db of dbs) {
+        try { db.close(); } catch {}
+      }
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
   return dir;
 }
 
@@ -85,6 +97,7 @@ function buildStepTimestampMeta(sec, nanos = 0) {
 function openWalConversationDb(dir, cascadeId) {
   const dbPath = path.join(dir, `${cascadeId}.db`);
   const db = new DatabaseSync(dbPath);
+  dirOpenDbs.get(dir)?.add(db);
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA wal_autocheckpoint = 0;
@@ -119,7 +132,6 @@ test('parseConversationMetrics extracts multi-turn token, step, context, and mod
   const dir = createTempDir(t);
   const cascadeId = makeCascadeId(1);
   const { db, dbPath } = openWalConversationDb(dir, cascadeId);
-  t.after(() => db.close());
 
   insertStepRow(db, 1, 14, 3, { metadata: buildStepTimestampMeta(1700000100), stepPayload: Buffer.from('turn1') });
   insertStepRow(db, 2, 15, 3, { metadata: buildStepTimestampMeta(1700000101) });
@@ -223,7 +235,6 @@ test('signature cache hit skips redundant re-query and incremental WAL writes up
   const dir = createTempDir(t);
   const cascadeId = makeCascadeId(2);
   const { db, dbPath } = openWalConversationDb(dir, cascadeId);
-  t.after(() => db.close());
 
   insertStepRow(db, 1, 14, 3, { metadata: buildStepTimestampMeta(1700001000), stepPayload: Buffer.from('q1') });
   insertStepRow(db, 2, 15, 3, { metadata: buildStepTimestampMeta(1700001001) });
@@ -318,7 +329,6 @@ test('WAL checkpoint (TRUNCATE) and step-shrink compaction rebuild clean state w
   const dir = createTempDir(t);
   const cascadeId = makeCascadeId(3);
   const { db, dbPath } = openWalConversationDb(dir, cascadeId);
-  t.after(() => db.close());
 
   insertStepRow(db, 1, 14, 3, { metadata: buildStepTimestampMeta(1700003000), stepPayload: Buffer.from('s1') });
   insertStepRow(db, 2, 15, 3, { metadata: buildStepTimestampMeta(1700003001) });
@@ -438,7 +448,6 @@ test('handles missing DB, invalid cascadeId, corrupt SQLite file, and corrupt pr
   // 4. Real WAL DB containing only corrupt protobuf bytes
   const corruptProtoId = makeCascadeId(12);
   const { db: dbOnlyCorrupt } = openWalConversationDb(dir, corruptProtoId);
-  t.after(() => dbOnlyCorrupt.close());
   insertStepRow(dbOnlyCorrupt, 1, 14, 3);
   insertGenRow(dbOnlyCorrupt, 0, Buffer.from([0x0a, 0x7f, 0xff, 0xff]));
   const onlyCorruptRes = reader.parseConversationMetrics(corruptProtoId, dir);
@@ -447,7 +456,6 @@ test('handles missing DB, invalid cascadeId, corrupt SQLite file, and corrupt pr
   // 5. Real WAL DB with a corrupt row mixed with a valid row
   const mixedProtoId = makeCascadeId(13);
   const { db: dbMixed } = openWalConversationDb(dir, mixedProtoId);
-  t.after(() => dbMixed.close());
   insertStepRow(dbMixed, 1, 14, 3, { metadata: buildStepTimestampMeta(1700004000) });
   insertStepRow(dbMixed, 2, 15, 3, { metadata: buildStepTimestampMeta(1700004001) });
   insertGenRow(dbMixed, 0, Buffer.from([0x0a, 0x7f, 0x12, 0x50]));
@@ -475,7 +483,6 @@ test('telemetryCacheMode toggles between session, step, and uncached fallback', 
   const dir = createTempDir(t);
   const cascadeId = makeCascadeId(4);
   const { db } = openWalConversationDb(dir, cascadeId);
-  t.after(() => db.close());
 
   insertStepRow(db, 1, 14, 3, { metadata: buildStepTimestampMeta(1700005000) });
   insertStepRow(db, 2, 15, 3, { metadata: buildStepTimestampMeta(1700005001) });
@@ -524,4 +531,77 @@ test('telemetryCacheMode toggles between session, step, and uncached fallback', 
   const uncachedRes = reader.parseConversationMetrics(cascadeId, dir);
   assert.equal(uncachedRes.sig, sessionRes.sig);
   assert.ok(uncachedRes.inlineHtml.includes('Cache 45.0%'));
+});
+
+test('lsSig or layout-only changes reuse cached DB snapshot without reopening SQLite, and real DB reads use BEGIN snapshot without fetching non-step17 payloads', (t) => {
+  const dir = createTempDir(t);
+  const cascadeId = makeCascadeId(5);
+  const { db } = openWalConversationDb(dir, cascadeId);
+
+  insertStepRow(db, 1, 14, 3, { metadata: buildStepTimestampMeta(1700006000), stepPayload: Buffer.from('prompt') });
+  insertStepRow(db, 2, 15, 3, { metadata: buildStepTimestampMeta(1700006001), stepPayload: Buffer.alloc(65536, 0x41) });
+  insertGenRow(
+    db,
+    0,
+    buildGenMetadataPayload({
+      inTok: 1200,
+      cacheRead: 2800,
+      outTok: 300,
+      ttftSec: 1,
+      streamSec: 2,
+      modelName: 'Gemini 4 Neon (High)',
+      stepIdxs: [2]
+    })
+  );
+
+  let openCount = 0;
+  let execSqls = [];
+  let preparedSqls = [];
+  class SpyDatabaseSync extends DatabaseSync {
+    constructor(filePath, options) {
+      openCount += 1;
+      super(filePath, options);
+    }
+    exec(sql) {
+      execSqls.push(sql);
+      return super.exec(sql);
+    }
+    prepare(sql) {
+      preparedSqls.push(sql);
+      return super.prepare(sql);
+    }
+  }
+
+  let layout = 'compact';
+  let cacheMode = 'session';
+  const reader = createMetricsReader({
+    getDatabaseSync: () => SpyDatabaseSync,
+    getConfig: () => ({ telemetryLayout: layout, telemetryCacheMode: cacheMode })
+  });
+
+  const first = reader.parseConversationMetrics(cascadeId, dir, { lsLogFile: '', lsSig: '100:1' });
+  assert.equal(first.hasData, true);
+  assert.equal(openCount, 1);
+  assert.ok(execSqls.includes('BEGIN'), 'local real DB read must open a read snapshot transaction');
+  assert.ok(
+    preparedSqls.some((s) => s.includes('CASE WHEN step_type = 17 THEN step_payload ELSE NULL END')),
+    'latestNonUserStep query must avoid reading step_payload for non-step17 rows'
+  );
+  assert.ok(
+    !preparedSqls.some((s) => s.includes('WHERE step_type IN (15, 17, 23)') && s.includes('step_payload')),
+    'lastModelStepRow query must omit unused step_payload column'
+  );
+
+  // Changing lsSig alone must NOT reopen SQLite
+  const second = reader.parseConversationMetrics(cascadeId, dir, { lsLogFile: '', lsSig: '100:2' });
+  assert.equal(openCount, 1, 'lsSig-only change must reuse DB snapshot without reopening SQLite');
+  assert.notEqual(second.sig, first.sig);
+  assert.equal(second.stats.outTok, 300);
+
+  // Changing telemetryLayout & telemetryCacheMode must NOT reopen SQLite either
+  layout = 'detailed';
+  cacheMode = 'step';
+  const third = reader.parseConversationMetrics(cascadeId, dir, { lsLogFile: '', lsSig: '100:2' });
+  assert.equal(openCount, 1, 'layout/cacheMode change must reuse DB snapshot without reopening SQLite');
+  assert.ok(third.inlineHtml.includes('TTFT'));
 });

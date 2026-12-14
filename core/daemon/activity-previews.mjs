@@ -5,9 +5,19 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { setImmediate as yieldToDaemon } from 'node:timers/promises';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CANCEL_TEXT_RE = /\b(cancel(?:led|ed)?|aborted|user\s+cancel|stop\s+requested)\b|用户已取消|已取消/i;
+
+function toBufferView(bytes) {
+  if (!bytes) return Buffer.alloc(0);
+  if (Buffer.isBuffer(bytes)) return bytes;
+  if (bytes instanceof Uint8Array) {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  }
+  return Buffer.from(bytes);
+}
 
 function parseProtoMap(buf) {
   const out = new Map();
@@ -137,7 +147,7 @@ export function stripMarkdownToPreview(rawText, maxChars = 220) {
 
 export function extractAssistantTextFromStepPayload(stepPayload) {
   if (!stepPayload || typeof stepPayload.length !== 'number' || stepPayload.length === 0) return '';
-  const buf = Buffer.isBuffer(stepPayload) ? stepPayload : Buffer.from(stepPayload);
+  const buf = toBufferView(stepPayload);
   const top = parseProtoMap(buf);
   const plannerRaw = top.get(20);
   if (!(plannerRaw instanceof Uint8Array) || plannerRaw.length === 0) return '';
@@ -145,12 +155,12 @@ export function extractAssistantTextFromStepPayload(stepPayload) {
   // Field 8 = modifiedResponse (final displayed reply), Field 1 = response; skip Field 3 (thought/analysis)
   const preferred = planner.get(8);
   if (preferred instanceof Uint8Array && preferred.length > 0) {
-    const txt = Buffer.from(preferred).toString('utf8').trim();
+    const txt = toBufferView(preferred).toString('utf8').trim();
     if (txt) return txt;
   }
   const fallback = planner.get(1);
   if (fallback instanceof Uint8Array && fallback.length > 0) {
-    const txt = Buffer.from(fallback).toString('utf8').trim();
+    const txt = toBufferView(fallback).toString('utf8').trim();
     if (txt) return txt;
   }
   return '';
@@ -162,8 +172,8 @@ function isErrorStepWithoutCancel(stepRow) {
   if (!isErr) return false;
   try {
     const rawParts = [];
-    if (stepRow.error_details) rawParts.push(Buffer.from(stepRow.error_details).toString('utf8'));
-    if (stepRow.step_payload) rawParts.push(Buffer.from(stepRow.step_payload).toString('utf8'));
+    if (stepRow.error_details) rawParts.push(toBufferView(stepRow.error_details).toString('utf8'));
+    if (stepRow.step_payload) rawParts.push(toBufferView(stepRow.step_payload).toString('utf8'));
     const joined = rawParts.join(' ');
     if (joined && CANCEL_TEXT_RE.test(joined)) return false;
   } catch {}
@@ -201,7 +211,12 @@ export function extractLatestMessagePreviewFromDb(db, { maxChars = 220 } = {}) {
 
   try {
     const tailRow = db
-      .prepare('SELECT idx, step_type, status, error_details, step_payload FROM steps WHERE step_type != 14 ORDER BY idx DESC LIMIT 1')
+      .prepare(
+        'SELECT idx, step_type, status, ' +
+          'CASE WHEN step_type = 17 OR status = 7 THEN error_details ELSE NULL END AS error_details, ' +
+          'CASE WHEN step_type = 17 OR status = 7 THEN step_payload ELSE NULL END AS step_payload ' +
+          'FROM steps WHERE step_type != 14 ORDER BY idx DESC LIMIT 1'
+      )
       .get();
     if (tailRow) {
       if (typeof tailRow.idx === 'number' && tailRow.idx > latestStepIdx) {
@@ -227,26 +242,29 @@ export function createActivityPreviewReader({ getDatabaseSync, maxCacheSize = 12
     }
   }
 
-  function readPreviewForConversation(cascadeId, conversationsDir, { openDb = null, maxChars = 220 } = {}) {
-    if (!cascadeId || !UUID_RE.test(cascadeId)) return null;
+  function readPreviewWithStatus(cascadeId, conversationsDir, { openDb = null, maxChars = 220 } = {}) {
+    if (!cascadeId || !UUID_RE.test(cascadeId)) return { entry: null, openedDb: false };
     const DatabaseSync = typeof openDb === 'function' ? null : typeof getDatabaseSync === 'function' ? getDatabaseSync() : null;
-    if (!openDb && !DatabaseSync) return null;
+    if (!openDb && !DatabaseSync) return { entry: null, openedDb: false };
 
     const sig = typeof openDb === 'function' ? '' : getActivityDbSignature(cascadeId, conversationsDir);
     if (!openDb && !sig) {
-      return { text: '', hasError: false, latestStepIdx: -1, sig: '' };
+      return { entry: { text: '', hasError: false, latestStepIdx: -1, sig: '' }, openedDb: false };
     }
 
     const cacheKey = `${conversationsDir || ''}/${cascadeId}`;
     if (sig) {
       const cached = cache.get(cacheKey);
-      if (cached && cached.sig === sig) return cached;
+      if (cached && cached.sig === sig) return { entry: cached, openedDb: false };
     }
 
     let db = null;
     try {
       const dbPath = path.join(conversationsDir, `${cascadeId}.db`);
       db = typeof openDb === 'function' ? openDb() : new DatabaseSync(dbPath, { readOnly: true, timeout: 150 });
+      if (typeof openDb !== 'function' && typeof db.exec === 'function') {
+        try { db.exec('BEGIN'); } catch {}
+      }
       const extracted = extractLatestMessagePreviewFromDb(db, { maxChars });
       const entry = {
         text: extracted.text,
@@ -255,10 +273,10 @@ export function createActivityPreviewReader({ getDatabaseSync, maxCacheSize = 12
         sig: sig || 'custom'
       };
       if (sig) setCache(cacheKey, entry);
-      return entry;
+      return { entry, openedDb: true };
     } catch {
       const stale = cache.get(cacheKey);
-      return stale || { text: '', hasError: false, latestStepIdx: -1, sig: '' };
+      return { entry: stale || { text: '', hasError: false, latestStepIdx: -1, sig: '' }, openedDb: true };
     } finally {
       if (db) {
         try {
@@ -266,6 +284,10 @@ export function createActivityPreviewReader({ getDatabaseSync, maxCacheSize = 12
         } catch {}
       }
     }
+  }
+
+  function readPreviewForConversation(cascadeId, conversationsDir, opts = {}) {
+    return readPreviewWithStatus(cascadeId, conversationsDir, opts).entry;
   }
 
   function getActivityPreviews(cascadeIds, conversationsDir, { maxBatch = 40, maxChars = 220 } = {}) {
@@ -292,9 +314,43 @@ export function createActivityPreviewReader({ getDatabaseSync, maxCacheSize = 12
     return { ok: true, sqliteAvailable: true, previews };
   }
 
+  async function getActivityPreviewsAsync(cascadeIds, conversationsDir, { maxBatch = 40, maxChars = 220, yieldEvery = 4 } = {}) {
+    const sqliteAvailable = Boolean(typeof getDatabaseSync === 'function' && getDatabaseSync());
+    const previews = {};
+    if (!sqliteAvailable || !Array.isArray(cascadeIds) || !conversationsDir) {
+      return { ok: true, sqliteAvailable, previews };
+    }
+    const seen = new Set();
+    const cap = Math.min(Math.max(1, Number(maxBatch) || 40), 80);
+    const yieldStride = Math.max(1, Number(yieldEvery) || 4);
+    let openedSinceYield = 0;
+    for (let i = 0; i < cascadeIds.length && seen.size < cap; i++) {
+      const cid = String(cascadeIds[i] || '').trim();
+      if (!UUID_RE.test(cid) || seen.has(cid)) continue;
+      seen.add(cid);
+      const { entry: item, openedDb } = readPreviewWithStatus(cid, conversationsDir, { maxChars });
+      if (item) {
+        previews[cid] = {
+          text: item.text,
+          hasError: Boolean(item.hasError),
+          sig: item.sig
+        };
+      }
+      if (openedDb) {
+        openedSinceYield += 1;
+        if (openedSinceYield >= yieldStride && seen.size < cap && i + 1 < cascadeIds.length) {
+          openedSinceYield = 0;
+          await yieldToDaemon();
+        }
+      }
+    }
+    return { ok: true, sqliteAvailable: true, previews };
+  }
+
   return {
     readPreviewForConversation,
     getActivityPreviews,
+    getActivityPreviewsAsync,
     clearCache: () => cache.clear()
   };
 }

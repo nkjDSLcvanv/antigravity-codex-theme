@@ -425,3 +425,80 @@ test('50-telemetry-ui formatTurnBadgeData renders escaped per-model breakdown on
   assert.match(multi.tooltipHtml, /&lt;script&gt;x&lt;\/script&gt;/);
   assert.doesNotMatch(multi.tooltipHtml, /<script>/);
 });
+
+test('extractProtoLeafStrings handles native Uint8Array recursion and buildTurnSummaries badgeText includes cacheWrite', () => {
+  // Field 2 (tag 0x12) forces outer leaf UTF-8 check to fail and recurse into sub-fields
+  const nested = pbMessageField(2, pbStringField(1, 'API error: TLS handshake timeout'));
+  const u8 = new Uint8Array(nested.buffer, nested.byteOffset, nested.byteLength);
+  assert.deepEqual(extractProtoLeafStrings(u8), ['API error: TLS handshake timeout']);
+
+  const turns = buildTurnSummaries(
+    [
+      {
+        idx: 0,
+        inTok: 1000,
+        outTok: 200,
+        cacheWrite: 3000,
+        cacheRead: 6000,
+        ctx: 10000,
+        maxCtx: 512000,
+        maxStepIdx: 3,
+        modelName: 'Claude Sonnet',
+        thinkTok: 50,
+        respTok: 150,
+        ttft: 1.0,
+        stream: 2.0,
+        totDur: 3.0
+      }
+    ],
+    [1],
+    0,
+    256000
+  );
+  assert.equal(turns[0].promptTok, 10000);
+  assert.ok(turns[0].badgeText.includes('In 10k'), `badgeText should include cacheWrite in In total: ${turns[0].badgeText}`);
+});
+
+test('createActivityPreviewReader getActivityPreviewsAsync matches sync output and skips non-error tail payloads', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { createActivityPreviewReader } = await import('../core/daemon/activity-previews.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ap-async-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const cids = [];
+  const replyPayload = pbMessageField(20, pbStringField(8, '**Hello** from async preview'));
+  const bigTail = Buffer.alloc(4096, 0x42);
+  for (let i = 1; i <= 6; i++) {
+    const cid = `cccccccc-1234-4321-abcd-${String(i).padStart(12, '0')}`;
+    cids.push(cid);
+    const db = new DatabaseSync(path.join(dir, `${cid}.db`));
+    try {
+      db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, error_details BLOB, step_payload BLOB)');
+      db.prepare('INSERT INTO steps VALUES (1, 15, 3, NULL, ?)').run(replyPayload);
+      db.prepare('INSERT INTO steps VALUES (2, 101, 3, NULL, ?)').run(bigTail);
+    } finally {
+      db.close();
+    }
+  }
+
+  let tailQueries = [];
+  class SpyDb extends DatabaseSync {
+    prepare(sql) {
+      if (sql.includes('step_type != 14')) tailQueries.push(sql);
+      return super.prepare(sql);
+    }
+  }
+
+  const syncReader = createActivityPreviewReader({ getDatabaseSync: () => DatabaseSync });
+  const asyncReader = createActivityPreviewReader({ getDatabaseSync: () => SpyDb });
+  const syncRes = syncReader.getActivityPreviews(cids, dir);
+  const asyncRes = await asyncReader.getActivityPreviewsAsync(cids, dir, { yieldEvery: 2 });
+
+  assert.deepEqual(asyncRes, syncRes);
+  assert.equal(asyncRes.previews[cids[0]].text, 'Hello from async preview');
+  assert.equal(asyncRes.previews[cids[0]].hasError, false);
+  assert.ok(
+    tailQueries.length === 6 && tailQueries.every((q) => q.includes('CASE WHEN step_type = 17 OR status = 7')),
+    'tail query must guard step_payload with CASE WHEN for error steps only'
+  );
+});

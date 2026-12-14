@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   PROMPT_SUGGEST_AGY_SETTINGS,
   PROMPT_SUGGEST_SYSTEM_INSTRUCTION,
@@ -14,6 +15,7 @@ import {
   cleanOrphanedPromptSuggestDbs,
   cleanPromptSuggestionText,
   createPromptSuggestionEngine,
+  formatShellCommand,
   isTransientStartupNetworkError
 } from '../core/daemon/prompt-suggest.mjs';
 import { createCdpManager } from '../core/daemon/cdp-bridge.mjs';
@@ -1425,5 +1427,205 @@ test('Windows worker retirement avoids TerminateProcess orphan leaks and uses pr
     ]);
   } finally {
     fs.rmSync(baseTmp, { recursive: true, force: true });
+  }
+});
+
+test('formatShellCommand quotes Windows .cmd/.bat paths containing spaces across all 4 spawn/execFile call sites while preserving plain paths', async (t) => {
+  assert.equal(formatShellCommand('C:\\Users\\demo\\agy.cmd', true), 'C:\\Users\\demo\\agy.cmd');
+  assert.equal(formatShellCommand('C:\\Users\\John Doe\\agy.cmd', true), '"C:\\Users\\John Doe\\agy.cmd"');
+  assert.equal(formatShellCommand('"C:\\Users\\John Doe\\agy.cmd"', true), '"C:\\Users\\John Doe\\agy.cmd"');
+  assert.equal(formatShellCommand('C:\\Users\\John Doe\\agy.cmd', false), 'C:\\Users\\John Doe\\agy.cmd');
+
+  const spacedBin = 'C:\\Users\\John Doe\\AppData\\Local\\agy\\bin\\agy.cmd';
+  const expectedQuoted = `"${spacedBin}"`;
+
+  // 1) cleanAgyConversation
+  const cleanBins = [];
+  cleanAgyConversation(spacedBin, UUID_A, {
+    platform: 'win32',
+    spawnImpl: (bin, args, opts) => {
+      cleanBins.push({ bin, shell: opts.shell });
+      return createMockChild(bin, args, opts);
+    }
+  });
+  assert.deepEqual(cleanBins, [{ bin: expectedQuoted, shell: true }]);
+
+  // 2) cleanOrphanedPromptSuggestDbs
+  const { DatabaseSync, conversationsDir, now, writeDb } = await orphanDbFixture(t);
+  writeDb(UUID_A);
+  const orphanCliBins = [];
+  await cleanOrphanedPromptSuggestDbs({
+    conversationsDir,
+    getDatabaseSync: () => DatabaseSync,
+    agyBin: spacedBin,
+    platform: 'win32',
+    now,
+    execFileImpl: async (bin, args, opts) => {
+      orphanCliBins.push({ bin, shell: opts.shell });
+      for (const cid of args.slice(3)) fs.rmSync(path.join(conversationsDir, `${cid}.db`), { force: true });
+      return { stdout: '', stderr: '' };
+    }
+  });
+  assert.deepEqual(orphanCliBins, [{ bin: expectedQuoted, shell: true }]);
+
+  // 3) ensureStarted & 4) listModels
+  const workerSpawns = [];
+  const modelBins = [];
+  const engine = createPromptSuggestionEngine({
+    platform: 'win32',
+    getConfig: () => ({ enabled: true, modules: { promptSuggestions: true } }),
+    resolveBin: () => spacedBin,
+    spawnImpl: (bin, args, opts) => {
+      const c = createMockChild(bin, args, opts);
+      workerSpawns.push({ bin, shell: opts.shell, child: c });
+      return c;
+    },
+    execFileImpl: async (bin, args, opts) => {
+      modelBins.push({ bin, shell: opts.shell });
+      return { stdout: 'Gemini 4 Flash\n  - gemini-4-flash (Gemini 4 Flash)\n', stderr: '' };
+    }
+  });
+  try {
+    engine.syncState({ eagerStart: true });
+    assert.equal(workerSpawns.length, 1);
+    assert.equal(workerSpawns[0].bin, expectedQuoted);
+    assert.equal(workerSpawns[0].shell, true);
+
+    await engine.listModels({ force: true });
+    assert.deepEqual(modelBins, [{ bin: expectedQuoted, shell: true }]);
+  } finally {
+    engine.stop();
+    workerSpawns[0]?.child.finishExit(0, null);
+  }
+});
+
+test('cleanOrphanedPromptSuggestDbs isolates single-file URI open failure without poisoning subsequent WAL DBs and yields/cancels cleanly', async (t) => {
+  const { DatabaseSync, conversationsDir, now, writeDb } = await orphanDbFixture(t);
+  const badCid = '00000000-1111-4111-8111-000000000001';
+  const goodCid1 = '00000000-1111-4111-8111-000000000002';
+  const goodCid2 = '00000000-1111-4111-8111-000000000003';
+  writeDb(badCid, undefined, { wal: true, walCheckpointed: true });
+  writeDb(goodCid1, undefined, { wal: true, walCheckpointed: true });
+  writeDb(goodCid2, undefined, { wal: true, walCheckpointed: true });
+
+  // Simulate a URI-capable DatabaseSync where one locked/corrupt WAL DB fails URI open
+  const openedUris = [];
+  class SingleBadFileDb {
+    constructor(location, options) {
+      const loc = String(location);
+      this.tempDir = '';
+      if (loc.startsWith('file::memory:')) {
+        this.db = new DatabaseSync(':memory:');
+        return;
+      }
+      if (loc.startsWith('file:')) {
+        openedUris.push(loc);
+        if (loc.includes(badCid)) {
+          throw new Error('simulated single-file permission error');
+        }
+        try {
+          this.db = new DatabaseSync(loc, options);
+        } catch {
+          // Node 22.13–22.14 lacks SQLITE_OPEN_URI; emulate URI ?immutable=1 via private copy outside fsSpy.
+          const realPath = fileURLToPath(loc.split('?')[0]);
+          this.tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-uri-sim-'));
+          const copyPath = path.join(this.tempDir, 'sim.db');
+          fs.copyFileSync(realPath, copyPath);
+          this.db = new DatabaseSync(copyPath, options);
+        }
+        return;
+      }
+      this.db = new DatabaseSync(location, options);
+    }
+    prepare(sql) {
+      return this.db.prepare(sql);
+    }
+    close() {
+      try {
+        this.db.close();
+      } finally {
+        if (this.tempDir) {
+          try { fs.rmSync(this.tempDir, { recursive: true, force: true }); } catch {}
+        }
+      }
+    }
+  }
+  let copyCount = 0;
+  const fsSpy = {
+    ...fs,
+    copyFileSync(...args) {
+      copyCount += 1;
+      return fs.copyFileSync(...args);
+    }
+  };
+  const res = await cleanOrphanedPromptSuggestDbs({
+    conversationsDir,
+    getDatabaseSync: () => SingleBadFileDb,
+    fsImpl: fsSpy,
+    yieldEvery: 1,
+    now
+  });
+  assert.equal(res.scanned, 3);
+  assert.equal(res.cleaned, 2);
+  assert.equal(res.skipped, 1);
+  assert.equal(copyCount, 0, 'single-file open error must not poison uriImmutableSupported into copyFileSync fallback');
+  assert.ok(openedUris.some((u) => u.includes(badCid) && u.endsWith('?immutable=1')));
+  assert.ok(openedUris.some((u) => u.includes(goodCid1) && u.endsWith('?immutable=1')));
+  assert.ok(openedUris.some((u) => u.includes(goodCid2) && u.endsWith('?immutable=1')));
+
+  // Verify isCancelled aborts mid-sweep
+  writeDb(goodCid1, undefined, { wal: true, walCheckpointed: true });
+  writeDb(goodCid2, undefined, { wal: true, walCheckpointed: true });
+  let checks = 0;
+  const cancelledRes = await cleanOrphanedPromptSuggestDbs({
+    conversationsDir,
+    getDatabaseSync: () => DatabaseSync,
+    yieldEvery: 1,
+    isCancelled: () => ++checks > 1,
+    now
+  });
+  assert.equal(cancelledRes.scanned, 1);
+  assert.equal(cancelledRes.cleaned, 0);
+});
+
+test('prompt-suggest worker stdout preserves multi-byte Chinese UTF-8 characters split across chunks', async () => {
+  let child;
+  const engine = createPromptSuggestionEngine({
+    platform: 'linux',
+    getConfig: () => ({ enabled: true, modules: { promptSuggestions: true } }),
+    resolveBin: () => '/usr/local/bin/agy',
+    spawnImpl: (bin, args, opts) => {
+      child = createMockChild(bin, args, opts);
+      return child;
+    }
+  });
+  try {
+    engine.syncState({ eagerStart: true });
+    warmWorker(child);
+    const reqPromise = engine.suggestWithMeta({
+      fingerprint: 'fp-utf8-split',
+      conversationId: UUID_A,
+      lastUser: '請檢查效能',
+      lastAssistant: '已完成資料庫修復'
+    });
+    assert.equal(await waitFor(() => child.written.length >= 2), true);
+
+    const payload = Buffer.from(
+      JSON.stringify({ event: 'result', result: { response: '繼續補充單元測試並驗證效能數據' } }) + '\n',
+      'utf8'
+    );
+    // Split right inside a 3-byte Chinese UTF-8 character ('單' starts with 0xe5)
+    const chineseByte = payload.indexOf(0xe5);
+    assert.ok(chineseByte > 0);
+    child.stdout.emit('data', payload.subarray(0, chineseByte + 1));
+    child.stdout.emit('data', payload.subarray(chineseByte + 1));
+
+    const out = await reqPromise;
+    assert.equal(out.completed, true);
+    assert.equal(out.suggestion, '繼續補充單元測試並驗證效能數據');
+    assert.ok(!out.suggestion.includes('\ufffd'), 'split UTF-8 chunk must not produce replacement character');
+  } finally {
+    engine.stop();
+    child?.finishExit(0, null);
   }
 });

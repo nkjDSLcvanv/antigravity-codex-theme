@@ -533,7 +533,7 @@ export function buildTurnSummaries(valid, userStepIdxs, manualLim, fallbackLim) 
     const badgeParts = [];
     if (model) badgeParts.push(model);
     badgeParts.push(`${tps} t/s`);
-    badgeParts.push(`In ${fmtTok(inTokSum + cacheReadSum)}`);
+    badgeParts.push(`In ${fmtTok(totalPromptTurn)}`);
     badgeParts.push(`Out ${outStr}`);
     badgeParts.push(`Cache ${cacheRate}`);
     const badgeText = badgeParts.join(' · ');

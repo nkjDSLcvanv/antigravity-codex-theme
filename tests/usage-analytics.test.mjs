@@ -19,10 +19,24 @@ const id = n => 'aaaaaaaa-1234-1234-abcd-' + String(n).padStart(12, '0');
 const model = 'Gemini 4 Neon (XHigh)';
 const label = 'Gemini 4 Neon (Extra High)';
 
+const dirCleanups = new Map();
+
 function tempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-usage-analytics-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cleanups = [];
+  dirCleanups.set(dir, cleanups);
+  t.after(async () => {
+    dirCleanups.delete(dir);
+    for (let i = cleanups.length - 1; i >= 0; i--) {
+      try { await cleanups[i](); } catch {}
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
   return dir;
+}
+
+function beforeTempDirCleanup(dir, fn) {
+  dirCleanups.get(dir)?.push(fn);
 }
 
 function varint(n) {
@@ -115,11 +129,26 @@ test('SSH analytics reads filtered SQLite snapshots, reuses unchanged rollups an
   db.close();
 
   let connections = 0;
+  const spawnedChildren = [];
   const ctrl = createSshRemoteController({ spawnImpl() {
     connections++;
-    return spawn('python3', ['-u', script, '--serve'], { env: { ...process.env, HOME: home } });
+    const child = spawn('python3', ['-u', script, '--serve'], {
+      env: { ...process.env, HOME: home, USERPROFILE: home }
+    });
+    spawnedChildren.push(child);
+    return child;
   } });
-  t.after(() => ctrl.stop());
+  beforeTempDirCleanup(home, async () => {
+    ctrl.stop();
+    await Promise.all(spawnedChildren.map((c) => {
+      if (c.exitCode !== null || c.signalCode !== null) return Promise.resolve();
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => { try { c.kill('SIGKILL'); } catch {} resolve(); }, 1000);
+        timer.unref?.();
+        c.once('exit', () => { clearTimeout(timer); resolve(); });
+      });
+    }));
+  });
   const cfg = { enabled: true, modules: { sshRemote: true }, sshHosts: ['test-host'] };
   assert.equal(ctrl.requestUsage('unlisted', { usage: 'list' }, cfg), null);
   assert.equal(ctrl.requestUsage('test-host', { usage: 'list' }, { ...cfg, modules: {} }), null);
@@ -310,7 +339,7 @@ test('cache survives restart, skips unchanged and empty DBs, reparses WAL change
     }
   }
   const writer = new DatabaseSync(dbFile);
-  t.after(() => writer.close());
+  beforeTempDirCleanup(dir, () => writer.close());
   writer.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0');
   writer.exec('UPDATE gen_metadata SET data = data WHERE idx = 0');
   writer.prepare('INSERT INTO gen_metadata VALUES (-1, ?)').run(Buffer.alloc(0));
@@ -846,4 +875,89 @@ test('182-day request retention cap, compact cache serialization, errMsg path re
   assert.equal(entry.requests.length, 1, 'Only requests within 182-day retention window are persisted');
   assert.equal('day' in entry.requests[0], false, 'Redundant day key must be omitted from compact cache');
   assert.equal('baseModel' in entry.requests[0], false, 'Redundant baseModel key must be omitted from compact cache');
+});
+
+test('24h rolling window includes current hour, subagent log IDs do not collide, zero-latency errors are retained, and reuseLocalSnapshot skips rescan', async t => {
+  const dir = tempDir(t);
+  const cache = path.join(dir, 'cache.json');
+  const errRow = (step, { inTok = 0, outTok = 0, ttft = 0, stream = 0, errCode = 0, errMsg = '' } = {}) => {
+    const usage = proto([[2, inTok], [3, outTok], [4, 0], [5, 0], [9, 0], [10, outTok]]);
+    const fields = [
+      [4, usage],
+      [9, proto([[10, proto([[4, 1000]])]])],
+      [11, proto([[1, ttft]])],
+      [12, proto([[1, stream]])],
+      [21, model]
+    ];
+    if (errCode || errMsg) {
+      const errFields = [];
+      if (errMsg) errFields.push([3, errMsg]);
+      if (errCode) errFields.push([5, errCode]);
+      fields.push([17, proto(errFields)]);
+    }
+    return proto([[2, step], [1, proto(fields)]]);
+  };
+
+  // Non-top-of-hour timestamp: 2026-11-30 14:35 local
+  const queryNowMs = new Date(2026, 10, 30, 14, 35, 0).getTime();
+  const prevWindowStartMs = new Date(2026, 10, 29, 14, 45, 0).getTime(); // inside 24h start hour
+  const curHourMs = new Date(2026, 10, 30, 14, 20, 0).getTime(); // inside current hour 14:00-14:35
+
+  createDb(dir, id(1), {
+    created: prevWindowStartMs,
+    project: 'proj-24h',
+    steps: [[1, 15, prevWindowStartMs], [2, 15, curHourMs], [3, 15, curHourMs + 500]],
+    rows: [
+      generation(1, model, 1),
+      generation(2, model, 2),
+      errRow(3, { errCode: 429, errMsg: 'RATE_LIMITED' }) // 0-latency immediate error
+    ]
+  });
+  // Subagent belonging to id(1) also starts at gen idx=0!
+  createDb(dir, id(2), {
+    created: curHourMs,
+    root: id(1),
+    steps: [[1, 15, curHourMs + 1000]],
+    rows: [generation(1, model, 1)]
+  });
+
+  const instance = reader(cache);
+  const res24h = await instance.getUsageAnalytics(dir, { nowMs: queryNowMs, range: '24h' });
+
+  // 1. 24h rolling trend buckets must include both the start hour and the current partial hour (zero dropped requests)
+  const hourCallsSum = res24h.history.hours.reduce((sum, h) => sum + h.calls, 0);
+  const hourTokSum = res24h.history.hours.reduce((sum, h) => sum + h.totalTok, 0);
+  assert.equal(res24h.kpis.calls, 4);
+  assert.equal(hourCallsSum, res24h.kpis.calls, '24h history.hours must not drop current-hour requests');
+  assert.equal(hourTokSum, res24h.kpis.totalTok, '24h history.hours token total must match kpis.totalTok');
+  assert.equal(res24h.history.hours.at(-1).key, '2026-11-30T14');
+
+  // 2. Zero-latency 429 error row must be retained
+  assert.equal(res24h.kpis.errCount, 1);
+  assert.equal(res24h.logs.errorCount, 1);
+  assert.ok(res24h.logs.items.some((item) => item.errCode === 429 && item.errMsg === 'RATE_LIMITED'));
+
+  // 3. Main chat and subagent rows with idx=0 must have distinct log IDs while sharing owner chatId
+  const logIds = res24h.logs.items.map((item) => item.id);
+  assert.equal(new Set(logIds).size, logIds.length, 'request log IDs must be unique across main chat and subagents');
+  assert.ok(res24h.logs.items.every((item) => item.chatId === id(1)), 'chatId must stay mapped to top-level owner');
+
+  // 4. Compact cache file must remain free of derived fields
+  const saved = JSON.parse(fs.readFileSync(cache, 'utf8'));
+  const savedEntry = saved.entries[path.join(dir, id(1) + '.db')];
+  assert.equal('day' in savedEntry.requests[0], false);
+  assert.equal('baseModel' in savedEntry.requests[0], false);
+
+  // 5. reuseLocalSnapshot skips disk re-scan completely and serves paginated/filtered views
+  const statSpy = t.mock.method(fs.promises, 'stat');
+  const reused = await instance.getUsageAnalytics(dir, {
+    nowMs: queryNowMs,
+    range: '24h',
+    reuseLocalSnapshot: true,
+    logFilter: 'error'
+  });
+  assert.equal(statSpy.mock.callCount(), 0, 'reuseLocalSnapshot must skip filesystem stat calls');
+  assert.equal(reused.scanStats.scanMs, 0);
+  assert.equal(reused.scanStats.parsedDbs, 0);
+  assert.equal(reused.logs.totalMatched, 1);
 });

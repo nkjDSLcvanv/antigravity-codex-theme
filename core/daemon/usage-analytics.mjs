@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setImmediate as yieldToDaemon } from 'node:timers/promises';
-import { extractStepStartMs, parseGenMetadataRow, parseProto } from './protobuf.mjs';
+import { extractStepStartMs, parseGenMetadataRow, parseProto, toBufferView } from './protobuf.mjs';
 
 export const CACHE_SCHEMA_VERSION = 6;
 export const REQUEST_RETENTION_DAYS = 182;
@@ -17,6 +17,23 @@ const DETAIL_FIELDS = [...TOKEN_FIELDS, 'thinkTok', 'calls', 'durSec', 'streamSu
 const STEP_NAMES = { 14: 'userTurns', 15: 'modelSteps', 17: 'errorSteps', 23: 'compactions', 101: 'toolCalls', 132: 'toolCalls' };
 const SLOW_REQ_SEC = 15;
 const SSH_BATCH_SIZE = 16;
+const LOCAL_STAT_CONCURRENCY = 32;
+const reqDerivedCache = new WeakMap();
+
+function getReqDerived(req, tz, resolveBaseModel) {
+  let cached = reqDerivedCache.get(req);
+  if (cached && cached.tz === tz) return cached;
+  const d = new Date(req.ms);
+  const day = req.day || [
+    String(d.getFullYear()).padStart(4, '0'),
+    String(d.getMonth() + 1).padStart(2, '0'),
+    String(d.getDate()).padStart(2, '0')
+  ].join('-');
+  const baseModel = req.baseModel || resolveBaseModel(req.model);
+  cached = { tz, day, dow: d.getDay(), hour: d.getHours(), baseModel };
+  reqDerivedCache.set(req, cached);
+  return cached;
+}
 
 const dict = () => Object.create(null);
 const zeros = fields => Object.fromEntries(fields.map(field => [field, 0]));
@@ -100,7 +117,7 @@ function timestampAt(steps, idx, fallback) {
 
 function stringField(proto, key) {
   const value = proto.get(key);
-  return value instanceof Uint8Array ? Buffer.from(value).toString('utf8').trim() : '';
+  return value instanceof Uint8Array ? toBufferView(value).toString('utf8').trim() : '';
 }
 
 function foreignParentCutoff(refs, selfId, presentIds) {
@@ -208,7 +225,7 @@ function readRollup({ trajectoryType, metadata, referenceBlobs, stepsAfter, gene
   for (const row of generations) {
     const p = parseGenMetadataRow(row);
     if (p.maxStepIdx >= 0 && p.maxStepIdx <= dedupCutoffStepIdx) continue;
-    if (!p.ctx && !p.outTok && !p.totDur) continue;
+    if (!p.ctx && !p.outTok && !p.totDur && !p.errCode && !p.errMsg) continue;
     const ms = timestampAt(stepTimes, p.maxStepIdx, createdMs);
     const dayKey = formatLocalDayKey(ms);
     const day = dayAt(ms);
@@ -448,10 +465,9 @@ function requestTotalsPayload(req) {
   };
 }
 
-function summarize(entries, opts, sqliteAvailable, scanStats) {
-  const nowMs = Number.isFinite(opts.nowMs) && !Number.isNaN(new Date(opts.nowMs).getTime()) ? opts.nowMs : Date.now();
-  const rw = resolveRangeWindow(nowMs, opts);
+function buildSummarizeBase(entries, opts, rw, tz) {
   const { window, previous, range, isHourly, startMs, endMs, prevStartMs, prevEndMs } = rw;
+  const nowMs = rw.nowMs;
   const metric = ['effectiveTok', 'calls', 'durSec'].includes(opts.metric) ? opts.metric : 'totalTok';
   const filters = {
     model: String(opts.filters?.model || '').trim(),
@@ -491,18 +507,19 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
   const filteredActiveOwners = new Set();
   const filteredSubagents = new Set();
 
-  // Hourly trend buckets (24 slots for 'today' or rolling '24h')
+  // Hourly trend buckets: 24 slots (00:00..23:00) for 'today', or covering [floorHour(startMs), floorHour(endMs)] for rolling '24h'
   const hourBuckets = [];
   const hourBucketIndex = new Map();
   if (isHourly) {
     const baseHour = new Date(startMs);
     baseHour.setMinutes(0, 0, 0);
-    for (let i = 0; i < 24; i++) {
-      const slotMs = baseHour.getTime() + i * 3600000;
+    const pushHourSlot = (slotMs) => {
       const d = new Date(slotMs);
-      const label = String(d.getHours()).padStart(2, '0') + ':00';
-      const slotKey = formatLocalDayKey(slotMs) + 'T' + String(d.getHours()).padStart(2, '0');
-      hourBucketIndex.set(slotKey, i);
+      const hh = String(d.getHours()).padStart(2, '0');
+      const label = hh + ':00';
+      const slotKey = formatLocalDayKey(slotMs) + 'T' + hh;
+      if (hourBucketIndex.has(slotKey)) return;
+      hourBucketIndex.set(slotKey, hourBuckets.length);
       hourBuckets.push({
         key: slotKey,
         hour: d.getHours(),
@@ -519,6 +536,18 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
         cacheHitRate: 0,
         avgTps: 0
       });
+    };
+    if (range === '24h') {
+      const endHour = new Date(endMs);
+      endHour.setMinutes(0, 0, 0);
+      const endHourMs = endHour.getTime();
+      for (let slotMs = baseHour.getTime(), guard = 0; slotMs <= endHourMs && guard < 26; slotMs += 3600000, guard++) {
+        pushHourSlot(slotMs);
+      }
+    } else {
+      for (let i = 0; i < 24; i++) {
+        pushHourSlot(baseHour.getTime() + i * 3600000);
+      }
     }
   }
 
@@ -612,8 +641,9 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
     const reqs = Array.isArray(entry.requests) ? entry.requests : [];
     for (let i = 0; i < reqs.length; i++) {
       const req = reqs[i];
-      const reqDay = req.day || formatLocalDayKey(req.ms);
-      const reqBaseModel = req.baseModel || resolveBaseModel(req.model);
+      const meta = getReqDerived(req, tz, resolveBaseModel);
+      const reqDay = meta.day;
+      const reqBaseModel = meta.baseModel;
       const reqTok = (req.inTok || 0) + (req.cacheWrite || 0) + (req.cacheRead || 0) + (req.outTok || 0);
       const inCurrentRange = req.ms >= startMs && req.ms <= endMs;
       const inPrevRange = req.ms >= prevStartMs && req.ms <= prevEndMs;
@@ -639,13 +669,12 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
       if (!inCurrentRange) {
         // If calendar selectedDay lies outside current range, still include its requests in logs
         if (selectedDay && reqDay === selectedDay) {
-          scopedLogs.push({ req, reqDay, reqBaseModel, ownerId: ownerId || id, projectId, fallbackTitle, isSubagent });
+          scopedLogs.push({ req, reqDay, reqBaseModel, sourceId: id, ownerId: ownerId || id, projectId, fallbackTitle, isSubagent });
         }
         continue;
       }
 
-      const dObj = new Date(req.ms);
-      const hCell = hourlyHeatmap[dObj.getDay()][dObj.getHours()];
+      const hCell = hourlyHeatmap[meta.dow][meta.hour];
       hCell.tok += reqTok;
       hCell.calls += 1;
 
@@ -656,7 +685,7 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
 
       const reqPayload = (isHourly || useRequestAggregation) ? requestTotalsPayload(req) : null;
       if (isHourly) {
-        const slotKey = reqDay + 'T' + String(dObj.getHours()).padStart(2, '0');
+        const slotKey = reqDay + 'T' + String(meta.hour).padStart(2, '0');
         const hIdx = hourBucketIndex.get(slotKey);
         if (hIdx !== undefined) {
           const hb = hourBuckets[hIdx];
@@ -693,7 +722,7 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
       }
 
       if (!selectedDay || reqDay === selectedDay) {
-        scopedLogs.push({ req, reqDay, reqBaseModel, ownerId: ownerId || id, projectId, fallbackTitle, isSubagent });
+        scopedLogs.push({ req, reqDay, reqBaseModel, sourceId: id, ownerId: ownerId || id, projectId, fallbackTitle, isSubagent });
       }
     }
   }
@@ -792,7 +821,86 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
     source: rankDistribution(distSource, distTotalTok, distTotalCalls, 2).filter(item => item.calls > 0)
   };
 
-  // Paginated per-request logs
+  // Pre-sort once so log pagination / filtering / search never re-sort the full array.
+  scopedLogs.sort((a, b) => b.req.ms - a.req.ms || b.req.step - a.req.step || b.req.idx - a.req.idx);
+  const sortKeys = map => [...map.entries()].sort((a, b) => b[1].tok - a[1].tok || a[0].localeCompare(b[0])).map(([k]) => k);
+
+  return {
+    range,
+    isHourly,
+    window,
+    kpis,
+    filterOptions: {
+      models: sortKeys(filterModels),
+      projects: sortKeys(filterProjects),
+      efforts: sortKeys(filterEfforts)
+    },
+    history: {
+      days: [...buckets.values()],
+      hours: hourBuckets,
+      series,
+      grandTotal
+    },
+    heatmap: {
+      hourly: hourlyHeatmap,
+      calendar: {
+        days: calDays,
+        activeDays,
+        maxStreak,
+        currentStreak
+      }
+    },
+    distributions,
+    topChats,
+    scopedLogs
+  };
+}
+
+function summarize(entries, opts, sqliteAvailable, scanStats, baseCache = null, snapshotMeta = null) {
+  const nowMs = Number.isFinite(opts.nowMs) && !Number.isNaN(new Date(opts.nowMs).getTime()) ? opts.nowMs : Date.now();
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const rw = resolveRangeWindow(nowMs, opts);
+  rw.nowMs = nowMs;
+
+  let base = null;
+  let cacheKey = '';
+  if (baseCache && snapshotMeta) {
+    const endKey = rw.endMs >= snapshotMeta.maxReqMs ? 'ALL' : String(rw.endMs);
+    const startKey = rw.range === '24h' ? String(rw.startMs) : `${rw.window.startDay}|${rw.window.endDay}|${rw.startMs}`;
+    cacheKey = [
+      snapshotMeta.version,
+      tz,
+      formatLocalDayKey(nowMs),
+      rw.range,
+      rw.explicitRange ? 1 : 0,
+      startKey,
+      endKey,
+      rw.prevStartMs,
+      rw.prevEndMs,
+      opts.metric || '',
+      opts.breakdown || '',
+      opts.chatScope || '',
+      String(opts.filters?.model || '').trim(),
+      String(opts.filters?.project || '').trim(),
+      String(opts.filters?.effort || '').trim(),
+      String(opts.filters?.source || '').trim(),
+      opts.selectedDay || ''
+    ].join('\u0001');
+    if (baseCache.key === cacheKey) {
+      base = baseCache.value;
+    }
+  }
+
+  if (!base) {
+    base = buildSummarizeBase(entries, opts, rw, tz);
+    if (baseCache && cacheKey) {
+      baseCache.key = cacheKey;
+      baseCache.value = base;
+    }
+  }
+
+  // Paginated per-request logs (scopedLogs is already sorted descending)
+  const { scopedLogs } = base;
   const logChatId = String(opts.logChatId || '').trim().toLowerCase();
   const logFilter = ['error', 'slow'].includes(opts.logFilter) ? opts.logFilter : 'all';
   const logSearch = String(opts.logSearch || '').trim().toLocaleLowerCase();
@@ -804,23 +912,24 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
     if (item.req.errCode || item.req.errMsg) errorCount++;
     if ((item.req.ttft + item.req.stream) >= SLOW_REQ_SEC) slowCount++;
   }
-  const filteredLogs = baseLogs.filter(({ req, ownerId, projectId, fallbackTitle }) => {
-    if (logFilter === 'error' && !req.errCode && !req.errMsg) return false;
-    if (logFilter === 'slow' && (req.ttft + req.stream) < SLOW_REQ_SEC) return false;
-    if (logSearch) {
-      const hitTitle = logChatIds && logChatIds.has(ownerId);
-      const hay = (req.model + ' ' + projectId + ' ' + fallbackTitle + ' ' + (req.errMsg || '') + ' ' + (req.errCode || '') + ' ' + ownerId).toLocaleLowerCase();
-      if (!hitTitle && !hay.includes(logSearch)) return false;
-    }
-    return true;
-  });
-  filteredLogs.sort((a, b) => b.req.ms - a.req.ms || b.req.step - a.req.step || b.req.idx - a.req.idx);
+  const filteredLogs = (logFilter === 'all' && !logSearch)
+    ? baseLogs
+    : baseLogs.filter(({ req, ownerId, projectId, fallbackTitle }) => {
+      if (logFilter === 'error' && !req.errCode && !req.errMsg) return false;
+      if (logFilter === 'slow' && (req.ttft + req.stream) < SLOW_REQ_SEC) return false;
+      if (logSearch) {
+        const hitTitle = logChatIds && logChatIds.has(ownerId);
+        const hay = (req.model + ' ' + projectId + ' ' + fallbackTitle + ' ' + (req.errMsg || '') + ' ' + (req.errCode || '') + ' ' + ownerId).toLocaleLowerCase();
+        if (!hitTitle && !hay.includes(logSearch)) return false;
+      }
+      return true;
+    });
   const pageSize = Math.min(100, Math.max(5, Number(opts.logPageSize) || 20));
   const totalMatched = filteredLogs.length;
   const totalPages = Math.max(1, Math.ceil(totalMatched / pageSize));
   const page = Math.min(totalPages, Math.max(1, Number(opts.logPage) || 1));
   const offset = (page - 1) * pageSize;
-  const logItems = filteredLogs.slice(offset, offset + pageSize).map(({ req, reqDay, reqBaseModel, ownerId, projectId, fallbackTitle, isSubagent }) => {
+  const logItems = filteredLogs.slice(offset, offset + pageSize).map(({ req, reqDay, reqBaseModel, sourceId, ownerId, projectId, fallbackTitle, isSubagent }) => {
     const inTok = req.inTok || 0;
     const cacheRead = req.cacheRead || 0;
     const cacheWrite = req.cacheWrite || 0;
@@ -829,7 +938,7 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
     const respTok = req.respTok || 0;
     const ctx = inTok + cacheWrite + cacheRead;
     return {
-      id: ownerId + ':' + req.idx,
+      id: sourceId + ':' + req.idx,
       chatId: ownerId,
       projectId,
       fallbackTitle,
@@ -859,38 +968,19 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
     };
   });
 
-  const sortKeys = map => [...map.entries()].sort((a, b) => b[1].tok - a[1].tok || a[0].localeCompare(b[0])).map(([k]) => k);
-
   return {
     ok: true,
     sqliteAvailable,
     generatedAtMs: nowMs,
     scanStats,
-    range,
-    isHourly,
-    window,
-    kpis,
-    filterOptions: {
-      models: sortKeys(filterModels),
-      projects: sortKeys(filterProjects),
-      efforts: sortKeys(filterEfforts)
-    },
-    history: {
-      days: [...buckets.values()],
-      hours: hourBuckets,
-      series,
-      grandTotal
-    },
-    heatmap: {
-      hourly: hourlyHeatmap,
-      calendar: {
-        days: calDays,
-        activeDays,
-        maxStreak,
-        currentStreak
-      }
-    },
-    distributions,
+    range: base.range,
+    isHourly: base.isHourly,
+    window: base.window,
+    kpis: base.kpis,
+    filterOptions: base.filterOptions,
+    history: base.history,
+    heatmap: base.heatmap,
+    distributions: base.distributions,
     logs: {
       items: logItems,
       totalMatched,
@@ -901,8 +991,31 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
       pageSize,
       totalPages
     },
-    topChats
+    topChats: base.topChats
   };
+}
+
+function maxRequestMs(entries) {
+  let maxMs = 0;
+  for (const [, entry] of entries) {
+    if (!entry || entry.empty) continue;
+    if (entry.lastActiveMs > maxMs) maxMs = entry.lastActiveMs;
+    const reqs = entry.requests;
+    if (Array.isArray(reqs)) {
+      for (let i = 0; i < reqs.length; i++) {
+        if (reqs[i].ms > maxMs) maxMs = reqs[i].ms;
+      }
+    }
+  }
+  return maxMs;
+}
+
+async function statDbPair(filename) {
+  const [st, wal] = await Promise.all([
+    fs.promises.stat(filename),
+    fs.promises.stat(filename + '-wal').catch(() => null)
+  ]);
+  return { st, wal };
 }
 
 export function createUsageAnalyticsReader({ getDatabaseSync, cacheFile = null }) {
@@ -910,9 +1023,14 @@ export function createUsageAnalyticsReader({ getDatabaseSync, cacheFile = null }
   let cacheTimezone;
   let dirty = false;
   let queue = Promise.resolve();
+  let snapshotVersionSeq = 0;
   let remoteTimezone;
+  let remoteEvictSeq = 0;
+  const localSnapshots = new Map();
+  const localBaseCaches = new Map();
   const remoteEntries = new Map();
   const remoteSnapshots = new Map();
+  const remoteBaseCaches = new Map();
   const remoteScans = new Map();
   function syncRemoteTimezone() {
     const localTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -920,12 +1038,15 @@ export function createUsageAnalyticsReader({ getDatabaseSync, cacheFile = null }
     remoteTimezone = localTimezone;
     remoteEntries.clear();
     remoteSnapshots.clear();
+    remoteBaseCaches.clear();
   }
   function load() {
     const localTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     if (entries && cacheTimezone === localTimezone) return;
     cacheTimezone = localTimezone;
     entries = new Map();
+    localSnapshots.clear();
+    localBaseCaches.clear();
     if (!cacheFile) return;
     try {
       const data = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
@@ -960,12 +1081,36 @@ export function createUsageAnalyticsReader({ getDatabaseSync, cacheFile = null }
     const retentionCutoffMs = nowMs - REQUEST_RETENTION_DAYS * 86400000;
     const stats = scanStats();
     const DatabaseSync = getDatabaseSync?.();
-    const result = [];
+    let result = [];
+    let snapshotMeta = null;
+    let baseCache = null;
     if (DatabaseSync && dir) {
       load();
       const directory = path.resolve(dir);
+      baseCache = localBaseCaches.get(directory);
+      if (!baseCache) {
+        baseCache = { key: '', value: null };
+        localBaseCaches.set(directory, baseCache);
+      }
+      const prevSnap = localSnapshots.get(directory);
+      if (opts?.reuseLocalSnapshot && prevSnap && prevSnap.timezone === cacheTimezone) {
+        return summarize(
+          prevSnap.entries,
+          opts,
+          true,
+          {
+            ...prevSnap.stats,
+            cachedDbs: prevSnap.entries.length,
+            parsedDbs: 0,
+            scanMs: 0
+          },
+          baseCache,
+          prevSnap.meta
+        );
+      }
+
       let files;
-      try { files = fs.readdirSync(directory, { withFileTypes: true }); }
+      try { files = await fs.promises.readdir(directory, { withFileTypes: true }); }
       catch (err) {
         if (err.code !== 'ENOENT') throw err;
         files = [];
@@ -973,46 +1118,83 @@ export function createUsageAnalyticsReader({ getDatabaseSync, cacheFile = null }
       const present = new Set();
       const databases = files.filter(file => file.isFile() && file.name.endsWith('.db') && UUID.test(file.name.slice(0, -3)));
       const presentIds = new Set(databases.map(file => file.name.slice(0, -3).toLowerCase()));
-      for (const file of databases) {
-        const id = file.name.slice(0, -3).toLowerCase();
-        const filename = path.join(directory, file.name);
-        present.add(filename);
-        stats.totalDbs++;
-        try {
-          const st = fs.statSync(filename);
-          const wal = fs.statSync(filename + '-wal', { throwIfNoEntry: false });
-          const sig = st.mtimeMs + ':' + st.size + '|' + (wal?.mtimeMs || 0) + ':' + (wal?.size || 0);
-          let entry = entries.get(filename);
-          if (entry?.sig === sig && entry.dedupCutoffStepIdx === foreignParentCutoff(entry.parentRefs, id, presentIds)) {
-            if (Array.isArray(entry.requests) && entry.requests.length > 0 && entry.requests[0].ms < retentionCutoffMs) {
-              entry.requests = entry.requests.filter(r => r.ms >= retentionCutoffMs);
-              dirty = true;
-            }
-            stats.cachedDbs++;
-          } else {
-            const db = new DatabaseSync(filename, { readOnly: true, timeout: 150 });
+      let snapshotChanged = !prevSnap || prevSnap.entries.length !== databases.length;
+
+      for (let batchStart = 0; batchStart < databases.length; batchStart += LOCAL_STAT_CONCURRENCY) {
+        const batch = databases.slice(batchStart, batchStart + LOCAL_STAT_CONCURRENCY);
+        const statResults = await Promise.all(
+          batch.map(async (file) => {
+            const filename = path.join(directory, file.name);
             try {
-              db.exec('BEGIN');
-              entry = readLocalRollup(db, sig, st.mtimeMs, id, presentIds, retentionCutoffMs);
-            } finally { db.close(); }
-            entries.set(filename, entry);
-            dirty = true;
-            stats.parsedDbs++;
-            await yieldToDaemon();
+              const pair = await statDbPair(filename);
+              return { file, filename, st: pair.st, wal: pair.wal, ok: true };
+            } catch {
+              return { file, filename, ok: false };
+            }
+          })
+        );
+        for (const item of statResults) {
+          const id = item.file.name.slice(0, -3).toLowerCase();
+          const filename = item.filename;
+          present.add(filename);
+          stats.totalDbs++;
+          if (!item.ok) {
+            stats.failedDbs++;
+            snapshotChanged = true;
+            continue;
           }
-          result.push([id, entry]);
-        } catch {
-          stats.failedDbs++;
-          /* A locked or incomplete database can be retried on the next request. */
+          try {
+            const { st, wal } = item;
+            const sig = st.mtimeMs + ':' + st.size + '|' + (wal?.mtimeMs || 0) + ':' + (wal?.size || 0);
+            let entry = entries.get(filename);
+            if (entry?.sig === sig && entry.dedupCutoffStepIdx === foreignParentCutoff(entry.parentRefs, id, presentIds)) {
+              if (Array.isArray(entry.requests) && entry.requests.length > 0 && entry.requests[0].ms < retentionCutoffMs) {
+                entry.requests = entry.requests.filter(r => r.ms >= retentionCutoffMs);
+                dirty = true;
+                snapshotChanged = true;
+              }
+              stats.cachedDbs++;
+            } else {
+              const db = new DatabaseSync(filename, { readOnly: true, timeout: 150 });
+              try {
+                db.exec('BEGIN');
+                entry = readLocalRollup(db, sig, st.mtimeMs, id, presentIds, retentionCutoffMs);
+              } finally { db.close(); }
+              entries.set(filename, entry);
+              dirty = true;
+              snapshotChanged = true;
+              stats.parsedDbs++;
+              await yieldToDaemon();
+            }
+            result.push([id, entry]);
+          } catch {
+            stats.failedDbs++;
+            snapshotChanged = true;
+            /* A locked or incomplete database can be retried on the next request. */
+          }
         }
       }
       for (const filename of entries.keys()) {
         if (path.dirname(filename) === directory && !present.has(filename)) {
           entries.delete(filename);
           dirty = true;
+          snapshotChanged = true;
         }
       }
       await save();
+      if (!snapshotChanged && prevSnap) {
+        snapshotMeta = prevSnap.meta;
+      } else {
+        snapshotMeta = { version: ++snapshotVersionSeq, maxReqMs: maxRequestMs(result) };
+      }
+      stats.scanMs = Date.now() - start;
+      localSnapshots.set(directory, {
+        timezone: cacheTimezone,
+        entries: result,
+        stats: { ...stats },
+        meta: snapshotMeta
+      });
+      return summarize(result, opts, true, stats, baseCache, snapshotMeta);
     }
     stats.scanMs = Date.now() - start;
     return summarize(result, opts, Boolean(DatabaseSync), stats);
@@ -1021,6 +1203,7 @@ export function createUsageAnalyticsReader({ getDatabaseSync, cacheFile = null }
   async function scanRemote(host, request, nowMs) {
     const start = Date.now();
     syncRemoteTimezone();
+    const startEvictSeq = remoteEvictSeq;
     const list = await request({ usage: 'list' });
     if (!list?.dbs) throw new Error('ssh-unavailable');
     const stats = scanStats();
@@ -1029,6 +1212,7 @@ export function createUsageAnalyticsReader({ getDatabaseSync, cacheFile = null }
     const current = new Map();
     const present = new Set(list.dbs.map(([cid]) => cid.toLowerCase()));
     const changed = [];
+    let trimmed = false;
     const retentionCutoffMs = nowMs - REQUEST_RETENTION_DAYS * 86400000;
     for (const [cid, sig, mtimeMs] of list.dbs) {
       const id = cid.toLowerCase();
@@ -1036,6 +1220,7 @@ export function createUsageAnalyticsReader({ getDatabaseSync, cacheFile = null }
       if (entry?.sig === sig && entry.dedupCutoffStepIdx === foreignParentCutoff(entry.parentRefs, id, present)) {
         if (entry.requests?.[0]?.ms < retentionCutoffMs) {
           entry.requests = entry.requests.filter(req => req.ms >= retentionCutoffMs);
+          trimmed = true;
         }
         current.set(id, entry);
         stats.cachedDbs++;
@@ -1066,11 +1251,21 @@ export function createUsageAnalyticsReader({ getDatabaseSync, cacheFile = null }
       }
       completed = true;
     } finally {
-      if (completed || stats.parsedDbs > 0) remoteEntries.set(host, current);
+      if ((completed || stats.parsedDbs > 0) && startEvictSeq === remoteEvictSeq) {
+        remoteEntries.set(host, current);
+      }
     }
     stats.scanMs = Date.now() - start;
-    const result = { entries: [...present].flatMap(id => current.has(id) ? [[id, current.get(id)]] : []), stats };
-    remoteSnapshots.set(host, result);
+    const entriesList = [...present].flatMap(id => current.has(id) ? [[id, current.get(id)]] : []);
+    const prevRemote = remoteSnapshots.get(host);
+    const sameRemote = prevRemote && !trimmed && changed.length === 0 && prevRemote.entries.length === entriesList.length;
+    const meta = sameRemote
+      ? prevRemote.meta
+      : { version: ++snapshotVersionSeq, maxReqMs: maxRequestMs(entriesList) };
+    const result = { entries: entriesList, stats, meta };
+    if (startEvictSeq === remoteEvictSeq) {
+      remoteSnapshots.set(host, result);
+    }
     return result;
   }
 
@@ -1082,6 +1277,11 @@ export function createUsageAnalyticsReader({ getDatabaseSync, cacheFile = null }
     },
     async getRemoteUsageAnalytics(host, request, opts = {}) {
       syncRemoteTimezone();
+      let baseCache = remoteBaseCaches.get(host);
+      if (!baseCache) {
+        baseCache = { key: '', value: null };
+        remoteBaseCaches.set(host, baseCache);
+      }
       let pending = remoteScans.get(host);
       if (!pending && opts?.reuseRemoteSnapshot && remoteSnapshots.has(host)) {
         const cached = remoteSnapshots.get(host);
@@ -1090,27 +1290,32 @@ export function createUsageAnalyticsReader({ getDatabaseSync, cacheFile = null }
           cachedDbs: cached.entries.length,
           parsedDbs: 0,
           scanMs: 0
-        });
+        }, baseCache, cached.meta);
       }
       if (!pending) {
         const nowMs = Number.isFinite(opts?.nowMs) && !Number.isNaN(new Date(opts.nowMs).getTime()) ? opts.nowMs : Date.now();
         pending = scanRemote(host, request, nowMs).finally(() => remoteScans.delete(host));
         remoteScans.set(host, pending);
       }
-      const { entries, stats } = await pending;
-      return summarize(entries, opts, true, stats);
+      const { entries, stats, meta } = await pending;
+      return summarize(entries, opts, true, stats, baseCache, meta);
     },
     syncRemoteHosts(allowedHosts = []) {
-      if (remoteEntries.size === 0 && remoteSnapshots.size === 0) return;
+      if (remoteEntries.size === 0 && remoteSnapshots.size === 0 && remoteBaseCaches.size === 0) return;
       const allowed = new Set(
         Array.isArray(allowedHosts) ? allowedHosts.map(h => String(h || '').trim()).filter(Boolean) : []
       );
+      let evicted = false;
       for (const host of [...remoteEntries.keys()]) {
-        if (!allowed.has(host)) remoteEntries.delete(host);
+        if (!allowed.has(host)) { remoteEntries.delete(host); evicted = true; }
       }
       for (const host of [...remoteSnapshots.keys()]) {
-        if (!allowed.has(host)) remoteSnapshots.delete(host);
+        if (!allowed.has(host)) { remoteSnapshots.delete(host); evicted = true; }
       }
+      for (const host of [...remoteBaseCaches.keys()]) {
+        if (!allowed.has(host)) { remoteBaseCaches.delete(host); evicted = true; }
+      }
+      if (evicted) remoteEvictSeq++;
     }
   };
 }

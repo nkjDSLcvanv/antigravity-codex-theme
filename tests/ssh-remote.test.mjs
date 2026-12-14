@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
+import { Writable } from 'node:stream';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   MAX_SYNTH_CHECKPOINT_BYTES,
@@ -355,6 +356,7 @@ test('REMOTE_PY_EXTRACTOR runs cleanly under real python3 --serve, strips prompt
   }
 
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ssh-py-test-'));
+  let child = null;
   try {
     const cid = '5459f7c3-37ab-4473-bf4c-a9977834e627';
     const convDir = path.join(tmpHome, '.gemini', 'antigravity', 'conversations');
@@ -385,8 +387,8 @@ con.close()
     const seedRes = spawnSync('python3', ['-c', initPy], { encoding: 'utf8', timeout: 5000 });
     assert.equal(seedRes.status, 0, seedRes.stderr);
 
-    const child = spawn('python3', ['-u', scriptPath, '--serve'], {
-      env: { ...process.env, HOME: tmpHome },
+    child = spawn('python3', ['-u', scriptPath, '--serve'], {
+      env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome },
       stdio: ['pipe', 'pipe', 'pipe']
     });
 
@@ -458,6 +460,203 @@ con.close()
     });
     assert.equal(exitCode, 0);
   } finally {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          try { child.kill('SIGKILL'); } catch {}
+          resolve();
+        }, 1000);
+        timer.unref?.();
+        child.once('exit', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        try { child.stdin.end(); } catch {}
+        try { child.kill('SIGTERM'); } catch {}
+      });
+    }
     fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('ssh-remote handles stdin EPIPE without crashing, preserves split UTF-8 chunks, passes checkpoint summaryBytes zero-copy, and avoids 25s cooldown on transient remote error', async () => {
+  const cid = '5459f7c3-37ab-4473-bf4c-a9977834e627';
+
+  // 1. Zero-copy checkpoint summaryBytes without allocating MB-sized synthetic step_payload
+  const cpSnap = mergeRemoteSnapshot(null, {
+    found: true,
+    encoding: 'hex',
+    sig: '1700000010:4096|0:0',
+    metaStat: { cnt: 1, maxIdx: 0 },
+    userStepIdxs: [1],
+    stepStat: { cnt: 5, maxIdx: 4 },
+    lastCpRow: { idx: 4, status: 3, metadata: null, summaryLen: 65536 },
+    genRows: [{ idx: 0, data: buildTestGenRowProto({ maxStepIdx: 2 }).toString('hex') }]
+  });
+  assert.equal(cpSnap.lastCpRow.step_payload, null, 'mergeRemoteSnapshot must not allocate synthetic step_payload Buffer');
+  assert.equal(cpSnap.lastCpRow.summaryBytes, 65536);
+  const parsedCp = parseCheckpointStepInfo(cpSnap.lastCpRow);
+  assert.equal(parsedCp.summaryBytes, 65536);
+
+  // 2. stdin EPIPE must be caught cleanly (no uncaughtException)
+  const uncaught = [];
+  const onUncaught = (err) => uncaught.push(err);
+  process.on('uncaughtException', onUncaught);
+  let workerStdinListeners = 0;
+  try {
+    const epipeCtrl = createSshRemoteController({
+      spawnImpl: () => {
+        const child = new EventEmitter();
+        child.exitCode = null;
+        child.signalCode = null;
+        child.stdout = new EventEmitter();
+        child.stdout.resume = () => {};
+        child.stdout.destroy = () => {};
+        child.stderr = new EventEmitter();
+        child.stderr.resume = () => {};
+        child.stderr.destroy = () => {};
+        child.kill = () => true;
+        child.stdin = new Writable({
+          write(_chunk, _enc, cb) {
+            process.nextTick(() => cb(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })));
+          }
+        });
+        queueMicrotask(() => {
+          workerStdinListeners = child.stdin.listenerCount('error');
+          child.stdout.emit('data', Buffer.from(JSON.stringify({ ready: true, rev: REMOTE_PY_REV }) + '\n'));
+        });
+        return child;
+      }
+    });
+    const src = epipeCtrl.getRemoteMetricsSource(cid, { sshHosts: ['epipe-host'], force: true });
+    await src?.syncPromise;
+    await new Promise((r) => setTimeout(r, 30));
+    epipeCtrl.stop();
+  } finally {
+    process.off('uncaughtException', onUncaught);
+  }
+  assert.ok(workerStdinListeners >= 1, 'persistent SSH worker must attach error listener on child.stdin');
+  assert.equal(uncaught.length, 0, 'EPIPE on child.stdin must never cause uncaughtException');
+
+  // 3. Split multi-byte UTF-8 across stdout chunks + transient remote error skips 25s cooldown + maxIdx rollback triggers full refetch
+  const row0Hex = buildTestGenRowProto({ inTok: 1000, outTok: 200, maxStepIdx: 2 }).toString('hex');
+  const row1Hex = buildTestGenRowProto({ inTok: 1500, outTok: 300, maxStepIdx: 4 }).toString('hex');
+  const receivedReqs = [];
+  let callNum = 0;
+  const ctrl = createSshRemoteController({
+    spawnImpl: () => {
+      const c = createFakeSshChild((child, chunk) => {
+        const req = JSON.parse(chunk.trim());
+        receivedReqs.push(req);
+        callNum += 1;
+        if (callNum === 1) {
+          // Transient error -> must NOT enter 25s notFound cooldown
+          child.sendStdoutLine({ id: req.id, found: false, error: true });
+          return;
+        }
+        if (req.usage === 'list') {
+          // Real multi-byte UTF-8 Chinese string split right after the 1st byte of '連' (0xe9 0x80 0xa3)
+          const utf8Bytes = Buffer.from(
+            JSON.stringify({ id: req.id, dbs: [], note: '連線超時重試' }) + '\n',
+            'utf8'
+          );
+          const leadByte = utf8Bytes.indexOf(0xe9);
+          assert.ok(leadByte > 0, 'JSON payload must contain raw multi-byte UTF-8 bytes');
+          child.stdout.emit('data', utf8Bytes.subarray(0, leadByte + 1));
+          child.stdout.emit('data', utf8Bytes.subarray(leadByte + 1));
+          return;
+        }
+        if (callNum === 2) {
+          const jsonBytes = Buffer.from(
+            JSON.stringify({
+              id: req.id,
+              found: true,
+              encoding: 'hex',
+              sig: '100:1|0:0',
+              metaStat: { cnt: 2, maxIdx: 1 },
+              userStepIdxs: [1],
+              stepStat: { cnt: 5, maxIdx: 4 },
+              lastModelStepRow: {
+                idx: 4,
+                step_type: 15,
+                status: 7,
+                error_details: Buffer.from('連線超時重試', 'utf8').toString('hex'),
+                step_payload: null,
+                metadata: null
+              },
+              startIdx: 0,
+              genRows: [
+                { idx: 0, data: row0Hex },
+                { idx: 1, data: row1Hex }
+              ]
+            }) + '\n',
+            'utf8'
+          );
+          const mid = Math.floor(jsonBytes.length / 2);
+          child.stdout.emit('data', jsonBytes.subarray(0, mid));
+          child.stdout.emit('data', jsonBytes.subarray(mid));
+          return;
+        }
+        if (callNum === 3) {
+          // Simulate rollback where keptRows.length (1) === metaStat.cnt (1), but lastMergedIdx (0) !== metaStat.maxIdx (5)
+          child.sendStdoutLine({
+            id: req.id,
+            found: true,
+            encoding: 'hex',
+            sig: '100:2|0:0',
+            metaStat: { cnt: 1, maxIdx: 5 },
+            userStepIdxs: [1],
+            stepStat: { cnt: 6, maxIdx: 5 },
+            startIdx: req.start_idx,
+            genRows: []
+          });
+          return;
+        }
+        // 4th call must be full refetch from start_idx = 0 because lastMergedIdx (0) !== metaStat.maxIdx (5)
+        child.sendStdoutLine({
+          id: req.id,
+          found: true,
+          encoding: 'hex',
+          sig: '100:2|0:0',
+          metaStat: { cnt: 1, maxIdx: 5 },
+          userStepIdxs: [1],
+          stepStat: { cnt: 6, maxIdx: 5 },
+          startIdx: 0,
+          genRows: [{ idx: 5, data: row1Hex }]
+        });
+      });
+      queueMicrotask(() => c.sendStdoutLine({ ready: true, rev: REMOTE_PY_REV }));
+      return c;
+    }
+  });
+  try {
+    const s1 = ctrl.getRemoteMetricsSource(cid, { sshHosts: ['host-a'], force: true });
+    await s1?.syncPromise;
+    // Immediate retry must NOT be blocked by 25s notFound cooldown
+    const s2 = ctrl.getRemoteMetricsSource(cid, { sshHosts: ['host-a'], force: true });
+    assert.ok(s2?.syncPromise, 'transient remote error must not trigger 25s notFound cooldown');
+    await s2.syncPromise;
+
+    const afterSplit = ctrl.getRemoteMetricsSource(cid, { sshHosts: ['host-a'] });
+    const vdb = afterSplit.openDb();
+    const errRow = vdb.prepare('SELECT idx, step_type, status, error_details FROM steps WHERE step_type IN (15, 17, 23) ORDER BY idx DESC LIMIT 1').get();
+    assert.equal(errRow.error_details.toString('utf8'), '連線超時重試');
+
+    // Trigger rollback mismatch (length === cnt === 1, but lastMergedIdx (0) !== maxIdx (5))
+    const s3 = ctrl.getRemoteMetricsSource(cid, { sshHosts: ['host-a'], force: true });
+    await s3?.syncPromise;
+    assert.equal(receivedReqs.length, 4, 'maxIdx mismatch must trigger full refetch from start_idx=0');
+    assert.equal(receivedReqs[3].start_idx, 0);
+
+    // Real multi-byte UTF-8 split mid-character across two stdout Buffer chunks
+    const utf8Res = await ctrl.requestUsage(
+      'host-a',
+      { usage: 'list' },
+      { enabled: true, modules: { sshRemote: true }, sshHosts: ['host-a'] }
+    );
+    assert.equal(utf8Res.note, '連線超時重試');
+    assert.ok(!utf8Res.note.includes('\ufffd'), 'split multi-byte UTF-8 must not produce replacement char');
+  } finally {
+    ctrl.stop();
   }
 });
