@@ -420,8 +420,16 @@ function mountTelemetryBundle(dom, bootOverrides = {}) {
     querySelectorAll(sel) {
       return dom.body.querySelectorAll(sel);
     },
-    addEventListener() {},
-    removeEventListener() {}
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = docListeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx !== -1) list.splice(idx, 1);
+    }
   };
 
   let roCallback = null;
@@ -430,6 +438,7 @@ function mountTelemetryBundle(dom, bootOverrides = {}) {
   const requestedMetricsSigs = [];
   const timers = new Map();
   let nextTimerId = 1;
+  const docListeners = new Map();
   const winListeners = new Map();
   const dispatchedWinEvents = [];
   const bootPayload = Object.assign(
@@ -567,6 +576,8 @@ function mountTelemetryBundle(dom, bootOverrides = {}) {
     roInstances,
     requestedMetricsSigs,
     dispatchedWinEvents,
+    winListeners,
+    docListeners,
     timers,
     flushTimers,
     reInject,
@@ -982,4 +993,276 @@ test('16-F: subagent-tab-composer is isolated as a dedicated subagent pane inste
   assert.equal(env.win.__ag_pane_states['subagent'], undefined);
   assert.equal(body.querySelectorAll('.ag-live-metrics-pill').length, 1);
   assert.equal(env.doc.getElementById('ag-live-metrics-pill'), mainPill);
+});
+
+test('Uncached valid cascadeId shows 读取中... while draft pane keeps 就绪', () => {
+  const body = new FakeElement('BODY');
+  body._isRoot = true;
+  const activeCid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const activePane = createConversationPane({ cid: activeCid });
+  const draftPane = createConversationPane({ cid: '' });
+  body.appendChild(activePane.convView);
+  body.appendChild(draftPane.convView);
+
+  const env = mountTelemetryBundle({ body, cid: activeCid }, { telemetryLayout: 'compact' });
+  env.win.__ag_on_route_change();
+
+  const activeText = activePane.inputBox.querySelector('.ag-live-metrics-text');
+  const draftText = draftPane.inputBox.querySelector('.ag-live-metrics-text');
+  assert.ok(activeText && activeText.innerHTML.includes('读取中...'), 'valid uncached cascadeId must show 读取中...');
+  assert.ok(!activeText.innerHTML.includes('就绪'), 'valid uncached cascadeId must not be overwritten with 就绪');
+  assert.ok(draftText && draftText.innerHTML.includes('就绪'), 'draft pane without cascadeId must still show 就绪');
+});
+
+test('Steady-state 30-turn conversation skips redundant pane discovery, reflow, stream scan, and turn badge reformatting', () => {
+  const body = new FakeElement('BODY');
+  body._isRoot = true;
+  const cid = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const pane = createConversationPane({ cid });
+  body.appendChild(pane.convView);
+
+  // Attach 30 completed turn toolbars and a markdown stream block inside the conversation
+  const turns = [];
+  let turnFormatReads = 0;
+  for (let i = 0; i < 30; i++) {
+    const tb = new FakeElement('DIV', { attrs: { 'data-testid': 'cascade-system-message-toolbar' } });
+    const row = new FakeElement('DIV', { className: 'flex items-center' });
+    tb.appendChild(row);
+    tb.__reactFiber$test = {
+      memoizedProps: {
+        showThumbsUpDown: true,
+        steps: [{ metadata: { sourceTrajectoryStepInfo: { stepIndex: i * 2 + 1, metadataIndex: i } } }]
+      },
+      return: {
+        memoizedProps: {
+          cascadeId: cid,
+          trajectorySteps: [],
+          trajectoryLength: 60
+        },
+        return: null
+      }
+    };
+    pane.convView.appendChild(tb);
+    const turnObj = {
+      startStepIdx: i * 2,
+      endStepIdx: i * 2 + 1,
+      minGenIdx: i,
+      maxGenIdx: i,
+      model: 'Gemini 4 Neon',
+      inTok: 1200 + i,
+      cacheWrite: 100,
+      cacheRead: 8000,
+      promptTok: 9300 + i,
+      promptStr: '9.3k',
+      outTok: 500 + i,
+      outStr: '500',
+      thinkTok: 200,
+      respTok: 300 + i,
+      cacheRate: '86%',
+      limitStr: '512k',
+      ctxPct: 8,
+      tps: 112,
+      e2eTps: 98,
+      streamDur: 4.5,
+      totDur: 5.1
+    };
+    const ctxVal = 42000 + i * 100;
+    Object.defineProperty(turnObj, 'lastCtx', {
+      enumerable: true,
+      get() {
+        turnFormatReads++;
+        return ctxVal;
+      }
+    });
+    turns.push(turnObj);
+  }
+  const md = new FakeElement('DIV', { attrs: { 'data-markdown-root': 'true' } });
+  let mdTextReads = 0;
+  Object.defineProperty(md, 'textContent', {
+    get() {
+      mdTextReads++;
+      return 'streaming response text';
+    },
+    set() {}
+  });
+  pane.convView.appendChild(md);
+
+  const env = mountTelemetryBundle({ body, cid }, { telemetryLayout: 'compact' });
+  env.win.__ag_on_route_change();
+  env.win.__ag_render_metrics({
+    cid,
+    hasData: true,
+    inlineHtml: '<span class="ag-ctx-pending-dot ag-dot-idle"></span><span>112 tok/s · Ctx 45k/512k (9%)</span>',
+    tooltipHtml: '<div>ok</div>',
+    turns
+  });
+
+  // Verify initial badges mounted on all 30 toolbars and formatted once each
+  assert.equal(pane.convView.querySelectorAll('.ag-turn-metrics').length, 30);
+  assert.ok(turnFormatReads >= 30, 'initial render must format all 30 turns');
+
+  // Instrument steady-state checkRouteAndMountMetrics()
+  let qsaInputBox = 0;
+  let qsaMarkdown = 0;
+  let gBCRCalls = 0;
+  const origDocQsa = env.doc.querySelectorAll.bind(env.doc);
+  env.doc.querySelectorAll = (sel) => {
+    if (String(sel).includes('agentSidePanelInputBox')) qsaInputBox++;
+    if (String(sel).includes('data-markdown-root')) qsaMarkdown++;
+    return origDocQsa(sel);
+  };
+  const origConvQsa = pane.convView.querySelectorAll.bind(pane.convView);
+  pane.convView.querySelectorAll = (sel) => {
+    if (String(sel).includes('data-markdown-root')) qsaMarkdown++;
+    return origConvQsa(sel);
+  };
+  const origProtoGBCR = FakeElement.prototype.getBoundingClientRect;
+  FakeElement.prototype.getBoundingClientRect = function (...args) {
+    gBCRCalls++;
+    return origProtoGBCR.apply(this, args);
+  };
+  mdTextReads = 0;
+  turnFormatReads = 0;
+
+  try {
+    env.win.__ag_on_route_change();
+    assert.equal(qsaInputBox, 1, 'checkRouteAndMountMetrics should discover conversation panes once per tick');
+    assert.equal(qsaMarkdown, 0, 'idle pane should not scan [data-markdown-root]');
+    assert.equal(mdTextReads, 0, 'idle pane should not read markdown textContent');
+    assert.equal(gBCRCalls, 0, 'already-mounted pane with active ResizeObserver should skip forced layout reads');
+    assert.equal(turnFormatReads, 0, 'unchanged 30-turn payload should hit toolbar payload cache with zero reformatting');
+
+    // New payload wrapper reusing the same turn objects hits WeakMap turnBadgeDataCache and reads stream textContent once
+    env.win.__ag_render_metrics({
+      cid,
+      hasData: true,
+      inlineHtml: '<span class="ag-ctx-pending-dot ag-dot-running"></span><span>112 tok/s · Ctx 45k/512k (9%)</span>',
+      tooltipHtml: '<div>ok</div>',
+      status: { pendingKind: 'llm', totalSteps: 60, totalGenerations: 30 },
+      turns
+    });
+    assert.equal(turnFormatReads, 0, 'reused turn objects should hit WeakMap turnBadgeDataCache');
+    assert.equal(mdTextReads, 1, 'active stream probe should read lastNode.textContent once instead of twice');
+  } finally {
+    FakeElement.prototype.getBoundingClientRect = origProtoGBCR;
+  }
+});
+
+test('MODULES.metrics === false does not bind global telemetry listeners', () => {
+  const dom = buildComposerDom({ withExplicitFooter: true });
+  const env = mountTelemetryBundle(dom, {
+    modules: { theme: false, i18n: false, metrics: false, promptSuggestions: false, deadlockHealer: false, zoomShortcuts: false }
+  });
+
+  const boundWinEvents = Array.from(env.winListeners.entries())
+    .filter(([, list]) => list.length > 0)
+    .map(([type]) => type);
+  const boundDocEvents = Array.from(env.docListeners.entries())
+    .filter(([, list]) => list.length > 0)
+    .map(([type]) => type);
+
+  assert.deepEqual(boundWinEvents, [], 'no window listeners should be bound when MODULES.metrics is false');
+  assert.deepEqual(boundDocEvents, [], 'no document listeners should be bound when MODULES.metrics is false');
+});
+
+test('Reused turn toolbar DOM node updates badge when React fiber steps change under the same payload object', () => {
+  const body = new FakeElement('BODY');
+  body._isRoot = true;
+  const cid = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const pane = createConversationPane({ cid });
+  body.appendChild(pane.convView);
+
+  const tb = new FakeElement('DIV', { attrs: { 'data-testid': 'cascade-system-message-toolbar' } });
+  const row = new FakeElement('DIV', { className: 'flex items-center' });
+  tb.appendChild(row);
+  tb.__reactFiber$test = {
+    memoizedProps: {
+      showThumbsUpDown: true,
+      steps: [{ metadata: { sourceTrajectoryStepInfo: { stepIndex: 1, metadataIndex: 0 } } }]
+    },
+    return: { memoizedProps: { cascadeId: cid, trajectorySteps: [], trajectoryLength: 10 }, return: null }
+  };
+  pane.convView.appendChild(tb);
+
+  const sharedPayload = {
+    cid,
+    hasData: true,
+    inlineHtml: '<span class="ag-ctx-pending-dot ag-dot-idle"></span><span>100 tok/s</span>',
+    tooltipHtml: '<div>ok</div>',
+    turns: [
+      {
+        startStepIdx: 0, endStepIdx: 1, minGenIdx: 0, maxGenIdx: 0,
+        model: 'Gemini 4 Neon', inTok: 1000, cacheWrite: 0, cacheRead: 2000, promptTok: 3000, promptStr: '3.0k',
+        outTok: 111, outStr: '111', thinkTok: 50, respTok: 61, cacheRate: '67%', lastCtx: 10000, limitStr: '512k',
+        ctxPct: 2, tps: 90, e2eTps: 80, streamDur: 1.2, totDur: 1.4
+      },
+      {
+        startStepIdx: 2, endStepIdx: 3, minGenIdx: 1, maxGenIdx: 1,
+        model: 'Claude Opus 5.5', inTok: 2000, cacheWrite: 0, cacheRead: 6000, promptTok: 8000, promptStr: '8.0k',
+        outTok: 999, outStr: '999', thinkTok: 400, respTok: 599, cacheRate: '75%', lastCtx: 25000, limitStr: '512k',
+        ctxPct: 5, tps: 145, e2eTps: 130, streamDur: 6.5, totDur: 7.0
+      }
+    ]
+  };
+
+  const env = mountTelemetryBundle({ body, cid }, { telemetryLayout: 'compact' });
+  env.win.__ag_on_route_change();
+  env.win.__ag_render_metrics(sharedPayload);
+
+  const badge = row.querySelector('.ag-turn-metrics');
+  assert.ok(badge && badge.innerHTML.includes('Gemini 4 Neon') && badge.innerHTML.includes('Out 111'));
+
+  // React recycles the exact same toolbar DOM node `tb` for turn 1 while metricsByCid[cid] holds the same payload reference
+  tb.__reactFiber$test = {
+    memoizedProps: {
+      showThumbsUpDown: true,
+      steps: [{ metadata: { sourceTrajectoryStepInfo: { stepIndex: 3, metadataIndex: 1 } } }]
+    },
+    return: { memoizedProps: { cascadeId: cid, trajectorySteps: [], trajectoryLength: 10 }, return: null }
+  };
+  env.win.__ag_on_route_change();
+
+  assert.ok(badge.innerHTML.includes('Claude Opus 5.5'), 'recycled toolbar DOM must update model when fiber steps change');
+  assert.ok(badge.innerHTML.includes('Out 999'), 'recycled toolbar DOM must update turn metrics under same payload reference');
+});
+
+test('Toolbar content change invalidates allowCachedLayout even when inputBox width stays unchanged, and reopening tooltip refreshes quota decorator', () => {
+  const dom = buildComposerDom({ withExplicitFooter: true, boxWidth: 740, footerWidth: 726, modelWidth: 160, rightWidth: 256 });
+  const env = mountTelemetryBundle(dom, { telemetryLayout: 'compact' });
+
+  let decorateCalls = 0;
+  env.win.__ag_quota_decorate_tt = () => {
+    decorateCalls++;
+  };
+
+  env.win.__ag_on_route_change();
+  const pill = env.doc.getElementById('ag-live-metrics-pill');
+  const textEl = pill.querySelector('.ag-live-metrics-text');
+  textEl.scrollWidth = 200; // neededWidth = 220, enter-middle = 244; initial freeWidth = 726 - (28+160) - 256 - 16 = 266 >= 244 -> middle
+  env.triggerResize();
+  assert.equal(pill.getAttribute('data-ag-row-mode'), 'middle');
+  assert.equal(pill.parentElement, dom.leftGroup);
+
+  // Model label switches to a much longer name (wider wrapper) while inputBox width does NOT change (no ResizeObserver fire)
+  dom.modelTrigger.textContent = 'Gemini 4 Hydrogen Experimental Ultra Extended Edition';
+  dom.depth4._width = 300; // new freeWidth = 726 - (28+300) - 256 - 16 = 126 < 220 -> must wrap to bottom
+  env.win.__ag_on_route_change();
+  assert.equal(pill.getAttribute('data-ag-row-mode'), 'bottom', 'longer model label must invalidate toolbarSig and re-layout to bottom');
+  assert.equal(pill.parentElement, dom.card);
+
+  // Reopening telemetry tooltip on the same pane with unchanged tooltipHtml still invokes __ag_quota_decorate_tt
+  env.win.__ag_render_metrics({
+    cid: dom.cid,
+    hasData: true,
+    inlineHtml: '<span class="ag-ctx-pending-dot ag-dot-idle"></span><span>110 tok/s</span>',
+    tooltipHtml: '<div class="ag-tt-wrap">Unchanged stats</div>'
+  });
+  decorateCalls = 0;
+  pill.dispatchEvent({ type: 'click', stopPropagation() {} }); // 1st click: open
+  assert.equal(decorateCalls, 1, 'opening tooltip must invoke __ag_quota_decorate_tt');
+  pill.dispatchEvent({ type: 'click', stopPropagation() {} }); // 2nd click: expand
+  pill.dispatchEvent({ type: 'click', stopPropagation() {} }); // 3rd click: close
+  const beforeReopen = decorateCalls;
+  pill.dispatchEvent({ type: 'click', stopPropagation() {} }); // reopen same pane & same tooltipHtml
+  assert.equal(decorateCalls, beforeReopen + 1, 'reopening tooltip with same tooltipHtml must still invoke __ag_quota_decorate_tt');
 });

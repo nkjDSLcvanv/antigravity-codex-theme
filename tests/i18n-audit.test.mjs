@@ -1644,3 +1644,98 @@ test('60-i18n-engine handles Antigravity 2.40.0 dynamic templates, split comment
     h.cleanup();
   }
 });
+
+test('60-i18n-engine perf: short-circuits non-alpha & contextual closest() lookups, skips self-triggered MO loops, caches attr misses & immutable containers', () => {
+  let closestCalls = 0;
+  const makeCountedEl = (opts = {}) => {
+    const el = mkEl(opts);
+    const origClosest = el.closest.bind(el);
+    el.closest = (sel) => {
+      closestCalls += 1;
+      return origClosest(sel);
+    };
+    return el;
+  };
+
+  const numEl = makeCountedEl();
+  const cjkEl = makeCountedEl();
+  const asciiEl = makeCountedEl();
+  const dotEl = makeCountedEl();
+  const translatableEl = makeCountedEl();
+  const attrEl = makeCountedEl({
+    tagName: 'BUTTON',
+    attrs: { title: 'Settings', 'aria-label': 'untranslatable-file.ts', placeholder: 'Search' }
+  });
+  const proseContainer = makeCountedEl({ closestMatchers: ['.prose'] });
+  const quotaContainer = makeCountedEl({ closestMatchers: ['#ag-quota'] });
+
+  const numText = { nodeType: 3, nodeValue: '12:34', parentElement: numEl, isConnected: true };
+  const cjkText = { nodeType: 3, nodeValue: '已完成', parentElement: cjkEl, isConnected: true };
+  const asciiText = { nodeType: 3, nodeValue: 'Claude Opus 4.6', parentElement: asciiEl, isConnected: true };
+  const dotText = { nodeType: 3, nodeValue: 'package.json.', parentElement: dotEl, isConnected: true };
+  const settingsText = { nodeType: 3, nodeValue: 'Settings', parentElement: translatableEl, isConnected: true };
+
+  const h = runI18nHarness({
+    nodes: [numText, cjkText, asciiText, dotText, settingsText],
+    attrEls: [attrEl]
+  });
+  try {
+    assert.equal(settingsText.nodeValue, '系统设置');
+    assert.equal(attrEl.getAttribute('title'), '系统设置');
+    assert.equal(attrEl.getAttribute('aria-label'), 'untranslatable-file.ts');
+    assert.equal(attrEl.getAttribute('placeholder'), '搜索');
+
+    // Non-alpha text nodes must skip resolveContextualDictTranslation (0 closest() calls),
+    // and unmatched alpha / trailing-dot nodes must use single combined suppress probe (<< 16/32 each).
+    assert.ok(
+      closestCalls <= 12,
+      `Expected <= 12 total closest() calls across 5 text nodes + 1 attr element, got ${closestCalls}`
+    );
+
+    const obs = h.observerInstances[h.observerInstances.length - 1];
+    assert.ok(obs, 'i18n MutationObserver should be registered');
+
+    // 1. Self-triggered characterData for already-translated node must schedule 0 flushes and do 0 closest() calls
+    closestCalls = 0;
+    obs.trigger([{ type: 'characterData', target: settingsText }]);
+    assert.equal(closestCalls, 0, 'self-triggered characterData must short-circuit via origTextMap before isExcludedElement');
+    assert.equal(h.pendingRafs.size, 0, 'self-triggered characterData must not schedule rAF flush');
+    assert.equal(h.pendingTimers.size, 0, 'self-triggered characterData must not schedule fallback timer');
+
+    // 2. Self-triggered attribute mutation on already-translated title must do 0 closest() calls
+    closestCalls = 0;
+    obs.trigger([{ type: 'attributes', target: attrEl, attributeName: 'title' }]);
+    assert.equal(closestCalls, 0, 'self-triggered attribute mutation must short-circuit before canTranslateElementAttrs');
+
+    // 3. Untranslatable aria-label miss is cached: repeated attribute mutation does not re-run resolveContextualDictTranslation
+    let attrGetCalls = 0;
+    const origGetAttr = attrEl.getAttribute.bind(attrEl);
+    attrEl.getAttribute = (k) => {
+      attrGetCalls += 1;
+      return origGetAttr(k);
+    };
+    closestCalls = 0;
+    obs.trigger([{ type: 'attributes', target: attrEl, attributeName: 'aria-label' }]);
+    // canTranslateElementAttrs runs 2 closest() (TEXT_IMMUTABLE + EXCLUDE), then translateSingleAttr hits miss cache (0 extra closest())
+    assert.equal(closestCalls, 2, 'cached untranslatable attribute must not re-run resolveContextualDictTranslation');
+    assert.ok(attrGetCalls <= 6, 'single-attribute MO must not inspect unrelated title/placeholder attributes');
+
+    // 4. .prose and #ag-quota must be cached in immutableTextExclCache after first MO hit
+    closestCalls = 0;
+    obs.trigger([
+      { type: 'childList', target: proseContainer, addedNodes: [{ nodeType: 3, nodeValue: 'hello' }] },
+      { type: 'childList', target: quotaContainer, addedNodes: [{ nodeType: 3, nodeValue: '90%' }] }
+    ]);
+    assert.equal(closestCalls, 2, 'first mutation on .prose / #ag-quota populates immutableTextExclCache in 1 closest() each');
+    assert.equal(h.pendingRafs.size, 0);
+
+    closestCalls = 0;
+    obs.trigger([
+      { type: 'childList', target: proseContainer, addedNodes: [{ nodeType: 3, nodeValue: 'world' }] },
+      { type: 'childList', target: quotaContainer, addedNodes: [{ nodeType: 3, nodeValue: '85%' }] }
+    ]);
+    assert.equal(closestCalls, 0, 'subsequent mutations inside .prose / #ag-quota must hit immutableTextExclCache with 0 closest()');
+  } finally {
+    h.cleanup();
+  }
+});

@@ -3779,3 +3779,118 @@ test('frontend pre-warms on submit/generation and catches <280ms fast edges, in-
 
   for (const fn of h.window.__ag_cleanup_fns) fn();
 });
+
+test('frontend perf & dark CSS: single innerText read, zero keydown layout on normal keys, scoped fast-reconcile in split-screen, and native dark-mode CSS', () => {
+  const h = createPromptSuggestionsHarness();
+  const paneA = h.makePane({
+    cascadeId: 'conv-split-a',
+    userText: '检查 A 窗',
+    assistantText: 'A 窗已完成修改。'
+  });
+  const paneB = h.makePane({
+    cascadeId: 'conv-split-b',
+    userText: '检查 B 窗',
+    assistantText: 'B 窗正在流式输出。'
+  });
+  h.body.appendChild(paneA.view);
+  h.body.appendChild(paneB.view);
+
+  const quotaEl = h.document.createElement('DIV');
+  quotaEl.setAttribute('id', 'ag-quota');
+  h.body.appendChild(quotaEl);
+
+  h.finishGeneration(paneA);
+  assert.equal(h.requests.length, 1);
+  h.window.__ag_on_prompt_suggestion(h.requests[0].reqId, { ok: true, completed: true, suggestion: '运行回归测试' });
+  assert.equal(h.getVisibleOverlayText(paneA.host), '运行回归测试');
+
+  // Track innerText, getBoundingClientRect, and style writes on paneA
+  let assistInnerTextReads = 0;
+  let editorInnerTextReads = 0;
+  let editorRectReads = 0;
+  let overlayStyleWrites = 0;
+
+  const origAssistDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(paneA.assistantEl), 'innerText');
+  Object.defineProperty(paneA.assistantEl, 'innerText', {
+    configurable: true,
+    get() {
+      assistInnerTextReads += 1;
+      return origAssistDesc.get.call(this);
+    },
+    set(v) {
+      origAssistDesc.set.call(this, v);
+    }
+  });
+  const origEditorDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(paneA.editor), 'innerText');
+  Object.defineProperty(paneA.editor, 'innerText', {
+    configurable: true,
+    get() {
+      editorInnerTextReads += 1;
+      return origEditorDesc.get.call(this);
+    },
+    set(v) {
+      origEditorDesc.set.call(this, v);
+    }
+  });
+  const origEditorRect = paneA.editor.getBoundingClientRect.bind(paneA.editor);
+  paneA.editor.getBoundingClientRect = () => {
+    editorRectReads += 1;
+    return origEditorRect();
+  };
+  const ov = paneA.host.querySelector('.ag-prompt-ghost-overlay');
+  assert.ok(ov);
+  const rawStyle = ov.style;
+  ov.style = new Proxy(rawStyle, {
+    set(target, prop, val) {
+      overlayStyleWrites += 1;
+      target[prop] = val;
+      return true;
+    }
+  });
+
+  // 1) Normal typing key ('a') and modifier key ('Shift') on empty editor with visible suggestion must NOT run discoverPanes/evaluatePane
+  paneA.editor.focus();
+  h.document.dispatchEvent('keydown', { key: 'a', keyCode: 65 });
+  h.document.dispatchEvent('keydown', { key: 'Shift', keyCode: 16 });
+  assert.equal(editorInnerTextReads, 0, 'isEditorEmpty must prefer textContent and avoid editor.innerText layout');
+  assert.equal(assistInnerTextReads, 0, 'non-accept/dismiss keydown must not read assistant innerText');
+  assert.equal(editorRectReads, 0, 'non-accept/dismiss keydown must not run discoverPanes()');
+
+  // 2) Streaming mutations strictly inside disjoint split-screen paneB must NOT schedule fast-reconcile rAF for paneA
+  const tokenNode = h.document.createElement('SPAN');
+  paneB.assistantEl.appendChild(tokenNode);
+  h.observers[0].trigger([{ type: 'childList', target: paneB.assistantEl, addedNodes: [tokenNode], removedNodes: [] }]);
+  assert.equal(h.rafs.size, 0, 'mutations in disjoint split pane B must not schedule fast-reconcile rAF for pane A');
+  assert.equal(assistInnerTextReads, 0);
+  assert.equal(overlayStyleWrites, 0);
+
+  // 3) Plugin-owned #ag-quota mutations must be ignored completely (no rAF and no tick timer)
+  h.advanceTime(400); // settle pending tick from paneB
+  assistInnerTextReads = 0;
+  editorRectReads = 0;
+  overlayStyleWrites = 0;
+  const qChild = h.document.createElement('SPAN');
+  quotaEl.appendChild(qChild);
+  h.observers[0].trigger([{ type: 'childList', target: quotaEl, addedNodes: [qChild], removedNodes: [] }]);
+  assert.equal(h.rafs.size, 0, 'plugin #ag-quota mutations must not schedule fast-reconcile rAF');
+  assert.equal(h.timers.size, 0, 'plugin #ag-quota mutations must not schedule tick timer');
+
+  // 4) Mutation inside paneA itself triggers coalesced fast-reconcile, reads assistant innerText at most ONCE (not 3x), and skips unchanged overlay style writes
+  h.observers[0].trigger([{ type: 'childList', target: paneA.view, addedNodes: [], removedNodes: [] }]);
+  assert.equal(h.rafs.size, 1);
+  h.flushRafs();
+  assert.equal(assistInnerTextReads, 1, 'getNodeText must read innerText once per evaluation instead of 3 times');
+  assert.equal(editorInnerTextReads, 0, 'isEditorEmpty must not touch editor.innerText');
+  assert.equal(overlayStyleWrites, 0, 'syncOverlays must skip redundant inline style writes when computed style is unchanged');
+
+  // 5) Dark-mode CSS in 40-prompt-suggestions.css must support native dark mode (body.dark / html.dark / body.theme-dark) when modules.theme is disabled
+  const cssText = fs.readFileSync(path.join(ROOT_DIR, 'core', 'styles', '40-prompt-suggestions.css'), 'utf8');
+  for (const cls of ['.ag-prompt-ghost-text', '.ag-prompt-ghost-kbd', '.ag-prompt-ghost-kbd:hover']) {
+    assert.ok(
+      cssText.includes(`:is(html[data-ag-theme-mode="dark"], html.dark, body.dark, body.theme-dark) ${cls}`),
+      `40-prompt-suggestions.css must cover native dark mode selectors for ${cls}`
+    );
+  }
+
+  for (const fn of h.window.__ag_cleanup_fns) fn();
+});

@@ -257,13 +257,13 @@
     return null;
   }
 
-  function getWatchedCascadeIds() {
+  function getWatchedCascadeIds(existingPanes) {
     const out = [];
     const add = (id) => {
       const s = String(id || '').trim();
       if (AG_UUID_RE.test(s) && !out.includes(s)) out.push(s);
     };
-    const panes = discoverConversationPanes();
+    const panes = Array.isArray(existingPanes) ? existingPanes : discoverConversationPanes();
     for (let i = 0; i < panes.length; i++) {
       add(panes[i].cid);
     }
@@ -422,10 +422,8 @@
     if (tt.getAttribute('data-ag-raw-tt') !== m.tooltipHtml) {
       tt.setAttribute('data-ag-raw-tt', m.tooltipHtml);
       tt.innerHTML = m.tooltipHtml;
-      if (typeof window.__ag_quota_decorate_tt === 'function') {
-        window.__ag_quota_decorate_tt(tt, pane ? pane.inputBox : null);
-      }
-    } else if (ownerChanged && typeof window.__ag_quota_decorate_tt === 'function') {
+    }
+    if (typeof window.__ag_quota_decorate_tt === 'function') {
       window.__ag_quota_decorate_tt(tt, pane ? pane.inputBox : null);
     }
     const ps = paneStates[paneKey];
@@ -505,7 +503,7 @@
       const rightGroup = kids[kids.length - 1];
       if (!leftGroup || !rightGroup || leftGroup === rightGroup) return null;
       if (!leftGroup.contains(modelTrigger)) return null;
-      return { row: candidate, leftGroup, rightGroup };
+      return { row: candidate, leftGroup, rightGroup, modelTrigger };
     };
 
     // Prefer Antigravity's canonical composer footer row so inner dropdown/tooltip siblings
@@ -535,13 +533,62 @@
     return best;
   }
 
-  function ensureMetricsPillForPane(pane, forceLayout = false, resetHysteresis = false) {
+  function computeToolbarLayoutSig(leftGroup, rightGroup, modelTrigger, isDetailed) {
+    let leftCount = 0;
+    let leftTextLen = 0;
+    const leftKids = leftGroup && leftGroup.children;
+    if (leftKids) {
+      for (let i = 0; i < leftKids.length; i++) {
+        const ch = leftKids[i];
+        if (!ch || isMetricsPillEl(ch)) continue;
+        leftCount++;
+        const t = ch.textContent;
+        if (t) leftTextLen += t.length;
+      }
+    }
+    let rightCount = 0;
+    let rightTextLen = 0;
+    const rightKids = rightGroup && rightGroup.children;
+    if (rightKids) {
+      for (let i = 0; i < rightKids.length; i++) {
+        const ch = rightKids[i];
+        if (!ch || isMetricsPillEl(ch)) continue;
+        rightCount++;
+        const t = ch.textContent;
+        if (t) rightTextLen += t.length;
+      }
+    }
+    const mtText = modelTrigger && modelTrigger.textContent ? modelTrigger.textContent : '';
+    const mtAttr =
+      (modelTrigger && modelTrigger.getAttribute && (modelTrigger.getAttribute('data-model-label') || '')) || '';
+    return (
+      (isDetailed ? 'D' : 'C') +
+      '|' +
+      leftCount +
+      ':' +
+      leftTextLen +
+      '|' +
+      rightCount +
+      ':' +
+      rightTextLen +
+      '|' +
+      mtText.length +
+      ':' +
+      mtAttr.length
+    );
+  }
+
+  function ensureMetricsPillForPane(pane, forceLayout = false, resetHysteresis = false, allowCachedLayout = false) {
     if (!pane || !pane.inputBox) return null;
     const { key: paneKey, pillId, inputBox, cid } = pane;
     const ctx = findInputToolbarContext(inputBox);
     if (!ctx) return null;
-    const { row, leftGroup, rightGroup } = ctx;
+    const { row, leftGroup, rightGroup, modelTrigger } = ctx;
     const ps = getOrCreatePaneState(paneKey);
+    const isDetailed =
+      boot.telemetryLayout === 'detailed' ||
+      Boolean(boot.userConfig && boot.userConfig.telemetryLayout === 'detailed');
+    const toolbarSig = computeToolbarLayoutSig(leftGroup, rightGroup, modelTrigger, isDetailed);
 
     let pill =
       (inputBox.querySelector && inputBox.querySelector('.ag-live-metrics-pill')) ||
@@ -564,6 +611,27 @@
         } else if (existingTextEl.id) {
           existingTextEl.id = '';
           existingTextEl.removeAttribute('id');
+        }
+      }
+      if (
+        allowCachedLayout &&
+        !forceLayout &&
+        !resetHysteresis &&
+        ps.rowMode &&
+        ps.roObserved === inputBox &&
+        ps.toolbarSig === toolbarSig
+      ) {
+        const cachedMode = ps.rowMode;
+        const alreadyMounted =
+          pill.isConnected &&
+          inputBox.contains(pill) &&
+          row.getAttribute('data-ag-row-mode') === cachedMode &&
+          pill.getAttribute('data-ag-row-mode') === cachedMode &&
+          (cachedMode === 'middle'
+            ? pill.parentElement === leftGroup
+            : Boolean(row.parentElement && pill.parentElement === row.parentElement && row.nextElementSibling === pill));
+        if (alreadyMounted) {
+          return pill;
         }
       }
     }
@@ -689,9 +757,6 @@
 
     const textEl = pill.querySelector('.ag-live-metrics-text');
     const measuredTextWidth = textEl ? Math.ceil(textEl.scrollWidth || 0) : 0;
-    const isDetailed =
-      boot.telemetryLayout === 'detailed' ||
-      Boolean(boot.userConfig && boot.userConfig.telemetryLayout === 'detailed');
     const neededWidth = measuredTextWidth > 24 ? measuredTextWidth + 20 : isDetailed ? 320 : 204;
     const threshold = prevMode === 'middle' ? Math.max(168, neededWidth) : Math.max(202, neededWidth + 24);
     const mode = rowWidth > 0 && freeWidth >= threshold ? 'middle' : 'bottom';
@@ -706,6 +771,7 @@
         ? pill.parentElement === leftGroup
         : Boolean(row.parentElement && pill.parentElement === row.parentElement && row.nextElementSibling === pill));
 
+    ps.toolbarSig = toolbarSig;
     if (forceLayout || !isMountedCorrectly || ps.rowMode !== mode || ps.layoutSig !== sig) {
       ps.rowMode = mode;
       ps.layoutSig = sig;
@@ -883,8 +949,6 @@
     const stKind = st && st.pendingKind ? String(st.pendingKind) : 'idle';
     const stSteps = st && typeof st.totalSteps === 'number' ? st.totalSteps : 0;
     const stGens = st && typeof st.totalGenerations === 'number' ? st.totalGenerations : 0;
-    const curStreamLen =
-      typeof readActiveStreamProgressLen === 'function' ? readActiveStreamProgressLen(container) : 0;
 
     const activeProbe = Boolean(
       stKind !== 'idle' ||
@@ -894,6 +958,8 @@
     );
 
     if (activeProbe) {
+      const curStreamLen =
+        typeof readActiveStreamProgressLen === 'function' ? readActiveStreamProgressLen(container) : 0;
       const progressed =
         stSteps > ps.lastSteps ||
         stGens > ps.lastGens ||
@@ -910,7 +976,7 @@
       ps.pendingKind = 'idle';
       ps.lastSteps = stSteps;
       ps.lastGens = stGens;
-      ps.lastStreamLen = curStreamLen;
+      ps.lastStreamLen = 0;
     }
 
     const waitSec = ps.waitStartMs ? Math.max(0, Math.floor((now - ps.waitStartMs) / 1000)) : 0;
@@ -962,6 +1028,8 @@
             ? (snap.chipText || '等待响应...')
             : snap.isExecuting
             ? (snap.chipText || '生成中...')
+            : curCid
+            ? '读取中...'
             : '就绪';
         const fallbackHtml =
           '<span class="ag-ctx-pending-dot ag-dot-idle"></span><span>' +
@@ -1014,11 +1082,12 @@
     return snap;
   }
 
-  function applyPendingWaitVisuals() {
+  function applyPendingWaitVisuals(existingPanes) {
     if (disposed || !ENABLED || !MODULES.metrics) return null;
     const now = Date.now();
-    const panes = discoverConversationPanes();
-    pruneStalePills(panes);
+    const hasPanes = Array.isArray(existingPanes);
+    const panes = hasPanes ? existingPanes : discoverConversationPanes();
+    if (!hasPanes) pruneStalePills(panes);
     let mainSnap = null;
     for (let i = 0; i < panes.length; i++) {
       const snap = applyPendingWaitVisualsForPane(panes[i], now);
@@ -1091,7 +1160,8 @@
       return {
         cascadeId: resolvedCid,
         maxStep,
-        maxMeta
+        maxMeta,
+        stepsRef: nrcProps.steps
       };
     } catch {
       return null;
@@ -1360,6 +1430,18 @@
     }, 80);
   }
 
+  const turnBadgeDataCache = new WeakMap();
+
+  function getCachedTurnBadgeData(turn) {
+    if (!turn || typeof turn !== 'object') return formatTurnBadgeData(turn);
+    let cached = turnBadgeDataCache.get(turn);
+    if (!cached) {
+      cached = formatTurnBadgeData(turn);
+      turnBadgeDataCache.set(turn, cached);
+    }
+    return cached;
+  }
+
   function renderTurnMetrics(optionalPayload, optionalCid) {
     try {
       if (optionalPayload && typeof optionalPayload === 'object') {
@@ -1371,41 +1453,108 @@
 
       for (let i = 0; i < toolbars.length; i++) {
         const tb = toolbars[i];
-        tb.querySelectorAll(':scope > button > .ag-turn-metrics').forEach((el) => el.remove());
-        const directDivs = tb.querySelectorAll(':scope > div');
-        const row = (directDivs.length > 0 ? directDivs[directDivs.length - 1] : null) || tb.lastElementChild;
+        let row = null;
+        const tbKids = tb.children;
+        if (tbKids) {
+          for (let k = tbKids.length - 1; k >= 0; k--) {
+            if (tbKids[k] && tbKids[k].tagName === 'DIV') {
+              row = tbKids[k];
+              break;
+            }
+          }
+        }
+        if (!row) row = tb.lastElementChild;
         if (!row) continue;
-        let badge = row.querySelector(':scope > .ag-turn-metrics');
+        let badge = null;
+        const rowKids = row.children;
+        if (rowKids) {
+          for (let k = 0; k < rowKids.length; k++) {
+            if (rowKids[k] && rowKids[k].classList && rowKids[k].classList.contains('ag-turn-metrics')) {
+              badge = rowKids[k];
+              break;
+            }
+          }
+        }
         if (!MODULES.metrics) {
+          tb.__agTurnCid = '';
+          tb.__agTurnPayload = null;
+          tb.__agTurnMaxStep = -1;
+          tb.__agTurnMaxMeta = -1;
+          tb.__agTurnStepsRef = null;
           if (badge) badge.remove();
           if (row.hasAttribute('data-ag-turn-row')) row.removeAttribute('data-ag-turn-row');
           continue;
         }
-        if (row.getAttribute('data-ag-turn-row') !== '1') {
-          row.setAttribute('data-ag-turn-row', '1');
-        }
         const meta = extractToolbarStepMeta(tb);
         if (!meta) {
+          tb.__agTurnCid = '';
+          tb.__agTurnPayload = null;
+          tb.__agTurnMaxStep = -1;
+          tb.__agTurnMaxMeta = -1;
+          tb.__agTurnStepsRef = null;
           if (badge) badge.remove();
           continue;
         }
         const tbCid = meta.cascadeId || '';
         const payload = tbCid ? metricsByCid[tbCid] : null;
+        if (
+          payload &&
+          tb.__agTurnCid === tbCid &&
+          tb.__agTurnPayload === payload &&
+          tb.__agTurnMaxStep === meta.maxStep &&
+          tb.__agTurnMaxMeta === meta.maxMeta &&
+          tb.__agTurnStepsRef === meta.stepsRef &&
+          badge &&
+          row.firstElementChild === badge &&
+          row.getAttribute('data-ag-turn-row') === '1'
+        ) {
+          continue;
+        }
+        if (tbKids) {
+          for (let k = 0; k < tbKids.length; k++) {
+            const btn = tbKids[k];
+            if (!btn || btn.tagName !== 'BUTTON' || !btn.children) continue;
+            for (let b = btn.children.length - 1; b >= 0; b--) {
+              const ch = btn.children[b];
+              if (ch && ch.classList && ch.classList.contains('ag-turn-metrics')) {
+                ch.remove();
+              }
+            }
+          }
+        }
+        if (row.getAttribute('data-ag-turn-row') !== '1') {
+          row.setAttribute('data-ag-turn-row', '1');
+        }
         const turns =
           payload && payload.hasData && Array.isArray(payload.turns) && payload.turns.length > 0
             ? payload.turns
             : null;
         if (!turns) {
+          tb.__agTurnCid = '';
+          tb.__agTurnPayload = null;
+          tb.__agTurnMaxStep = -1;
+          tb.__agTurnMaxMeta = -1;
+          tb.__agTurnStepsRef = null;
           if (badge) badge.remove();
           continue;
         }
         const turn = matchTurnForToolbar(turns, meta);
         if (!turn) {
+          tb.__agTurnCid = '';
+          tb.__agTurnPayload = null;
+          tb.__agTurnMaxStep = -1;
+          tb.__agTurnMaxMeta = -1;
+          tb.__agTurnStepsRef = null;
           if (badge) badge.remove();
           continue;
         }
-        const { html, tooltipHtml } = formatTurnBadgeData(turn);
+        const { html, tooltipHtml } = getCachedTurnBadgeData(turn);
         if (!html) {
+          tb.__agTurnCid = '';
+          tb.__agTurnPayload = null;
+          tb.__agTurnMaxStep = -1;
+          tb.__agTurnMaxMeta = -1;
+          tb.__agTurnStepsRef = null;
           if (badge) badge.remove();
           continue;
         }
@@ -1423,6 +1572,11 @@
         }
         if (badge.hasAttribute('title')) badge.removeAttribute('title');
         badge.__agTurnTtHtml = tooltipHtml;
+        tb.__agTurnCid = tbCid;
+        tb.__agTurnPayload = payload;
+        tb.__agTurnMaxStep = meta.maxStep;
+        tb.__agTurnMaxMeta = meta.maxMeta;
+        tb.__agTurnStepsRef = meta.stepsRef;
         if (activeTurnBadgeEl === badge) {
           const tt = document.getElementById('ag-turn-metrics-tooltip');
           if (tt && tt.getAttribute('data-visible') === '1' && tt.getAttribute('data-ag-turn-tt-raw') !== tooltipHtml) {
@@ -1471,9 +1625,22 @@
           if (!nodes || nodes.length === 0) return;
           for (let j = 0; j < nodes.length; j++) {
             const n = nodes[j];
-            if (n.nodeType !== 1) continue;
+            if (!n || n.nodeType !== 1) continue;
+            if (
+              (n.id && n.id.startsWith('ag-')) ||
+              (n.classList &&
+                (n.classList.contains('ag-turn-metrics') ||
+                  n.classList.contains('ag-live-metrics-pill') ||
+                  n.classList.contains('ag-prompt-ghost-overlay')))
+            ) {
+              continue;
+            }
             const tid = n.getAttribute ? n.getAttribute('data-testid') || '' : '';
             const dropScope = n.getAttribute ? n.getAttribute('data-media-drop-scope') || '' : '';
+            const hasChildren =
+              typeof n.childElementCount === 'number'
+                ? n.childElementCount > 0
+                : Boolean(n.children && n.children.length > 0);
             if (
               n.id === SELECTORS.inputBoxId ||
               tid === 'conversation-view' ||
@@ -1483,7 +1650,8 @@
               tid === 'subagent-tab-composer' ||
               tid === 'subagent-tab-conversation' ||
               dropScope === 'subpane' ||
-              (n.querySelector &&
+              (hasChildren &&
+                n.querySelector &&
                 n.querySelector(
                   '[data-testid="conversation-view"], [data-testid="side-question-tab-content"], [data-testid="subagent-tab-composer"], [data-testid="subagent-tab-conversation"], [id="' + SELECTORS.inputBoxId + '"]'
                 ))
@@ -1492,8 +1660,9 @@
               return;
             }
             if (
-              tid === 'cascade-system-message-toolbar' ||
-              (n.querySelector && n.querySelector('[data-testid="cascade-system-message-toolbar"]'))
+              !hitToolbar &&
+              (tid === 'cascade-system-message-toolbar' ||
+                (hasChildren && n.querySelector && n.querySelector('[data-testid="cascade-system-message-toolbar"]')))
             ) {
               hitToolbar = true;
             }
@@ -1524,7 +1693,8 @@
     window.__ag_last_daemon_hb = Date.now();
     if (!payload || typeof payload !== 'object') return;
     const payloadCid = String(payload.cid || payload.cascadeId || '').trim();
-    const watched = getWatchedCascadeIds();
+    const panes = discoverConversationPanes();
+    const watched = getWatchedCascadeIds(panes);
     if (!payloadCid || !watched.includes(payloadCid)) return;
 
     storeMetricsPayload(payloadCid, payload);
@@ -1534,18 +1704,17 @@
     }
     if (!MODULES.metrics) return;
 
-    const panes = discoverConversationPanes();
     pruneStalePills(panes);
     for (let i = 0; i < panes.length; i++) {
       const pane = panes[i];
       if (pane.cid !== payloadCid) continue;
-      const pill = ensureMetricsPillForPane(pane, false, false);
+      const pill = ensureMetricsPillForPane(pane, false, false, true);
       if (pill && payload.inlineHtml) {
         const textEl = pill.querySelector('.ag-live-metrics-text');
         if (textEl && textEl.getAttribute('data-ag-raw-html') !== payload.inlineHtml) {
           textEl.setAttribute('data-ag-raw-html', payload.inlineHtml);
           textEl.innerHTML = payload.inlineHtml;
-          ensureMetricsPillForPane(pane, false, false);
+          ensureMetricsPillForPane(pane, false, false, false);
         }
       }
       if (payload.tooltipHtml && (window.__ag_tt_owner_pane || 'main') === pane.key) {
@@ -1565,7 +1734,7 @@
 
     ensureTurnMetricsObserver();
     renderTurnMetrics();
-    applyPendingWaitVisuals();
+    applyPendingWaitVisuals(panes);
   };
   window.__ag_render_metrics = renderMetricsHandler;
 
@@ -1575,7 +1744,7 @@
     const panes = discoverConversationPanes();
     pruneStalePills(panes);
 
-    const watchedIds = getWatchedCascadeIds();
+    const watchedIds = getWatchedCascadeIds(panes);
     const watchedSig = watchedIds.join(',');
     window.__ag_watched_cascade_id = mainCid || '';
     if (window.__ag_last_watched_sig !== watchedSig) {
@@ -1588,7 +1757,8 @@
     for (let i = 0; i < panes.length; i++) {
       const pane = panes[i];
       const ps = getOrCreatePaneState(pane.key);
-      if (ps.cid !== pane.cid) {
+      const cidChanged = ps.cid !== pane.cid;
+      if (cidChanged) {
         ps.cid = pane.cid;
         ps.unconnStartMs = 0;
         ps.waitStartMs = 0;
@@ -1625,20 +1795,21 @@
             textEl.setAttribute('data-ag-raw-html', cachedM.inlineHtml);
             textEl.innerHTML = cachedM.inlineHtml;
           } else {
-            textEl.removeAttribute('data-ag-raw-html');
-            textEl.innerHTML =
+            const loadingHtml =
               '<span class="ag-ctx-pending-dot ag-dot-idle"></span><span>' +
               (pane.cid ? '读取中...' : '就绪') +
               '</span>';
+            textEl.setAttribute('data-ag-raw-html', loadingHtml);
+            textEl.innerHTML = loadingHtml;
           }
         }
       }
-      ensureMetricsPillForPane(pane, false, false);
+      ensureMetricsPillForPane(pane, false, false, !cidChanged);
     }
 
     ensureTurnMetricsObserver();
     renderTurnMetrics();
-    applyPendingWaitVisuals();
+    applyPendingWaitVisuals(panes);
   }
 
   window.__ag_on_route_change = checkRouteAndMountMetrics;
@@ -1753,17 +1924,19 @@
   window.__ag_tt_owner_pane = 'main';
   window.__ag_last_watched_sig = '';
 
-  window.addEventListener('popstate', _onPopState);
-  document.addEventListener('visibilitychange', _onVisibility);
-  window.addEventListener('online', _onNetworkChange);
-  window.addEventListener('offline', _onNetworkChange);
-  window.addEventListener('keydown', _onEscapeKey, true);
-  document.addEventListener('click', _onDocClick, true);
-  document.addEventListener('mouseover', _onTurnMouseOver, true);
-  document.addEventListener('mouseout', _onTurnMouseOut, true);
-  window.addEventListener('scroll', _onTurnScroll, true);
-
+  let metricsListenersBound = false;
   if (MODULES.metrics) {
+    metricsListenersBound = true;
+    window.addEventListener('popstate', _onPopState);
+    document.addEventListener('visibilitychange', _onVisibility);
+    window.addEventListener('online', _onNetworkChange);
+    window.addEventListener('offline', _onNetworkChange);
+    window.addEventListener('keydown', _onEscapeKey, true);
+    document.addEventListener('click', _onDocClick, true);
+    document.addEventListener('mouseover', _onTurnMouseOver, true);
+    document.addEventListener('mouseout', _onTurnMouseOut, true);
+    window.addEventListener('scroll', _onTurnScroll, true);
+
     if (!window.__ag_visible_since) window.__ag_visible_since = Date.now();
     window.__ag_metrics_route_watcher = setInterval(() => {
       if (!disposed && !document.hidden) checkRouteAndMountMetrics();
@@ -1813,15 +1986,18 @@
       }
       window.__ag_turn_sync_raf = null;
     }
-    window.removeEventListener('popstate', _onPopState);
-    document.removeEventListener('visibilitychange', _onVisibility);
-    window.removeEventListener('online', _onNetworkChange);
-    window.removeEventListener('offline', _onNetworkChange);
-    window.removeEventListener('keydown', _onEscapeKey, true);
-    document.removeEventListener('click', _onDocClick, true);
-    document.removeEventListener('mouseover', _onTurnMouseOver, true);
-    document.removeEventListener('mouseout', _onTurnMouseOut, true);
-    window.removeEventListener('scroll', _onTurnScroll, true);
+    if (metricsListenersBound) {
+      metricsListenersBound = false;
+      window.removeEventListener('popstate', _onPopState);
+      document.removeEventListener('visibilitychange', _onVisibility);
+      window.removeEventListener('online', _onNetworkChange);
+      window.removeEventListener('offline', _onNetworkChange);
+      window.removeEventListener('keydown', _onEscapeKey, true);
+      document.removeEventListener('click', _onDocClick, true);
+      document.removeEventListener('mouseover', _onTurnMouseOver, true);
+      document.removeEventListener('mouseout', _onTurnMouseOut, true);
+      window.removeEventListener('scroll', _onTurnScroll, true);
+    }
     clearTurnTooltipTimers();
     activeTurnBadgeEl = null;
     window.__ag_tt_pinned = false;

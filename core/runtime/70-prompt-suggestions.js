@@ -59,6 +59,10 @@
     (function initPromptSuggestions() {
       const OVERLAY_CLASS = 'ag-prompt-ghost-overlay';
       const HAS_SUGGESTION_ATTR = 'data-ag-has-suggestion';
+      const IGNORED_PLUGIN_ROOT_SELECTOR =
+        '.' +
+        OVERLAY_CLASS +
+        ', #ag-live-metrics-pill, .ag-live-metrics-pill, #ag-live-metrics-tooltip, #ag-turn-metrics-tooltip, .ag-turn-metrics, #ag-quota, .ag-quota, #ag-quota-popover, #ag-activity-toggle-btn, #ag-activity-view, #ag-activity-options-menu, #ag-activity-tooltip, #ag-analytics-nav-btn, #ag-analytics-pane, #ag-settings-nav-wrap, #ag-settings-pane, #ag-settings-model-menu, #ag-settings-effort-menu, #ag-settings-font-menu';
       const CANCEL_BTN_SELECTOR =
         '[data-testid="input-cancel-button"], [data-tooltip-id="input-send-button-cancel-tooltip"], [aria-label^="Cancel ("], [aria-label^="取消生成"]';
       const SIDE_CONTAINER_SELECTOR = '[data-testid="side-question-tab-content"]';
@@ -111,6 +115,8 @@
       let scanUrgentDueAt = 0;
       let lastWarmupPingAt = 0;
       let fastReconcileRafId = null;
+      let fastReconcileAll = false;
+      const fastReconcileTargets = new Set();
       const paneStates = new Map();
       const backgroundGenerating = new Map();
       const suggestionCache = persisted.suggestions;
@@ -324,6 +330,7 @@
       function createPaneState(scopeKey) {
         return {
           scopeKey: scopeKey || '',
+          lastContainer: null,
           currentSuggestion: '',
           currentFingerprint: '',
           inflightFingerprint: '',
@@ -346,6 +353,7 @@
           state = createPaneState(pane.scopeKey);
           paneStates.set(pane.editor, state);
         }
+        state.lastContainer = pane.container || null;
         return state;
       }
 
@@ -494,7 +502,8 @@
 
       function getNodeText(el) {
         if (!el) return '';
-        const raw = el.innerText !== undefined && el.innerText !== null ? el.innerText : el.textContent || '';
+        const inner = el.innerText;
+        const raw = inner !== undefined && inner !== null ? inner : el.textContent || '';
         return String(raw).trim();
       }
 
@@ -941,8 +950,8 @@
 
       function isEditorEmpty(editor) {
         if (!editor) return false;
-        const raw =
-          editor.innerText !== undefined && editor.innerText !== null ? editor.innerText : editor.textContent || '';
+        const tc = editor.textContent;
+        const raw = tc !== undefined && tc !== null ? tc : editor.innerText || '';
         const text = String(raw)
           .replace(/[\u200B-\u200D\uFEFF\n\r]/g, '')
           .trim();
@@ -1372,8 +1381,10 @@
           }
 
           if (!activeText) {
-            if (overlay) overlay.hidden = true;
-            host.removeAttribute(HAS_SUGGESTION_ATTR);
+            if (overlay && !overlay.hidden) overlay.hidden = true;
+            if (!host.hasAttribute || host.hasAttribute(HAS_SUGGESTION_ATTR)) {
+              host.removeAttribute(HAS_SUGGESTION_ATTR);
+            }
             continue;
           }
 
@@ -1410,11 +1421,24 @@
             if (typeof getComputedStyle === 'function') {
               const cs = getComputedStyle(editor);
               if (cs) {
-                overlay.style.paddingTop = cs.paddingTop;
-                overlay.style.paddingLeft = cs.paddingLeft;
-                overlay.style.paddingRight = cs.paddingRight;
-                overlay.style.fontSize = cs.fontSize;
-                overlay.style.lineHeight = cs.lineHeight;
+                const styleSig =
+                  (cs.paddingTop || '') +
+                  '|' +
+                  (cs.paddingLeft || '') +
+                  '|' +
+                  (cs.paddingRight || '') +
+                  '|' +
+                  (cs.fontSize || '') +
+                  '|' +
+                  (cs.lineHeight || '');
+                if (overlay.__agStyleSig !== styleSig) {
+                  overlay.__agStyleSig = styleSig;
+                  overlay.style.paddingTop = cs.paddingTop;
+                  overlay.style.paddingLeft = cs.paddingLeft;
+                  overlay.style.paddingRight = cs.paddingRight;
+                  overlay.style.fontSize = cs.fontSize;
+                  overlay.style.lineHeight = cs.lineHeight;
+                }
               }
             }
           } catch {}
@@ -1424,15 +1448,19 @@
             textEl.textContent = activeText;
           }
 
-          overlay.hidden = false;
-          host.setAttribute(HAS_SUGGESTION_ATTR, 'true');
+          if (overlay.hidden) overlay.hidden = false;
+          if (!host.getAttribute || host.getAttribute(HAS_SUGGESTION_ATTR) !== 'true') {
+            host.setAttribute(HAS_SUGGESTION_ATTR, 'true');
+          }
           activeOverlays.add(overlay);
         }
 
         for (const ov of Array.from(createdOverlays)) {
           if (!activeOverlays.has(ov)) {
-            ov.hidden = true;
-            if (ov.parentElement) ov.parentElement.removeAttribute(HAS_SUGGESTION_ATTR);
+            if (!ov.hidden) ov.hidden = true;
+            if (ov.parentElement && (!ov.parentElement.hasAttribute || ov.parentElement.hasAttribute(HAS_SUGGESTION_ATTR))) {
+              ov.parentElement.removeAttribute(HAS_SUGGESTION_ATTR);
+            }
             if (!ov.isConnected) createdOverlays.delete(ov);
           }
         }
@@ -1487,7 +1515,37 @@
         return started;
       }
 
+      function doesTargetAffectContainer(targetEl, container) {
+        if (!targetEl || !container || container === document) return true;
+        if (container.isConnected === false) return true;
+        if (targetEl === container) return true;
+        if (typeof container.contains === 'function' && container.contains(targetEl)) return true;
+        if (typeof targetEl.contains === 'function' && targetEl.contains(container)) return true;
+        return false;
+      }
+
+      function doesMutationAffectFastReconcilePanes(info) {
+        if (!info || !info.hasNonEditor) return false;
+        if (info.hasGlobalNonEditor) return true;
+        const targets = info.nonEditorTargets;
+        if (!targets || targets.length === 0) return true;
+        for (const ov of createdOverlays) {
+          if (ov && !ov.hidden && ov.isConnected === false) return true;
+        }
+        for (const state of paneStates.values()) {
+          if (!paneNeedsFastReconcile(state)) continue;
+          const container = state.lastContainer;
+          if (!container || container === document || container.isConnected === false) return true;
+          for (let i = 0; i < targets.length; i++) {
+            if (doesTargetAffectContainer(targets[i], container)) return true;
+          }
+        }
+        return false;
+      }
+
       function cancelScheduledFastReconcile() {
+        fastReconcileAll = false;
+        fastReconcileTargets.clear();
         if (fastReconcileRafId === null) return;
         const rafId = fastReconcileRafId;
         fastReconcileRafId = null;
@@ -1497,10 +1555,24 @@
         } catch {}
       }
 
-      function scheduleFastReconcile() {
-        if (disposed || fastReconcileRafId !== null) return;
+      function scheduleFastReconcile(info = null) {
+        if (disposed) return;
+        if (!info || info.hasGlobalNonEditor || !info.nonEditorTargets || info.nonEditorTargets.length === 0) {
+          fastReconcileAll = true;
+          fastReconcileTargets.clear();
+        } else if (!fastReconcileAll) {
+          for (let i = 0; i < info.nonEditorTargets.length; i++) {
+            fastReconcileTargets.add(info.nonEditorTargets[i]);
+            if (fastReconcileTargets.size > 16) {
+              fastReconcileAll = true;
+              fastReconcileTargets.clear();
+              break;
+            }
+          }
+        }
+        if (fastReconcileRafId !== null) return;
         if (typeof requestAnimationFrame !== 'function') {
-          reconcileAllPanesFast();
+          reconcileAllPanesFast(fastReconcileAll ? null : Array.from(fastReconcileTargets));
           return;
         }
         let rafId = null;
@@ -1511,7 +1583,8 @@
           if (fastReconcileRafId === rafId || rafId === null) {
             fastReconcileRafId = null;
           }
-          reconcileAllPanesFast();
+          const targets = fastReconcileAll ? null : Array.from(fastReconcileTargets);
+          reconcileAllPanesFast(targets);
         });
         if (!settled) {
           fastReconcileRafId = rafId;
@@ -1519,18 +1592,30 @@
         }
       }
 
-      function reconcileAllPanesFast() {
+      function reconcileAllPanesFast(scopedTargets = null) {
         cancelScheduledFastReconcile();
         if (disposed) return;
         const panes = discoverPanes();
         prunePaneStates(panes);
+        const hasScopedTargets = Array.isArray(scopedTargets) && scopedTargets.length > 0;
         for (let i = 0; i < panes.length; i++) {
           const pane = panes[i];
           const state = paneStates.get(pane.editor);
+          if (state) state.lastContainer = pane.container || null;
           if (!paneNeedsFastReconcile(state)) continue;
           if (state.scopeKey && pane.scopeKey && state.scopeKey !== pane.scopeKey) {
             resetPaneScopeState(state, pane.scopeKey);
             continue;
+          }
+          if (hasScopedTargets) {
+            let affected = false;
+            for (let j = 0; j < scopedTargets.length; j++) {
+              if (doesTargetAffectContainer(scopedTargets[j], pane.container)) {
+                affected = true;
+                break;
+              }
+            }
+            if (!affected) continue;
           }
           evaluatePane(pane);
           reconcilePaneState(pane, state);
@@ -1678,6 +1763,25 @@
           return;
         }
 
+        const isAcceptKey =
+          (e.key === 'Tab' || e.key === 'ArrowRight') &&
+          !e.shiftKey &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.altKey;
+        const isDismissKey = e.key === 'Escape';
+        if (!isAcceptKey && !isDismissKey) return;
+
+        const existingState = paneStates.get(editor);
+        if (
+          !existingState ||
+          !existingState.currentSuggestion ||
+          !existingState.currentFingerprint ||
+          dismissedFingerprints.has(existingState.currentFingerprint)
+        ) {
+          return;
+        }
+
         const panes = discoverPanes();
         prunePaneStates(panes);
         const pane = panes.find((p) => p.editor === editor);
@@ -1704,13 +1808,7 @@
           return;
         }
 
-        if (
-          (e.key === 'Tab' || e.key === 'ArrowRight') &&
-          !e.shiftKey &&
-          !e.ctrlKey &&
-          !e.metaKey &&
-          !e.altKey
-        ) {
+        if (isAcceptKey) {
           if (hasOpenPopupMenu()) return;
           e.preventDefault();
           e.stopPropagation();
@@ -1718,7 +1816,7 @@
           return;
         }
 
-        if (e.key === 'Escape') {
+        if (isDismissKey) {
           markDismissed(
             state.currentFingerprint,
             pane.scopeKey,
@@ -1797,7 +1895,11 @@
         if (node.classList && node.classList.contains(OVERLAY_CLASS)) return false;
         try {
           if (node.matches && node.matches(CANCEL_BTN_SELECTOR)) return true;
-          if (node.querySelector && node.querySelector(CANCEL_BTN_SELECTOR)) return true;
+          const hasElementChildren =
+            typeof node.childElementCount === 'number'
+              ? node.childElementCount > 0
+              : Boolean(node.children && node.children.length > 0);
+          if (hasElementChildren && node.querySelector && node.querySelector(CANCEL_BTN_SELECTOR)) return true;
         } catch {}
         return false;
       }
@@ -1805,7 +1907,8 @@
       function isOwnOverlayRecord(r) {
         if (!r) return true;
         const target = r.target;
-        if (target && target.closest && target.closest('.' + OVERLAY_CLASS)) return true;
+        const targetEl = target && target.nodeType === 1 ? target : target && target.parentElement;
+        if (targetEl && targetEl.closest && targetEl.closest(IGNORED_PLUGIN_ROOT_SELECTOR)) return true;
         if (r.type === 'attributes') return false;
         const nodes = [];
         if (r.addedNodes) {
@@ -1816,7 +1919,11 @@
         }
         if (nodes.length === 0) return false;
         return nodes.every(
-          (n) => n && n.nodeType === 1 && n.classList && n.classList.contains(OVERLAY_CLASS)
+          (n) =>
+            n &&
+            n.nodeType === 1 &&
+            ((n.classList && n.classList.contains(OVERLAY_CLASS)) ||
+              (n.matches && n.matches(IGNORED_PLUGIN_ROOT_SELECTOR)))
         );
       }
 
@@ -1824,8 +1931,24 @@
         const result = {
           hasRelevant: false,
           hasNonEditor: false,
+          hasGlobalNonEditor: false,
+          nonEditorTargets: [],
           cancelAdded: false,
           cancelRemoved: false
+        };
+        const recordNonEditorTarget = (el) => {
+          result.hasNonEditor = true;
+          if (!el || el === document.body || el === document.documentElement) {
+            result.hasGlobalNonEditor = true;
+            return;
+          }
+          if (!result.hasGlobalNonEditor && !result.nonEditorTargets.includes(el)) {
+            if (result.nonEditorTargets.length >= 16) {
+              result.hasGlobalNonEditor = true;
+            } else {
+              result.nonEditorTargets.push(el);
+            }
+          }
         };
         if (!Array.isArray(records) || records.length === 0) return result;
         for (let i = 0; i < records.length; i++) {
@@ -1833,9 +1956,9 @@
           if (isOwnOverlayRecord(r)) continue;
           if (r.type === 'attributes') {
             const attr = r.attributeName || '';
+            const targetEl = r.target && r.target.nodeType === 1 ? r.target : null;
             if (CANCEL_OBSERVED_ATTRS.has(attr)) {
               const wasCancel = isCancelAttrValue(attr, r.oldValue);
-              const targetEl = r.target && r.target.nodeType === 1 ? r.target : null;
               const curVal = targetEl && targetEl.getAttribute ? targetEl.getAttribute(attr) : '';
               const isCancelAttrNow = isCancelAttrValue(attr, curVal);
               const matchesCancelEl = Boolean(
@@ -1846,16 +1969,16 @@
               if (!wasCancel && matchesVisibleCancel) {
                 result.cancelAdded = true;
                 result.hasRelevant = true;
-                result.hasNonEditor = true;
+                recordNonEditorTarget(targetEl);
               } else if (wasCancel && !matchesVisibleCancel) {
                 result.cancelRemoved = true;
                 result.hasRelevant = true;
-                result.hasNonEditor = true;
+                recordNonEditorTarget(targetEl);
               }
               continue;
             }
             result.hasRelevant = true;
-            result.hasNonEditor = true;
+            recordNonEditorTarget(targetEl);
             if (attr === 'hidden' && nodeMatchesOrContainsCancelBtn(r.target)) {
               if (isElementHidden(r.target)) result.cancelRemoved = true;
               else result.cancelAdded = true;
@@ -1867,22 +1990,22 @@
           const target = r.target;
           const targetEl = target && target.nodeType === 1 ? target : target && target.parentElement;
           if (!targetEl || !targetEl.closest || !targetEl.closest('[data-lexical-editor="true"]')) {
-            result.hasNonEditor = true;
+            recordNonEditorTarget(targetEl);
           }
-          if (r.addedNodes) {
+          if (!result.cancelAdded && r.addedNodes) {
             for (let j = 0; j < r.addedNodes.length; j++) {
               if (nodeMatchesOrContainsCancelBtn(r.addedNodes[j])) {
                 result.cancelAdded = true;
-                result.hasNonEditor = true;
+                recordNonEditorTarget(targetEl);
                 break;
               }
             }
           }
-          if (r.removedNodes) {
+          if (!result.cancelRemoved && r.removedNodes) {
             for (let j = 0; j < r.removedNodes.length; j++) {
               if (nodeMatchesOrContainsCancelBtn(r.removedNodes[j])) {
                 result.cancelRemoved = true;
-                result.hasNonEditor = true;
+                recordNonEditorTarget(targetEl);
                 break;
               }
             }
@@ -1904,8 +2027,8 @@
                 }
                 return;
               }
-              if (info.hasNonEditor && needsFastReconcile()) {
-                scheduleFastReconcile();
+              if (info.hasNonEditor && needsFastReconcile() && doesMutationAffectFastReconcilePanes(info)) {
+                scheduleFastReconcile(info);
               }
               scheduleTick(info.cancelRemoved ? CANCEL_SETTLE_DELAY_MS : 280);
             })

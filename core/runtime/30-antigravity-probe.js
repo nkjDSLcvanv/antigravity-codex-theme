@@ -140,7 +140,7 @@
 
       const loadingText = selectBestLoadingText(
         Array.from(queryRoot.querySelectorAll('[data-testid="agent-loading"]')).map(
-          (el) => el.innerText || el.textContent || ''
+          (el) => el.textContent || el.innerText || ''
         )
       );
       const stopScope = box || document.getElementById(SELECTORS.inputBoxId);
@@ -232,7 +232,8 @@
       const nodes = root.querySelectorAll('[data-markdown-root], .prose');
       if (!nodes.length) return 0;
       const lastNode = nodes[nodes.length - 1];
-      const txtLen = lastNode && lastNode.textContent ? lastNode.textContent.length : 0;
+      const txt = lastNode ? lastNode.textContent : '';
+      const txtLen = txt ? txt.length : 0;
       return nodes.length * 100000 + txtLen;
     } catch {
       return 0;

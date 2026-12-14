@@ -5,9 +5,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { sanitizeConfigPatch } from '../core/daemon/paths.mjs';
-import { SAMPLE_QUOTA_RESPONSE, loadQuotaHelpers, createQuotaUiHarness } from './helpers/quota-vm-harness.mjs';
+import { FakeElement, SAMPLE_QUOTA_RESPONSE, loadQuotaHelpers, createQuotaUiHarness } from './helpers/quota-vm-harness.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -806,3 +807,315 @@ for (const tc of [
     h.cleanup();
   });
 }
+
+test('Quota perf: findCloudCodeService avoids querySelectorAll("body *") via semantic anchors and bounded BFS fallback', async () => {
+  const runtimeDir = path.join(ROOT_DIR, 'core', 'runtime');
+  const code = ['00-head.js', '30-antigravity-probe.js', '55-quota-ui.js', '90-tail.js']
+    .map((p) => fs.readFileSync(path.join(runtimeDir, p), 'utf8'))
+    .join('\n');
+
+  for (const mode of ['anchor', 'root-spa', 'bfs-fallback']) {
+    const body = new FakeElement('BODY');
+    body._isRoot = true;
+    const head = new FakeElement('HEAD');
+    head._isRoot = true;
+
+    let retrieveCalls = 0;
+    const fakeService = {
+      retrieveUserQuotaSummary: async () => {
+        retrieveCalls++;
+        return SAMPLE_QUOTA_RESPONSE;
+      }
+    };
+
+    if (mode === 'anchor') {
+      const footer = new FakeElement('DIV', { className: 'flex flex-col' });
+      const btn = new FakeElement('BUTTON', { 'data-testid': 'settings-button', textContent: 'Settings' });
+      footer.appendChild(btn);
+      footer.__reactFiber$test = {
+        memoizedProps: { value: { core: { cloudCodeService: fakeService } } },
+        return: null
+      };
+      body.appendChild(footer);
+    } else if (mode === 'root-spa') {
+      // React SPA: #root itself has no __reactFiber$; fiber lives on descendants under #root with no button anchors
+      const rootEl = new FakeElement('DIV', { id: 'root' });
+      const appShell = new FakeElement('DIV', { className: 'app-shell' });
+      const leaf = new FakeElement('DIV');
+      leaf.__reactFiber$test = {
+        memoizedProps: { value: { core: { cloudCodeService: fakeService } } },
+        return: null
+      };
+      appShell.appendChild(leaf);
+      rootEl.appendChild(appShell);
+      body.appendChild(rootEl);
+    } else {
+      // No semantic anchors present; fiber sits nested inside generic containers
+      const shell = new FakeElement('DIV');
+      const inner = new FakeElement('DIV');
+      inner.__reactFiber$test = {
+        memoizedProps: { value: { core: { cloudCodeService: fakeService } } },
+        return: null
+      };
+      shell.appendChild(inner);
+      body.appendChild(shell);
+    }
+
+    let bodyStarQsaCalls = 0;
+    const fakeDoc = {
+      head,
+      body,
+      hidden: false,
+      documentElement: new FakeElement('HTML'),
+      getElementById: (id) => head.querySelector('#' + id) || body.querySelector('#' + id),
+      createElement: (tag) => new FakeElement(tag),
+      getElementsByTagName: (t) => (t === 'head' ? [head] : []),
+      querySelector: (sel) => body.querySelector(sel),
+      querySelectorAll: (sel) => {
+        if (String(sel).trim() === 'body *') bodyStarQsaCalls++;
+        return body.querySelectorAll(sel);
+      },
+      addEventListener() {},
+      removeEventListener() {}
+    };
+
+    const sandbox = {
+      __AG_BOOT_PAYLOAD__: {
+        version: '1.5.12-test',
+        platform: 'win32',
+        enabled: true,
+        modules: { theme: false, i18n: true, metrics: true, quota: true, quotaSidebar: true },
+        selectors: {},
+        userConfig: {}
+      },
+      location: { pathname: '/', href: 'http://127.0.0.1/', search: '' },
+      navigator: { platform: 'Win32', onLine: true },
+      history: { pushState() {}, replaceState() {} },
+      document: fakeDoc,
+      addEventListener() {},
+      removeEventListener() {},
+      setInterval: () => 1,
+      clearInterval() {},
+      setTimeout: (fn) => {
+        fn();
+        return 1;
+      },
+      clearTimeout() {},
+      requestAnimationFrame: () => 1,
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      console
+    };
+    sandbox.window = sandbox;
+    sandbox.top = sandbox;
+
+    vm.createContext(sandbox);
+    vm.runInContext(`const __AG_BOOT_PAYLOAD__ = globalThis.__AG_BOOT_PAYLOAD__;\n${code}`, sandbox);
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(bodyStarQsaCalls, 0, `${mode} mode must never call document.querySelectorAll('body *')`);
+    assert.ok(retrieveCalls >= 1, `${mode} mode must still locate cloudCodeService and fetch quota`);
+    for (const fn of sandbox.__ag_cleanup_fns || []) fn();
+  }
+});
+
+test('Quota perf: unchanged ticks skip innerHTML writes and MutationObserver ignores unrelated chat stream mutations', async () => {
+  const runtimeDir = path.join(ROOT_DIR, 'core', 'runtime');
+  const code = ['00-head.js', '30-antigravity-probe.js', '55-quota-ui.js', '90-tail.js']
+    .map((p) => fs.readFileSync(path.join(runtimeDir, p), 'utf8'))
+    .join('\n');
+
+  let nowMs = 1_795_620_000_000; // Well before SAMPLE_QUOTA_RESPONSE reset times
+  const DateImpl = class extends Date {
+    constructor(...args) {
+      super(...(args.length === 0 ? [nowMs] : args));
+    }
+    static now() {
+      return nowMs;
+    }
+  };
+
+  const body = new FakeElement('BODY');
+  body._isRoot = true;
+  const head = new FakeElement('HEAD');
+  head._isRoot = true;
+
+  const sidebarRoot = new FakeElement('DIV', { className: 'flex flex-col' });
+  const footer = new FakeElement('DIV', { className: 'flex flex-col' });
+  const settingsRow = new FakeElement('DIV', { className: 'flex items-center' });
+  const settingsBtn = new FakeElement('BUTTON', { 'data-testid': 'settings-button', textContent: 'Settings' });
+  settingsRow.appendChild(settingsBtn);
+  footer.appendChild(settingsRow);
+  sidebarRoot.appendChild(footer);
+  body.appendChild(sidebarRoot);
+
+  const modelTrigger = new FakeElement('BUTTON', {
+    'data-testid': 'model-selector-trigger',
+    'aria-label': 'Model: Claude Opus 5.5',
+    textContent: 'Claude Opus 5.5'
+  });
+  body.appendChild(modelTrigger);
+
+  const metricsTt = new FakeElement('DIV', { id: 'ag-live-metrics-tooltip' });
+  body.appendChild(metricsTt);
+
+  const chatPane = new FakeElement('DIV', { 'data-testid': 'conversation-view' });
+  const chatPara = new FakeElement('P');
+  chatPane.appendChild(chatPara);
+  body.appendChild(chatPane);
+
+  const fakeService = {
+    retrieveUserQuotaSummary: async () => SAMPLE_QUOTA_RESPONSE
+  };
+  footer.__reactFiber$test = {
+    memoizedProps: { value: { core: { cloudCodeService: fakeService } } },
+    return: null
+  };
+
+  let gcsCalls = 0;
+  const intervals = [];
+  let observerCb = null;
+
+  const fakeDoc = {
+    head,
+    body,
+    hidden: false,
+    documentElement: new FakeElement('HTML'),
+    getElementById: (id) => head.querySelector('#' + id) || body.querySelector('#' + id),
+    createElement: (tag) => new FakeElement(tag),
+    getElementsByTagName: (t) => (t === 'head' ? [head] : []),
+    querySelector: (sel) => body.querySelector(sel),
+    querySelectorAll: (sel) => body.querySelectorAll(sel),
+    addEventListener() {},
+    removeEventListener() {}
+  };
+
+  const sandbox = {
+    Date: DateImpl,
+    __AG_BOOT_PAYLOAD__: {
+      version: '1.5.12-test',
+      platform: 'win32',
+      enabled: true,
+      modules: { theme: false, i18n: true, metrics: true, quota: true, quotaSidebar: true },
+      selectors: {},
+      userConfig: { quotaStyle: 'segments', quotaOtherStyle: 'lines' }
+    },
+    location: { pathname: '/', href: 'http://127.0.0.1/', search: '' },
+    navigator: { platform: 'Win32', onLine: true },
+    history: { pushState() {}, replaceState() {} },
+    document: fakeDoc,
+    getComputedStyle: (el) => {
+      gcsCalls++;
+      if (el === settingsRow) return { display: 'flex', flexDirection: 'row' };
+      return { display: 'flex', flexDirection: 'column' };
+    },
+    addEventListener() {},
+    removeEventListener() {},
+    setInterval(fn, ms) {
+      intervals.push({ fn, ms });
+      return intervals.length;
+    },
+    clearInterval() {},
+    setTimeout: (fn) => {
+      fn();
+      return 1;
+    },
+    clearTimeout() {},
+    requestAnimationFrame: () => 1,
+    MutationObserver: class {
+      constructor(cb) {
+        observerCb = cb;
+      }
+      observe() {}
+      disconnect() {}
+    },
+    console
+  };
+  sandbox.window = sandbox;
+  sandbox.top = sandbox;
+
+  vm.createContext(sandbox);
+  vm.runInContext(`const __AG_BOOT_PAYLOAD__ = globalThis.__AG_BOOT_PAYLOAD__;\n${code}`, sandbox);
+  await new Promise((r) => setImmediate(r));
+
+  const quotaEl = fakeDoc.getElementById('ag-quota');
+  const footEl = metricsTt.querySelector('.ag-quota-tt');
+  assert.ok(quotaEl && quotaEl.innerHTML.length > 0, '#ag-quota must be rendered');
+  assert.ok(footEl && footEl.innerHTML.length > 0, 'telemetry tooltip footer must be rendered');
+
+  // Track innerHTML writes on #ag-quota and .ag-quota-tt
+  let mainHtmlWrites = 0;
+  let mainHtmlBacking = quotaEl.innerHTML;
+  Object.defineProperty(quotaEl, 'innerHTML', {
+    get() {
+      return mainHtmlBacking;
+    },
+    set(v) {
+      mainHtmlWrites++;
+      mainHtmlBacking = String(v);
+    }
+  });
+  let footHtmlWrites = 0;
+  let footHtmlBacking = footEl.innerHTML;
+  Object.defineProperty(footEl, 'innerHTML', {
+    get() {
+      return footHtmlBacking;
+    },
+    set(v) {
+      footHtmlWrites++;
+      footHtmlBacking = String(v);
+    }
+  });
+
+  // 1) 30s tick within the same countdown minute writes zero innerHTML to #ag-quota and .ag-quota-tt
+  const tickInterval = intervals.find((x) => x.ms === 30000);
+  assert.ok(tickInterval, '30s tick interval must be registered');
+  nowMs += 10_000;
+  tickInterval.fn();
+  assert.equal(mainHtmlWrites, 0, 'same-minute tick must not rewrite #ag-quota innerHTML');
+  assert.equal(footHtmlWrites, 0, 'same-minute tick must not rewrite .ag-quota-tt innerHTML');
+
+  // Advancing across a countdown minute boundary DOES update both
+  nowMs += 65_000;
+  tickInterval.fn();
+  assert.equal(mainHtmlWrites, 1, 'minute boundary tick must update #ag-quota innerHTML once');
+  assert.equal(footHtmlWrites, 1, 'minute boundary tick must update .ag-quota-tt innerHTML once');
+
+  // 2) Unrelated chat streaming mutations and self-mutations inside #ag-quota trigger zero getComputedStyle / tooltip rebuilds
+  gcsCalls = 0;
+  mainHtmlWrites = 0;
+  footHtmlWrites = 0;
+  for (let i = 0; i < 20; i++) {
+    const tokenSpan = new FakeElement('SPAN', { textContent: `tok-${i}` });
+    chatPara.appendChild(tokenSpan);
+    observerCb([{ type: 'childList', target: chatPara, addedNodes: [tokenSpan], removedNodes: [] }]);
+  }
+  observerCb([{ type: 'childList', target: quotaEl, addedNodes: [], removedNodes: [] }]);
+  assert.equal(gcsCalls, 0, 'chat streaming and self mutations must not trigger resolveQuotaMountTarget/getComputedStyle');
+  assert.equal(mainHtmlWrites, 0, 'chat streaming mutations must not rewrite #ag-quota');
+  assert.equal(footHtmlWrites, 0, 'chat streaming mutations must not rewrite hidden tooltip footer');
+
+  // 3) Hidden tooltip crossing a minute boundary refreshes immediately when reopened via __ag_quota_decorate_tt
+  footHtmlWrites = 0;
+  const htmlBeforeMinute = footEl.innerHTML;
+  nowMs += 65_000;
+  // Unrelated chat mutation while tooltip is hidden still does NOT touch hidden footer
+  const lateSpan = new FakeElement('SPAN', { textContent: 'late-tok' });
+  chatPara.appendChild(lateSpan);
+  observerCb([{ type: 'childList', target: chatPara, addedNodes: [lateSpan], removedNodes: [] }]);
+  assert.equal(footHtmlWrites, 0, 'hidden tooltip must stay untouched during unrelated mutations even across minute change');
+  // Reopening tooltip invokes __ag_quota_decorate_tt and refreshes countdown immediately
+  metricsTt.setAttribute('data-visible', '1');
+  sandbox.__ag_quota_decorate_tt(metricsTt, null);
+  assert.equal(footHtmlWrites, 1, 'reopening tooltip after minute boundary must refresh .ag-quota-tt immediately');
+  assert.notEqual(footEl.innerHTML, htmlBeforeMinute, 'reopened tooltip footer must display updated countdown');
+
+  // 4) Telemetry tooltip content wipe (removing .ag-quota-tt) IS detected and restored immediately
+  footEl.remove();
+  observerCb([{ type: 'childList', target: metricsTt, addedNodes: [], removedNodes: [footEl] }]);
+  assert.ok(metricsTt.querySelector('.ag-quota-tt'), 'removing .ag-quota-tt from tooltip must be detected and restored');
+
+  for (const fn of sandbox.__ag_cleanup_fns || []) fn();
+});

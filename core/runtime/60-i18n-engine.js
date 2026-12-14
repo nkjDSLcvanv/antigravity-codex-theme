@@ -89,7 +89,7 @@
     }
 
     const CONTAINER_IMMUTABLE_EXCLUDE_SELECTOR =
-      'code, pre, kbd, samp, style, script, noscript, [data-markdown-root], [data-testid="user-message-content"], .agy-user-bubble:not([data-testid="rewind-request-step"] .agy-user-bubble), .monaco-editor, .monaco-diff-editor, .cm-editor, .cm-content, .cm-line, .code-block, .code-line, .line-content, [class*="language-"], [data-testid="code-gutter-diff"], .xterm, #ag-live-metrics-pill, .ag-live-metrics-pill, #ag-live-metrics-tooltip, #ag-turn-metrics-tooltip, .ag-turn-metrics';
+      'code, pre, kbd, samp, style, script, noscript, [data-markdown-root], [data-testid="user-message-content"], .agy-user-bubble:not([data-testid="rewind-request-step"] .agy-user-bubble), .monaco-editor, .monaco-diff-editor, .cm-editor, .cm-content, .cm-line, .code-block, .code-line, .line-content, [class*="language-"], [data-testid="code-gutter-diff"], .xterm, .prose, .markdown, [class*="chat-message"], #ag-live-metrics-pill, .ag-live-metrics-pill, #ag-live-metrics-tooltip, #ag-turn-metrics-tooltip, .ag-turn-metrics, #ag-quota, .ag-quota, #ag-quota-popover, #ag-activity-toggle-btn, #ag-activity-view, #ag-activity-options-menu, #ag-activity-tooltip, .ag-prompt-ghost-overlay, .ag-prompt-ghost-text, .ag-prompt-ghost-kbd, #ag-analytics-nav-btn, #ag-analytics-pane, #ag-settings-nav-wrap, #ag-settings-pane, #ag-settings-model-menu, #ag-settings-effort-menu, #ag-settings-font-menu';
     const TEXT_IMMUTABLE_EXCLUDE_SELECTOR = 'textarea, input, ' + CONTAINER_IMMUTABLE_EXCLUDE_SELECTOR;
 
     const mergedExcludeParts = splitTopLevelSelectors(DEFAULT_EXCLUDE_I18N);
@@ -535,6 +535,78 @@
 
     const BUILTIN_PROJECT_HEADER_LABELS = new Set(['Standalone', 'Archived']);
     const BUILTIN_BREADCRUMB_LABELS = new Set(['Standalone', 'Archived', 'New Conversation', 'New conversation']);
+    const CONTEXTUAL_SUPPRESS_SELECTOR =
+      '[data-testid="project-header"]:not([data-project-icon="archived"]), [data-testid="conversation-group-header"], a[data-testid="breadcrumb-segment"][href*="project="], span[data-testid="breadcrumb-segment"], [data-testid="rewind-request-step"]';
+    const CONTEXTUAL_EXACT_KEYS = new Set([
+      'Plan',
+      'Pin',
+      'Unpin',
+      'Default',
+      'View',
+      'Type',
+      'Actions',
+      'Machine',
+      'Blocked',
+      'when working',
+      'in this project',
+      'in this workspace',
+      'Manage',
+      'Agents',
+      'People',
+      'Finish signing in to',
+      'in your browser.',
+      'in your browser',
+      '% used',
+      'of',
+      'Free',
+      'available',
+      'This will restore your',
+      'back to 100% using your',
+      'soonest-expiring banked reset',
+      'banked reset',
+      'You have',
+      'Add',
+      'to use Gemini models at API pricing for chats on this computer.',
+      'Trust',
+      'Untrust',
+      'Trusted',
+      'Approve',
+      'Action',
+      'App',
+      'Window',
+      'Element',
+      'To',
+      'Site',
+      'Verified',
+      'A personal skill named',
+      'already exists. Replace it with the selected folder?',
+      'Replace',
+      'Queued',
+      'Accurate',
+      'Skip',
+      'Configure',
+      'Global',
+      'Key',
+      'Value',
+      'Scope',
+      'Repo',
+      'Status',
+      'Name',
+      'Tomorrow',
+      'Rewind to before',
+      'Rewind',
+      'Thinking',
+      'Update',
+      'Before',
+      'After',
+      'Admin',
+      'Member',
+      'Accept',
+      'Decline',
+      'Review',
+      'comment',
+      's'
+    ]);
 
     function resolveContextualDictTranslation(trimmed, contextEl, baseVal, isAttr) {
       if (!contextEl || !contextEl.closest) return baseVal;
@@ -542,7 +614,8 @@
         Boolean(isAttr) &&
         typeof contextEl.textContent === 'string' &&
         contextEl.textContent.trim() === trimmed;
-      if (!isAttr || isTruncatedTooltipMirror) {
+      const inSuppressScope = Boolean(contextEl.closest(CONTEXTUAL_SUPPRESS_SELECTOR));
+      if (inSuppressScope && (!isAttr || isTruncatedTooltipMirror)) {
         if (
           !BUILTIN_PROJECT_HEADER_LABELS.has(trimmed) &&
           contextEl.closest('[data-testid="project-header"]:not([data-project-icon="archived"])')
@@ -568,222 +641,266 @@
           return null;
         }
       }
-      if (trimmed === 'Plan' && baseVal === '计划' && contextEl.closest('[role="dialog"]')) {
-        return '方案套餐';
-      }
-      if (trimmed === 'Pin' && contextEl.closest('[data-testid="conversation-pin-menu-item"]')) {
-        return '置顶';
-      }
-      if (trimmed === 'Unpin' && contextEl.closest('[data-testid="conversation-pin-menu-item"]')) {
-        return '取消置顶';
-      }
-      if (trimmed === 'Default') {
-        if (contextEl.closest('[data-testid="permissions-default-tag"]')) {
-          return '全局默认';
+      const hasExactContextualRule = CONTEXTUAL_EXACT_KEYS.has(trimmed);
+      if (hasExactContextualRule) {
+        if (trimmed === 'Plan' && baseVal === '计划' && contextEl.closest('[role="dialog"]')) {
+          return '方案套餐';
         }
-        if (contextEl.closest('[data-testid="permissions-preset-option-default"], [data-testid="permissions-selector-trigger"]')) {
-          return '敏感确认 (Default)';
+        if (trimmed === 'Pin' && contextEl.closest('[data-testid="conversation-pin-menu-item"]')) {
+          return '置顶';
         }
-        const permOpt = contextEl.closest('[role="option"], [role="menuitem"]');
-        const optTxt = permOpt ? permOpt.textContent || '' : '';
-        if (optTxt.includes('Ask before sensitive operations') || optTxt.includes('执行敏感操作前进行确认')) {
-          return '敏感确认 (Default)';
+        if (trimmed === 'Unpin' && contextEl.closest('[data-testid="conversation-pin-menu-item"]')) {
+          return '取消置顶';
         }
-      }
-      if (
-        trimmed === 'View' &&
-        baseVal === '视图' &&
-        contextEl.closest('button') &&
-        !contextEl.closest('[aria-haspopup], [role="menuitem"], [role="menu"], header')
-      ) {
-        return '查看';
-      }
-      if (trimmed === 'Type' && baseVal === '类型') {
-        const pTxt = contextEl.parentElement ? contextEl.parentElement.textContent || '' : '';
-        if (/\band select\b|\/plan\b/i.test(pTxt)) return '键入';
-      }
-      if (trimmed === 'Actions' && baseVal === '操作') {
-        const menuContainer = contextEl.closest('[role="menu"], [data-radix-popper-content-wrapper]');
-        if (menuContainer && !contextEl.closest('[role="dialog"], [cmdk-list]')) {
-          const mTxt = menuContainer.textContent || '';
-          if (mTxt.includes('Mentions') || mTxt.includes('提及引用') || mTxt.includes('Add Context') || mTxt.includes('添加上下文')) {
-            return '快捷指令 (/)';
+        if (trimmed === 'Default') {
+          if (contextEl.closest('[data-testid="permissions-default-tag"]')) {
+            return '全局默认';
+          }
+          if (contextEl.closest('[data-testid="permissions-preset-option-default"], [data-testid="permissions-selector-trigger"]')) {
+            return '敏感确认 (Default)';
+          }
+          const permOpt = contextEl.closest('[role="option"], [role="menuitem"]');
+          const optTxt = permOpt ? permOpt.textContent || '' : '';
+          if (optTxt.includes('Ask before sensitive operations') || optTxt.includes('执行敏感操作前进行确认')) {
+            return '敏感确认 (Default)';
+          }
+        }
+        if (
+          trimmed === 'View' &&
+          baseVal === '视图' &&
+          contextEl.closest('button') &&
+          !contextEl.closest('[aria-haspopup], [role="menuitem"], [role="menu"], header')
+        ) {
+          return '查看';
+        }
+        if (trimmed === 'Type' && baseVal === '类型') {
+          const pTxt = contextEl.parentElement ? contextEl.parentElement.textContent || '' : '';
+          if (/\band select\b|\/plan\b/i.test(pTxt)) return '键入';
+        }
+        if (trimmed === 'Actions' && baseVal === '操作') {
+          const menuContainer = contextEl.closest('[role="menu"], [data-radix-popper-content-wrapper]');
+          if (menuContainer && !contextEl.closest('[role="dialog"], [cmdk-list]')) {
+            const mTxt = menuContainer.textContent || '';
+            if (mTxt.includes('Mentions') || mTxt.includes('提及引用') || mTxt.includes('Add Context') || mTxt.includes('添加上下文')) {
+              return '快捷指令 (/)';
+            }
+          }
+        }
+        if (trimmed === 'Machine' && baseVal === '整机') {
+          const rowContainer = contextEl.closest('div') && contextEl.closest('div').parentElement;
+          if (rowContainer && rowContainer.querySelector('[data-testid="new-sidecar-cloud-environment"]')) {
+            return '运行主机';
+          }
+        }
+        if (trimmed === 'Blocked' && baseVal === '已阻塞' && !contextEl.closest('[data-testid="conversation-row-sidebar"]')) {
+          const aria = contextEl.getAttribute ? contextEl.getAttribute('aria-label') || '' : '';
+          if (aria.startsWith('Blocked') || contextEl.closest('[class*="destructive"]')) {
+            return '已受限';
+          }
+        }
+        if (trimmed === 'when working') {
+          const pTxt = contextEl.parentElement ? contextEl.parentElement.textContent || '' : '';
+          if (pTxt.includes('Global Permissions') || pTxt.includes('全局权限')) return '，适用于';
+        }
+        if (baseVal === undefined) {
+          if (trimmed === 'in this project' || trimmed === 'in this workspace') {
+            const pTxt = contextEl.parentElement ? contextEl.parentElement.textContent || '' : '';
+            if (pTxt.includes('Global Permissions') || pTxt.includes('全局权限') || pTxt.includes('when working') || pTxt.includes('适用于')) {
+              return trimmed === 'in this project' ? '当前项目' : '当前工作区';
+            }
+          }
+          if (
+            trimmed === 'Manage' &&
+            contextEl.closest('[data-testid="composer-connectors-manage"], [data-testid="computer-stop-all-notice-manage"]')
+          ) {
+            return '管理';
+          }
+          if ((trimmed === 'Agents' || trimmed === 'People') && contextEl.closest('[data-testid="chat-mention-section-header"]')) {
+            return trimmed === 'Agents' ? '智能体' : '成员';
+          }
+          if (
+            (trimmed === 'Finish signing in to' || trimmed === 'in your browser.' || trimmed === 'in your browser') &&
+            contextEl.closest('[data-testid="composer-connector-sign-in"]')
+          ) {
+            return trimmed === 'Finish signing in to' ? '请在浏览器中完成' : '的登录。';
+          }
+          if (
+            (trimmed === '% used' || trimmed === 'of' || trimmed === 'Free') &&
+            contextEl.closest('[data-testid="context-usage-panel"]')
+          ) {
+            if (trimmed === '% used') return '% 已用';
+            if (trimmed === 'of') return '/';
+            return '可用';
+          }
+          if (trimmed === 'available' && contextEl.closest('[data-testid="banked-resets-count"]')) {
+            return ' 次可用';
+          }
+          if (
+            (trimmed === 'This will restore your' ||
+              trimmed === 'back to 100% using your' ||
+              trimmed === 'soonest-expiring banked reset' ||
+              trimmed === 'banked reset') &&
+            contextEl.closest('[data-testid="banked-reset-confirm-description"]')
+          ) {
+            if (trimmed === 'This will restore your') return '这将把您的';
+            if (trimmed === 'back to 100% using your') return '恢复至 100%，消耗您';
+            if (trimmed === 'soonest-expiring banked reset') return '最早过期的储存重置';
+            return '的储存重置';
+          }
+          if (trimmed === 'You have' && contextEl.closest('[data-testid="banked-reset-offer-hint"]')) {
+            return '您有';
+          }
+          if (
+            (trimmed === 'Add' || trimmed === 'to use Gemini models at API pricing for chats on this computer.') &&
+            contextEl.closest('[data-testid="api-keys-section"]')
+          ) {
+            if (trimmed === 'Add') return '添加';
+            return '即可在本机对话中按 API 定价使用 Gemini 模型。';
+          }
+          if (
+            (trimmed === 'Trust' || trimmed === 'Untrust' || trimmed === 'Trusted') &&
+            contextEl.closest('[data-testid="folder-trust-control"], [data-testid="workspace-trust-modal"], [data-testid="workspace-trust-restricted-banner"]')
+          ) {
+            return trimmed === 'Trust' ? '信任' : trimmed === 'Untrust' ? '取消信任' : '已信任';
+          }
+          if (
+            (trimmed === 'Approve' ||
+              trimmed === 'Action' ||
+              trimmed === 'App' ||
+              trimmed === 'Window' ||
+              trimmed === 'Element' ||
+              trimmed === 'To' ||
+              trimmed === 'Site' ||
+              trimmed === 'Verified') &&
+            contextEl.closest('[data-testid="computer-confirmation-card"]')
+          ) {
+            if (trimmed === 'Approve') return '批准';
+            if (trimmed === 'Action') return '操作';
+            if (trimmed === 'App') return '应用';
+            if (trimmed === 'Window') return '窗口';
+            if (trimmed === 'Element') return '元素';
+            if (trimmed === 'To') return '对象';
+            if (trimmed === 'Site') return '网站';
+            return '已核验';
+          }
+          if (
+            (trimmed === 'A personal skill named' ||
+              trimmed === 'already exists. Replace it with the selected folder?' ||
+              trimmed === 'Replace') &&
+            contextEl.closest('[data-testid="replace-skill-modal"]')
+          ) {
+            if (trimmed === 'A personal skill named') return '名为';
+            if (trimmed === 'already exists. Replace it with the selected folder?') {
+              return '的个人技能已存在。要用所选文件夹替换它吗？';
+            }
+            return '替换';
+          }
+          if (trimmed === 'Queued' && contextEl.closest('[data-testid="session-delivery-chip"]')) {
+            return '排队中';
+          }
+          if ((trimmed === 'Accurate' || trimmed === 'Skip') && contextEl.closest('[data-testid="voice-call-feedback"]')) {
+            return trimmed === 'Accurate' ? '内容准确' : '跳过';
+          }
+          if (
+            (trimmed === 'Replace' || trimmed === 'Configure' || trimmed === 'Global') &&
+            contextEl.closest('[data-testid="environment-env-vars-section"], [data-testid="environment-network-secrets-section"]')
+          ) {
+            if (trimmed === 'Replace') return '替换';
+            if (trimmed === 'Configure') return '配置';
+            return '全局';
+          }
+          if (
+            (trimmed === 'Key' || trimmed === 'Value' || trimmed === 'Scope') &&
+            contextEl.closest('[data-testid="credential-modal"]')
+          ) {
+            if (trimmed === 'Key') return '键名';
+            if (trimmed === 'Value') return '值';
+            return '作用域';
+          }
+          if (
+            trimmed === 'Repo' &&
+            (contextEl.closest('[data-testid="customize-group-by"]') ||
+              contextEl.closest('[data-testid="customize-group-by-option-repo"]') ||
+              contextEl.closest('[data-testid="group-by-option-repo"]'))
+          ) {
+            return '仓库';
+          }
+          if (
+            trimmed === 'Status' &&
+            (contextEl.closest('[data-testid="customize-group-by"]') ||
+              contextEl.closest('[data-testid="customize-group-by-option-status"]') ||
+              contextEl.closest('[data-testid="group-by-option-status"]'))
+          ) {
+            return '状态';
+          }
+          if ((trimmed === 'Name' || trimmed === 'Add') && contextEl.closest('[data-testid="add-user-mcp-server-form"]')) {
+            if (trimmed === 'Name') return '名称';
+            return '添加';
+          }
+          if (
+            trimmed === 'Tomorrow' &&
+            contextEl.closest('[data-testid="conversation-snooze-preset-tomorrow"], [data-testid="conversation-snooze-menu-tomorrow"]')
+          ) {
+            return '明天';
           }
         }
       }
-      if (trimmed === 'Machine' && baseVal === '整机') {
-        const rowContainer = contextEl.closest('div') && contextEl.closest('div').parentElement;
-        if (rowContainer && rowContainer.querySelector('[data-testid="new-sidecar-cloud-environment"]')) {
-          return '运行主机';
-        }
-      }
-      if (trimmed === 'Blocked' && baseVal === '已阻塞' && !contextEl.closest('[data-testid="conversation-row-sidebar"]')) {
-        const aria = contextEl.getAttribute ? contextEl.getAttribute('aria-label') || '' : '';
-        if (aria.startsWith('Blocked') || contextEl.closest('[class*="destructive"]')) {
-          return '已受限';
-        }
-      }
-      if (trimmed === 'when working') {
-        const pTxt = contextEl.parentElement ? contextEl.parentElement.textContent || '' : '';
-        if (pTxt.includes('Global Permissions') || pTxt.includes('全局权限')) return '，适用于';
-      }
-      if ((trimmed === 'in this project' || trimmed === 'in this workspace') && baseVal === undefined) {
-        const pTxt = contextEl.parentElement ? contextEl.parentElement.textContent || '' : '';
-        if (pTxt.includes('Global Permissions') || pTxt.includes('全局权限') || pTxt.includes('when working') || pTxt.includes('适用于')) {
-          return trimmed === 'in this project' ? '当前项目' : '当前工作区';
-        }
-      }
-      if (
-        trimmed === 'Manage' &&
-        baseVal === undefined &&
-        contextEl.closest('[data-testid="composer-connectors-manage"], [data-testid="computer-stop-all-notice-manage"]')
-      ) {
-        return '管理';
-      }
-      if ((trimmed === 'Agents' || trimmed === 'People') && baseVal === undefined && contextEl.closest('[data-testid="chat-mention-section-header"]')) {
-        return trimmed === 'Agents' ? '智能体' : '成员';
-      }
-      if (
-        (trimmed === 'Finish signing in to' || trimmed === 'in your browser.' || trimmed === 'in your browser') &&
-        baseVal === undefined &&
-        contextEl.closest('[data-testid="composer-connector-sign-in"]')
-      ) {
-        return trimmed === 'Finish signing in to' ? '请在浏览器中完成' : '的登录。';
-      }
-      if (baseVal === undefined && contextEl.closest('[data-testid="context-usage-panel"]')) {
-        if (trimmed === '% used') return '% 已用';
-        if (trimmed === 'of') return '/';
-        if (trimmed === 'Free') return '可用';
-      }
-      if (trimmed === 'available' && baseVal === undefined && contextEl.closest('[data-testid="banked-resets-count"]')) {
-        return ' 次可用';
-      }
-      if (baseVal === undefined && contextEl.closest('[data-testid="banked-reset-confirm-description"]')) {
-        if (trimmed === 'This will restore your') return '这将把您的';
-        if (trimmed === 'back to 100% using your') return '恢复至 100%，消耗您';
-        if (trimmed === 'soonest-expiring banked reset') return '最早过期的储存重置';
-        if (trimmed === 'banked reset') return '的储存重置';
-      }
-      if (trimmed === 'You have' && baseVal === undefined && contextEl.closest('[data-testid="banked-reset-offer-hint"]')) {
-        return '您有';
-      }
-      if (baseVal === undefined && contextEl.closest('[data-testid="api-keys-section"]')) {
-        if (trimmed === 'Add') return '添加';
-        if (trimmed === 'to use Gemini models at API pricing for chats on this computer.') {
-          return '即可在本机对话中按 API 定价使用 Gemini 模型。';
-        }
-      }
-      if (
-        (trimmed === 'Trust' || trimmed === 'Untrust' || trimmed === 'Trusted') &&
-        baseVal === undefined &&
-        contextEl.closest('[data-testid="folder-trust-control"], [data-testid="workspace-trust-modal"], [data-testid="workspace-trust-restricted-banner"]')
-      ) {
-        return trimmed === 'Trust' ? '信任' : trimmed === 'Untrust' ? '取消信任' : '已信任';
-      }
-      if (baseVal === undefined && contextEl.closest('[data-testid="computer-confirmation-card"]')) {
-        if (trimmed === 'Approve') return '批准';
-        if (trimmed === 'Action') return '操作';
-        if (trimmed === 'App') return '应用';
-        if (trimmed === 'Window') return '窗口';
-        if (trimmed === 'Element') return '元素';
-        if (trimmed === 'To') return '对象';
-        if (trimmed === 'Site') return '网站';
-        if (trimmed === 'Verified') return '已核验';
-      }
-      if (baseVal === undefined && contextEl.closest('[data-testid="replace-skill-modal"]')) {
-        if (trimmed === 'A personal skill named') return '名为';
-        if (trimmed === 'already exists. Replace it with the selected folder?') {
-          return '的个人技能已存在。要用所选文件夹替换它吗？';
-        }
-        if (trimmed === 'Replace') return '替换';
-      }
-      if (trimmed === 'Queued' && baseVal === undefined && contextEl.closest('[data-testid="session-delivery-chip"]')) {
-        return '排队中';
-      }
-      if ((trimmed === 'Accurate' || trimmed === 'Skip') && baseVal === undefined && contextEl.closest('[data-testid="voice-call-feedback"]')) {
-        return trimmed === 'Accurate' ? '内容准确' : '跳过';
-      }
       if (
         baseVal === undefined &&
-        contextEl.closest('[data-testid="environment-env-vars-section"], [data-testid="environment-network-secrets-section"]')
+        trimmed.endsWith(' is minimized') &&
+        contextEl.closest('[data-testid="computer-live-state-minimized"]')
       ) {
-        if (trimmed === 'Replace') return '替换';
-        if (trimmed === 'Configure') return '配置';
-        if (trimmed === 'Global') return '全局';
-      }
-      if (baseVal === undefined && contextEl.closest('[data-testid="credential-modal"]')) {
-        if (trimmed === 'Key') return '键名';
-        if (trimmed === 'Value') return '值';
-        if (trimmed === 'Scope') return '作用域';
-      }
-      if (
-        baseVal === undefined &&
-        trimmed === 'Repo' &&
-        (contextEl.closest('[data-testid="customize-group-by"]') ||
-          contextEl.closest('[data-testid="customize-group-by-option-repo"]') ||
-          contextEl.closest('[data-testid="group-by-option-repo"]'))
-      ) {
-        return '仓库';
-      }
-      if (
-        baseVal === undefined &&
-        trimmed === 'Status' &&
-        (contextEl.closest('[data-testid="customize-group-by"]') ||
-          contextEl.closest('[data-testid="customize-group-by-option-status"]') ||
-          contextEl.closest('[data-testid="group-by-option-status"]'))
-      ) {
-        return '状态';
-      }
-      if (baseVal === undefined && contextEl.closest('[data-testid="add-user-mcp-server-form"]')) {
-        if (trimmed === 'Name') return '名称';
-        if (trimmed === 'Add') return '添加';
-      }
-      if (
-        baseVal === undefined &&
-        trimmed === 'Tomorrow' &&
-        contextEl.closest('[data-testid="conversation-snooze-preset-tomorrow"], [data-testid="conversation-snooze-menu-tomorrow"]')
-      ) {
-        return '明天';
-      }
-      if (baseVal === undefined && contextEl.closest('[data-testid="computer-live-state-minimized"]')) {
         const mMin = trimmed.match(RE_WINDOW_MINIMIZED);
         if (mMin) return mMin[1].trim() + ' 已最小化';
       }
-      if (contextEl.closest('[data-testid="rewind-request-step"]')) {
+      if (inSuppressScope && contextEl.closest('[data-testid="rewind-request-step"]')) {
         const hasTitleAttr = Boolean(contextEl.getAttribute && contextEl.getAttribute('title'));
         if (!isAttr && !hasTitleAttr && trimmed === 'Rewind to before') return '回退至此之前';
         if (!isAttr && !hasTitleAttr && trimmed === 'Rewind') return '回退';
         if (isAttr && !isTruncatedTooltipMirror && contextEl.closest('button')) return baseVal;
         return null;
       }
-      if (trimmed === 'Thinking' && contextEl.closest('[data-testid="model-selector-mode-row"]')) {
-        return '思考';
-      }
-      if (trimmed === 'Update' && baseVal === undefined && contextEl.closest('[data-testid="update-confirm-modal-confirm"]')) {
-        return '更新';
-      }
-      if (baseVal === undefined && contextEl.closest('[data-testid="image-diff-view"]')) {
-        if (trimmed === 'Before') return '修改前';
-        if (trimmed === 'After') return '修改后';
-      }
-      if (baseVal === undefined && contextEl.closest('[data-testid="project-invites-popover"]')) {
-        if (trimmed === 'Admin') return '管理员';
-        if (trimmed === 'Member') return '成员';
-        if (trimmed === 'Accept') return '接受';
-        if (trimmed === 'Decline') return '拒绝';
-      }
-      if (trimmed === 'Review' && contextEl.closest('[data-testid="artifact-review-trigger"]')) {
-        return '审阅';
-      }
-      if (!isAttr && contextEl.closest('[data-testid="artifact-review-popup"]')) {
-        if (trimmed === 'Review') return '查看 ';
-        if (trimmed === 'comment') return ' 条评论';
+      if (hasExactContextualRule) {
+        if (trimmed === 'Thinking' && contextEl.closest('[data-testid="model-selector-mode-row"]')) {
+          return '思考';
+        }
+        if (trimmed === 'Update' && baseVal === undefined && contextEl.closest('[data-testid="update-confirm-modal-confirm"]')) {
+          return '更新';
+        }
         if (
-          trimmed === 's' &&
-          (contextEl.tagName === 'H2' || contextEl.tagName === 'SPAN') &&
-          /comment|评论/i.test(contextEl.textContent || '')
+          baseVal === undefined &&
+          (trimmed === 'Before' || trimmed === 'After') &&
+          contextEl.closest('[data-testid="image-diff-view"]')
         ) {
-          return '';
+          return trimmed === 'Before' ? '修改前' : '修改后';
+        }
+        if (
+          baseVal === undefined &&
+          (trimmed === 'Admin' || trimmed === 'Member' || trimmed === 'Accept' || trimmed === 'Decline') &&
+          contextEl.closest('[data-testid="project-invites-popover"]')
+        ) {
+          if (trimmed === 'Admin') return '管理员';
+          if (trimmed === 'Member') return '成员';
+          if (trimmed === 'Accept') return '接受';
+          return '拒绝';
+        }
+        if (trimmed === 'Review' && contextEl.closest('[data-testid="artifact-review-trigger"]')) {
+          return '审阅';
+        }
+        if (
+          !isAttr &&
+          (trimmed === 'Review' || trimmed === 'comment' || trimmed === 's') &&
+          contextEl.closest('[data-testid="artifact-review-popup"]')
+        ) {
+          if (trimmed === 'Review') return '查看 ';
+          if (trimmed === 'comment') return ' 条评论';
+          if (
+            trimmed === 's' &&
+            (contextEl.tagName === 'H2' || contextEl.tagName === 'SPAN') &&
+            /comment|评论/i.test(contextEl.textContent || '')
+          ) {
+            return '';
+          }
         }
       }
       return baseVal;
@@ -816,14 +933,19 @@
       if (!trimmed) return null;
 
       // 1. 无原型静态词典 O(1) 精确匹配（多词附 Sentence/Title Case 大小写回退）+ 上下文消歧（附句尾句号自动回退；函数式 replace 防止 $&/$1 二次展开）
-      let replacement = resolveContextualDictTranslation(trimmed, contextEl, lookupRawDict(trimmed), false);
+      const rawHit = lookupRawDict(trimmed);
+      if (rawHit === undefined && !RE_HAS_ALPHA.test(trimmed)) return null;
+      let replacement = resolveContextualDictTranslation(trimmed, contextEl, rawHit, false);
       if (replacement === null) return null;
       if (typeof replacement !== 'string' && trimmed.endsWith('.')) {
         const stem = trimmed.slice(0, -1);
-        const withoutDot = resolveContextualDictTranslation(stem, contextEl, lookupRawDict(stem), false);
-        if (withoutDot === null) return null;
-        if (typeof withoutDot === 'string') {
-          replacement = withoutDot.endsWith('。') ? withoutDot : withoutDot + '。';
+        const stemHit = lookupRawDict(stem);
+        if (stemHit !== undefined || CONTEXTUAL_EXACT_KEYS.has(stem) || stem.endsWith(' is minimized')) {
+          const withoutDot = resolveContextualDictTranslation(stem, contextEl, stemHit, false);
+          if (withoutDot === null) return null;
+          if (typeof withoutDot === 'string') {
+            replacement = withoutDot.endsWith('。') ? withoutDot : withoutDot + '。';
+          }
         }
       }
       if (typeof replacement === 'string') {
@@ -1497,17 +1619,24 @@
 
     function translateSingleAttr(el, attrName, origDataAttr, customResolver) {
       const verProp = '__ag_attr_ver_' + attrName;
+      const missValProp = '__ag_attr_miss_val_' + attrName;
+      const missSeqProp = '__ag_attr_miss_seq_' + attrName;
       const lastDataAttr = origDataAttr + '-last';
       const cur = el.getAttribute(attrName);
       if (!cur) {
         if (el.hasAttribute(origDataAttr)) el.removeAttribute(origDataAttr);
         if (el.hasAttribute(lastDataAttr)) el.removeAttribute(lastDataAttr);
         delete el[verProp];
+        delete el[missValProp];
+        delete el[missSeqProp];
         return;
       }
       const savedOrig = el.getAttribute(origDataAttr);
       const savedLast = el.getAttribute(lastDataAttr);
       if (savedOrig !== null && savedLast === cur && el[verProp] === PATCH_VERSION) {
+        return;
+      }
+      if (savedOrig === null && el[missValProp] === cur && el[missSeqProp] === BUNDLE_BOOT_SEQ) {
         return;
       }
       const origVal = savedOrig !== null && savedLast === cur ? savedOrig : cur;
@@ -1524,6 +1653,8 @@
         if (savedOrig !== origVal) el.setAttribute(origDataAttr, origVal);
         if (savedLast !== nextVal) el.setAttribute(lastDataAttr, nextVal);
         el[verProp] = PATCH_VERSION;
+        delete el[missValProp];
+        delete el[missSeqProp];
         if (cur !== nextVal) {
           el.setAttribute(attrName, nextVal);
         }
@@ -1534,6 +1665,8 @@
         if (savedOrig !== null) el.removeAttribute(origDataAttr);
         if (savedLast !== null) el.removeAttribute(lastDataAttr);
         el[verProp] = PATCH_VERSION;
+        el[missValProp] = savedOrig !== null && savedLast === cur ? savedOrig : cur;
+        el[missSeqProp] = BUNDLE_BOOT_SEQ;
       }
     }
 
@@ -1773,15 +1906,40 @@
         const m = mutations[i];
         if (m.type === 'characterData') {
           const t = m.target;
-          if (t && t.parentElement && !isExcludedElement(t.parentElement, batchSafeSet)) {
-            dirtyRoots.add(t);
+          if (t) {
+            const rec = origTextMap.get(t);
+            if (rec && rec.lastVal === t.nodeValue && rec.ver === PATCH_VERSION) {
+              continue;
+            }
+            if (t.parentElement && !isExcludedElement(t.parentElement, batchSafeSet)) {
+              dirtyRoots.add(t);
+            }
           }
         } else if (m.type === 'attributes') {
           const el = m.target;
-          if (el && el.nodeType === 1 && canTranslateElementAttrs(el, batchSafeSet)) {
-            try {
-              translateElementAttrs(el);
-            } catch (e) {}
+          if (el && el.nodeType === 1) {
+            const attrName = m.attributeName;
+            if (attrName === 'title' || attrName === 'placeholder' || attrName === 'aria-label') {
+              const origAttr = 'data-ag-orig-' + attrName;
+              const curVal = el.getAttribute(attrName);
+              if (
+                curVal &&
+                el.getAttribute(origAttr) !== null &&
+                el.getAttribute(origAttr + '-last') === curVal &&
+                el['__ag_attr_ver_' + attrName] === PATCH_VERSION
+              ) {
+                continue;
+              }
+              if (canTranslateElementAttrs(el, batchSafeSet)) {
+                try {
+                  translateSingleAttr(el, attrName, origAttr, resolveAttrTranslation);
+                } catch (e) {}
+              }
+            } else if (canTranslateElementAttrs(el, batchSafeSet)) {
+              try {
+                translateElementAttrs(el);
+              } catch (e) {}
+            }
           }
         } else if (m.type === 'childList' && m.addedNodes.length > 0) {
           if (m.target && m.target.nodeType === 1 && isExcludedElement(m.target, batchSafeSet)) {
