@@ -551,12 +551,40 @@
       let visibleLimit = PAGE_STEP;
       let heldPriorityIds = new Set();
       let clearedReadIds = new Set();
+      const PREVIEW_CACHE_MAX = 300;
+      const PREV_SERVER_UNREAD_MAX = 500;
       let previewCache = new Map();
       let previewInFlight = new Set();
       let previewsUnavailable = false;
       let previewReqSeq = 0;
       const pendingPreviewReqs = new Map();
       const prevServerUnread = new Map();
+
+      function setPreviewCacheEntry(cid, entry) {
+        if (!cid) return;
+        if (previewCache.has(cid)) {
+          previewCache.delete(cid);
+        }
+        previewCache.set(cid, entry);
+        while (previewCache.size > PREVIEW_CACHE_MAX) {
+          const oldest = previewCache.keys().next().value;
+          if (oldest === undefined) break;
+          previewCache.delete(oldest);
+        }
+      }
+
+      function setPrevServerUnread(id, val) {
+        if (!id) return;
+        if (prevServerUnread.has(id)) {
+          prevServerUnread.delete(id);
+        }
+        prevServerUnread.set(id, val);
+        while (prevServerUnread.size > PREV_SERVER_UNREAD_MAX) {
+          const oldest = prevServerUnread.keys().next().value;
+          if (oldest === undefined) break;
+          prevServerUnread.delete(oldest);
+        }
+      }
       let renameWatchCleanup = null;
       let isNativeRenameInProgress = false;
       let revealedContextCid = '';
@@ -691,16 +719,23 @@
         }
       }
 
-      function markConversationRead(cid, modSec) {
-        if (!cid) return;
+      function markConversationRead(cid, modSec, opts) {
+        if (!cid) return false;
         const nowSec = Math.floor(Date.now() / 1000);
         localReadTimes[cid] = Math.max(nowSec, Math.ceil(Number(modSec || 0)) + 1);
+        const hadManual = Object.prototype.hasOwnProperty.call(manualUnreadMap, cid);
+        if (hadManual) {
+          delete manualUnreadMap[cid];
+        }
+        if (opts && opts.deferPersist) {
+          return hadManual;
+        }
         localReadTimes = pruneMapToMax(localReadTimes, 200);
         writeJsonStorage(READ_TIMES_STORAGE_KEY, localReadTimes);
-        if (Object.prototype.hasOwnProperty.call(manualUnreadMap, cid)) {
-          delete manualUnreadMap[cid];
+        if (hadManual) {
           writeJsonStorage(MANUAL_UNREAD_STORAGE_KEY, manualUnreadMap);
         }
+        return hadManual;
       }
 
       function toggleManualUnread(cid, currentlyUnread, modSec) {
@@ -948,7 +983,7 @@
                   manualUnreadDirty = true;
                 }
               }
-              prevServerUnread.set(id, curSrvUnread);
+              setPrevServerUnread(id, curSrvUnread);
               const modMs = parseActivityTimestampMs(s.lastModifiedTime) || parseActivityTimestampMs(s.createdTime);
               const modSec = modMs / 1000;
               const serverViewSec = parseActivityTimestampMs(s.annotations && s.annotations.lastUserViewTime) / 1000;
@@ -1122,10 +1157,10 @@
             const nextSig = String(data?.sig || '');
             const nextModSec = Math.max(Number(modSecByCid.get(cid) || 0), Number(prev?.modSec || 0));
             if (!prev || prev.text !== nextText || prev.hasError !== nextErr || prev.sig !== nextSig) {
-              previewCache.set(cid, { text: nextText, hasError: nextErr, sig: nextSig, modSec: nextModSec });
+              setPreviewCacheEntry(cid, { text: nextText, hasError: nextErr, sig: nextSig, modSec: nextModSec });
               changed = true;
             } else if (nextModSec > (prev.modSec || 0)) {
-              previewCache.set(cid, { text: prev.text, hasError: prev.hasError, sig: prev.sig, modSec: nextModSec });
+              setPreviewCacheEntry(cid, { text: prev.text, hasError: prev.hasError, sig: prev.sig, modSec: nextModSec });
             }
           }
           if (payload.ok === true) {
@@ -1135,9 +1170,9 @@
                 const prev = previewCache.get(cid);
                 const nextModSec = Math.max(Number(modSecByCid.get(cid) || 0), Number(prev?.modSec || 0));
                 if (!prev) {
-                  previewCache.set(cid, { text: '', hasError: false, sig: '', modSec: nextModSec });
+                  setPreviewCacheEntry(cid, { text: '', hasError: false, sig: '', modSec: nextModSec });
                 } else if (nextModSec > (prev.modSec || 0)) {
-                  previewCache.set(cid, { text: prev.text, hasError: prev.hasError, sig: prev.sig, modSec: nextModSec });
+                  setPreviewCacheEntry(cid, { text: prev.text, hasError: prev.hasError, sig: prev.sig, modSec: nextModSec });
                 }
               }
             }
@@ -2264,17 +2299,29 @@
       function markAllPriorityRead() {
         if (disposed) return;
         const { items } = collectConversations();
+        let readChanged = false;
+        let manualChanged = false;
         for (let i = 0; i < items.length; i++) {
           const it = items[i];
           if (!it || !it.id || it.isArchived) continue;
           if (it.isScheduled && !prefs.showScheduled) continue;
           if (it.isUnread && !it.isActive) {
-            markConversationRead(it.id, it.modSec);
+            if (markConversationRead(it.id, it.modSec, { deferPersist: true })) {
+              manualChanged = true;
+            }
+            readChanged = true;
             if (prefs.showPriority && !(prefs.showPinned && it.isPinned)) {
               heldPriorityIds.add(it.id);
               clearedReadIds.delete(it.id);
             }
           }
+        }
+        if (readChanged) {
+          localReadTimes = pruneMapToMax(localReadTimes, 200);
+          writeJsonStorage(READ_TIMES_STORAGE_KEY, localReadTimes);
+        }
+        if (manualChanged) {
+          writeJsonStorage(MANUAL_UNREAD_STORAGE_KEY, manualUnreadMap);
         }
         lastRenderSig = '';
         renderNow();
@@ -2737,7 +2784,7 @@
                   manualUnreadDirty = true;
                 }
               }
-              prevServerUnread.set(id, curSrvUnread);
+              setPrevServerUnread(id, curSrvUnread);
               if (foundAttention) continue;
               if (archivedMap[id]) continue;
               const isScheduled = Boolean(
@@ -2814,6 +2861,9 @@
       /* ---------------- Render ---------------- */
       function renderNow() {
         if (disposed) return;
+        if (observedRoot && observedRoot !== document.body && observedRoot.isConnected === false) {
+          ensureObserverTarget();
+        }
         const s = getStrings();
         const isZh = isZhUi();
 
@@ -3236,7 +3286,9 @@
       function ensureObserverTarget() {
         if (!mo || disposed) return;
         const targetRoot = findSidebarObserverRoot() || document.body;
-        if (!targetRoot || targetRoot === observedRoot) return;
+        if (!targetRoot) return;
+        const detached = Boolean(observedRoot && observedRoot !== document.body && observedRoot.isConnected === false);
+        if (targetRoot === observedRoot && !detached) return;
         try {
           if (observedRoot) mo.disconnect();
           mo.observe(targetRoot, { childList: true, subtree: true });
@@ -3256,7 +3308,15 @@
           pollTimer = setInterval(() => {
             if (disposed || document.hidden || !isOpen) return;
             if (lastGroupedState && lastGroupedState.visibleItems.length > 0) {
-              requestDaemonPreviews(lastGroupedState.visibleItems, true);
+              const activeItems = [];
+              const idleItems = [];
+              for (let i = 0; i < lastGroupedState.visibleItems.length; i++) {
+                const it = lastGroupedState.visibleItems[i];
+                if (it && it.isActive) activeItems.push(it);
+                else if (it) idleItems.push(it);
+              }
+              if (activeItems.length > 0) requestDaemonPreviews(activeItems, true);
+              if (idleItems.length > 0) requestDaemonPreviews(idleItems, false);
             }
             scheduleRender();
           }, 5000);

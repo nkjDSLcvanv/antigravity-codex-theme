@@ -556,3 +556,48 @@ test('20-theme-sync.js supports Swarm iframe host theme mode inheritance and tit
     { color: '#232323', symbolColor: '#FFFFFF' }
   ]);
 });
+
+test('20-theme-sync.js cleans up __ag_sync_preset_fn and __ag_set_host_theme_mode on disable and sparse reload', () => {
+  // 1. Disabling plugin (enabled: false) clears stale theme sync callbacks so localStorage hook is a no-op
+  const h = createRuntimeHarness({ colorScheme: 'light' });
+  h.boot({ enabled: true });
+  assert.equal(typeof h.sandbox.__ag_sync_preset_fn, 'function');
+  assert.equal(typeof h.sandbox.__ag_set_host_theme_mode, 'function');
+  assert.equal(h.docAttrs.get('data-ag-theme-mode'), 'light');
+
+  const overlayBeforeDisable = h.overlayCalls.length;
+  h.boot({ enabled: false });
+  assert.equal(h.sandbox.__ag_sync_preset_fn, null);
+  assert.equal(h.sandbox.__ag_set_host_theme_mode, null);
+  assert.equal(h.docAttrs.get('data-ag-preset'), undefined);
+  assert.equal(h.docAttrs.get('data-ag-theme-mode'), undefined);
+
+  const timersBefore = h.scheduledTimeouts.length;
+  h.sandbox.localStorage.setItem('theme-mode', 'dark');
+  for (let i = timersBefore; i < h.scheduledTimeouts.length; i++) {
+    h.scheduledTimeouts[i].fn();
+  }
+  assert.equal(h.docAttrs.get('data-ag-preset'), undefined, 'Disabled plugin must not re-apply data-ag-preset via stale localStorage hook');
+  assert.equal(h.docAttrs.get('data-ag-theme-mode'), undefined, 'Disabled plugin must not re-apply data-ag-theme-mode via stale localStorage hook');
+  assert.equal(h.overlayCalls.length, overlayBeforeDisable, 'Disabled plugin must not call setTitleBarOverlay');
+
+  // 2. Sparse hot-reload omitting 20-theme-sync.js also clears globals cleanly
+  const hSparse = createRuntimeHarness({ colorScheme: 'light' });
+  hSparse.boot({ parts: [PART_HEAD, PART_GUARDS, PART_THEME, PART_TAIL], enabled: true });
+  assert.equal(typeof hSparse.sandbox.__ag_sync_preset_fn, 'function');
+  const overlayBeforeSparse = hSparse.overlayCalls.length;
+  hSparse.boot({
+    parts: [PART_HEAD, PART_GUARDS, PART_TAIL],
+    enabled: true,
+    modules: { theme: false, i18n: false, metrics: false, deadlockHealer: true, zoomShortcuts: true }
+  });
+  assert.equal(hSparse.sandbox.__ag_sync_preset_fn, null);
+  assert.equal(hSparse.sandbox.__ag_set_host_theme_mode, null);
+  const sparseTimersBefore = hSparse.scheduledTimeouts.length;
+  hSparse.sandbox.localStorage.setItem('theme-mode', 'dark');
+  for (let i = sparseTimersBefore; i < hSparse.scheduledTimeouts.length; i++) {
+    hSparse.scheduledTimeouts[i].fn();
+  }
+  assert.equal(hSparse.docAttrs.get('data-ag-preset'), undefined);
+  assert.equal(hSparse.overlayCalls.length, overlayBeforeSparse);
+});

@@ -784,3 +784,152 @@ test('log search preserves Chinese IME composition, defers background re-renders
   assert.notEqual(pane.innerHTML, stuckHtml, 'focusout must clear stuck IME flag and flush deferred render');
   h.cleanup();
 });
+
+test('calendar heatmap includes endDate for all 7 weekdays without truncating recent 1-6 days', async () => {
+  // 2026-11-30 (Mon) through 2026-12-06 (Sun) covers every weekday Mon..Sun
+  const weekdays = [
+    ['2026-11-30', 6], // Mon -> 6 trailing future placeholders
+    ['2026-12-01', 5], // Tue -> 5
+    ['2026-12-02', 4], // Wed -> 4
+    ['2026-12-03', 3], // Thu -> 3
+    ['2026-12-04', 2], // Fri -> 2
+    ['2026-12-05', 1], // Sat -> 1
+    ['2026-12-06', 0]  // Sun -> 0
+  ];
+  for (const [endDay, expectedFutureCells] of weekdays) {
+    const h = harness({ zh: false });
+    h.load('68-usage-analytics.js');
+    h.run('mountUsageAnalytics()');
+    h.sandbox.__ag_open_usage_analytics();
+    const pane = h.document.getElementById('ag-analytics-pane');
+    const res = result();
+    res.heatmap.calendar = {
+      days: [{ date: endDay, tok: 500, calls: 4 }],
+      activeDays: 1,
+      maxStreak: 1,
+      currentStreak: 1
+    };
+    h.sandbox.__ag_on_usage_analytics(h.requests.at(-1).reqId, res);
+    await flush();
+    control(pane, 'data-ua-action', 'hm-mode', 'calendar');
+    assert.ok(
+      pane.innerHTML.includes('data-ua-value="' + endDay + '"'),
+      `Calendar heatmap must include endDay ${endDay} without truncation`
+    );
+    const cellCount = (pane.innerHTML.match(/class="ag-ua-hmcal-cell"/g) || []).length;
+    assert.equal(cellCount, 182 - expectedFutureCells, `Expected ${182 - expectedFutureCells} active/past cells for ${endDay}`);
+    h.cleanup();
+  }
+});
+
+test('log interactions update log slots in place, onQuota skips hidden/remote views, and Intl formatters are cached', async () => {
+  const h = harness({ zh: true });
+  h.sandbox.MODULES.sshRemote = true;
+  h.sandbox.boot.userConfig.sshHosts = ['node032'];
+  let numFmtCreates = 0;
+  let dateFmtCreates = 0;
+  const OrigNF = Intl.NumberFormat;
+  const OrigDTF = Intl.DateTimeFormat;
+  h.sandbox.Intl = {
+    NumberFormat: function (...args) {
+      numFmtCreates += 1;
+      return new OrigNF(...args);
+    },
+    DateTimeFormat: function (...args) {
+      dateFmtCreates += 1;
+      return new OrigDTF(...args);
+    }
+  };
+  h.load('68-usage-analytics.js');
+  h.run('mountUsageAnalytics()');
+  h.sandbox.__ag_open_usage_analytics();
+  const pane = h.document.getElementById('ag-analytics-pane');
+  const reply = async (payload = result()) => {
+    h.sandbox.__ag_on_usage_analytics(h.requests.at(-1).reqId, payload);
+    await flush();
+  };
+  await reply({ ...result(), logs: { ...result().logs, totalPages: 12 } });
+  const nfAfterFirst = numFmtCreates;
+  const dtfAfterFirst = dateFmtCreates;
+  assert.ok(nfAfterFirst <= 4, `Expected cached NumberFormat instances (<=4), got ${nfAfterFirst}`);
+  assert.ok(dtfAfterFirst <= 4, `Expected cached DateTimeFormat instances (<=4), got ${dtfAfterFirst}`);
+
+  // Attach persistent log slots + sentinel on root.innerHTML
+  const segSlot = new Element('div');
+  segSlot.setAttribute('data-ua-slot', 'log-filter-seg');
+  const sumSlot = new Element('span');
+  sumSlot.setAttribute('data-ua-slot', 'log-summary');
+  const cardSlot = new Element('div');
+  cardSlot.setAttribute('data-ua-slot', 'log-card');
+  pane.append(segSlot, sumSlot, cardSlot);
+  const sentinel = pane.innerHTML = 'SENTINEL_KEEP_CHARTS';
+
+  // 1. expand-log updates slots in place without replacing root.innerHTML
+  const expBtn = pane.appendChild(new Element('button'));
+  expBtn.setAttribute('data-ua-action', 'expand-log');
+  expBtn.setAttribute('data-ua-value', result().logs.items[1].id);
+  expBtn.click();
+  expBtn.remove();
+  assert.equal(pane.innerHTML, sentinel, 'expand-log must update log slots in place');
+  assert.match(cardSlot.innerHTML, /ERROR 429/);
+
+  // 2. log-filter, log-page, log-page-size, log-jump all update slots in place
+  const filterBtn = pane.appendChild(new Element('button'));
+  filterBtn.setAttribute('data-ua-action', 'log-filter');
+  filterBtn.setAttribute('data-ua-value', 'error');
+  filterBtn.click();
+  filterBtn.remove();
+  await reply({ ...result(), logs: { ...result().logs, totalPages: 12 } });
+  assert.equal(pane.innerHTML, sentinel, 'log-filter must update log slots in place');
+
+  const pageBtn = pane.appendChild(new Element('button'));
+  pageBtn.setAttribute('data-ua-action', 'log-page');
+  pageBtn.setAttribute('data-ua-value', '3');
+  pageBtn.click();
+  pageBtn.remove();
+  await reply({ ...result(), logs: { ...result().logs, page: 3, totalPages: 12 } });
+  assert.equal(pane.innerHTML, sentinel, 'log-page must update log slots in place');
+  assert.match(cardSlot.innerHTML, /第 3 \/ 12 页/);
+
+  const sizeSel = pane.appendChild(new Element('select'));
+  sizeSel.setAttribute('data-ua-control', 'log-page-size');
+  sizeSel.value = '50';
+  sizeSel.dispatch('change');
+  sizeSel.remove();
+  await reply({ ...result(), logs: { ...result().logs, page: 1, pageSize: 50, totalPages: 12 } });
+  assert.equal(pane.innerHTML, sentinel, 'log-page-size must update log slots in place');
+
+  const jumpInput = pane.appendChild(new Element('input'));
+  jumpInput.setAttribute('data-ua-control', 'log-jump');
+  jumpInput.value = '7';
+  jumpInput.dispatch('change');
+  jumpInput.remove();
+  await reply({ ...result(), logs: { ...result().logs, page: 7, pageSize: 50, totalPages: 12 } });
+  assert.equal(pane.innerHTML, sentinel, 'log-jump must update log slots in place');
+
+  // Re-rendering logs multiple times must allocate 0 new Intl formatters
+  assert.equal(numFmtCreates, nfAfterFirst, 'Cached NumberFormat must be reused across re-renders');
+  assert.equal(dateFmtCreates, dtfAfterFirst, 'Cached DateTimeFormat must be reused across re-renders');
+
+  // 3. onQuota must skip rendering when analytics tab is hidden (another Settings tab is open)
+  h.native.click();
+  assert.equal(h.dialog.getAttribute('data-ag-analytics-open'), null);
+  pane.innerHTML = 'SENTINEL_HIDDEN_TAB';
+  h.document.dispatch('ag-quota-updated');
+  assert.equal(pane.innerHTML, 'SENTINEL_HIDDEN_TAB', 'ag-quota-updated must not re-render hidden analytics pane');
+
+  // 4. onQuota must skip rendering when viewing a remote SSH host (no local quota strip)
+  h.document.getElementById('ag-analytics-nav-btn').click();
+  await reply();
+  const hostSel = pane.appendChild(new Element('select'));
+  hostSel.setAttribute('data-ua-control', 'host');
+  hostSel.value = 'node032';
+  hostSel.dispatch('change');
+  hostSel.remove();
+  await reply();
+  pane.innerHTML = 'SENTINEL_REMOTE_HOST';
+  h.document.dispatch('ag-quota-updated');
+  assert.equal(pane.innerHTML, 'SENTINEL_REMOTE_HOST', 'ag-quota-updated must not re-render remote host view');
+
+  h.cleanup();
+});

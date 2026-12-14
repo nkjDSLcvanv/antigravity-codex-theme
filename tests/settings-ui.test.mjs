@@ -1583,3 +1583,281 @@ test('00-head.js enabled:false sets exact PATCH_VERSION (no -disabled loop) and 
     ' || (window.__ag_body_ready === true && !!document.getElementById("ag-codex-theme"))))';
   assert.equal(vm.runInContext(hbExpr, sandbox), true, 'Heartbeat check must return true once disabled teardown ran');
 });
+
+test('75-settings-ui recheck, retry, and copy-cmd buttons work with live DOM nodes (no copy() ReferenceError)', async () => {
+  const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
+  const h = createSettingsUiHarness();
+  const copiedTexts = [];
+  h.sandbox.navigator.clipboard = {
+    writeText: async (txt) => {
+      copiedTexts.push(txt);
+    }
+  };
+  h.mount('1.5.12-agy-live-dom', {
+    platform: 'darwin',
+    modules: { i18n: true, promptSuggestions: true }
+  });
+  const origGetById = h.sandbox.document.getElementById;
+  const recheckBtn = { id: 'ag-s-recheck-agy', disabled: false, textContent: '重新检测' };
+  const retryBtn = { id: 'ag-s-retry-agy', disabled: false, textContent: '重试' };
+  const copyBtn = { id: 'ag-s-copy-agy-cmd', disabled: false, textContent: '复制命令' };
+  const liveButtons = new Map([
+    [recheckBtn.id, recheckBtn],
+    [retryBtn.id, retryBtn],
+    [copyBtn.id, copyBtn]
+  ]);
+  h.sandbox.document.getElementById = (id) => liveButtons.get(id) || origGetById(id);
+
+  // 1. Clicking #ag-s-recheck-agy updates live button text without throwing and sends RPC
+  const initReq = h.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  h.sandbox.__ag_on_settings_state(initReq.payload.reqId, {
+    ok: true,
+    config: { modules: { i18n: true, promptSuggestions: true } },
+    agyStatus: { available: false, running: false, starting: false, ready: false, warmed: false, activeModel: '' }
+  });
+  await flushMicrotasks();
+
+  h.bindingCalls.length = 0;
+  h.clickInPane('#ag-s-recheck-agy');
+  assert.equal(recheckBtn.disabled, true);
+  assert.equal(recheckBtn.textContent, '检测中…');
+  const recheckReq = h.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  assert.ok(recheckReq, '#ag-s-recheck-agy click must send __agGetSettingsState RPC');
+  h.sandbox.__ag_on_settings_state(recheckReq.payload.reqId, {
+    ok: true,
+    config: { modules: { i18n: true, promptSuggestions: true } },
+    agyStatus: { available: true, running: false, starting: false, ready: false, warmed: false, activeModel: 'gemini-4-hydrogen-low', errorCode: 'invalid_model', lastError: 'bad model' }
+  });
+  await flushMicrotasks();
+  assert.equal(recheckBtn.disabled, false);
+  assert.equal(recheckBtn.textContent, '重新检测');
+  assert.ok(h.getPaneHtml().includes('刷新模型'), 'Re-rendered pane must show 刷新模型 for invalid_model');
+
+  // 2. Clicking #ag-s-retry-agy updates live retry button and is not permanently locked
+  h.bindingCalls.length = 0;
+  h.clickInPane('#ag-s-retry-agy');
+  assert.equal(retryBtn.disabled, true);
+  assert.equal(retryBtn.textContent, '检测中…');
+  const retryReq = h.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  assert.ok(retryReq, '#ag-s-retry-agy click must send __agGetSettingsState RPC');
+  h.sandbox.__ag_on_settings_state(retryReq.payload.reqId, {
+    ok: true,
+    config: { modules: { i18n: true, promptSuggestions: true } },
+    agyStatus: { available: true, running: false, starting: false, ready: false, warmed: false, activeModel: 'gemini-4-hydrogen-low', errorCode: 'worker_error', lastError: 'EOF' }
+  });
+  await flushMicrotasks();
+  assert.equal(retryBtn.disabled, false);
+  assert.equal(retryBtn.textContent, '刷新模型');
+  assert.ok(h.getPaneHtml().includes('>重试<'), 'Re-rendered pane must show 重试 for worker_error');
+
+  // 3. Clicking #ag-s-copy-agy-cmd updates button text to 已复制 and restores after 1600ms
+  h.clickInPane('#ag-s-copy-agy-cmd');
+  await flushMicrotasks();
+  assert.equal(copiedTexts.length, 1);
+  assert.equal(copyBtn.textContent, '已复制');
+  const copyTimer = [...h.activeTimers.values()].find((t) => t.ms === 1600);
+  assert.ok(copyTimer, '1600ms restore timer must be armed');
+  h.activeTimers.delete(copyTimer.id);
+  copyTimer.fn();
+  assert.equal(copyBtn.textContent, '复制命令');
+
+  h.cleanup();
+});
+
+test('75-settings-ui MutationObserver performs zero DOM queries on streaming mutations while modal is closed and skips unchanged 1.5s poll re-renders', async () => {
+  const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
+  const code = ['00-head.js', '75-settings-ui.js', '90-tail.js']
+    .map((f) => fs.readFileSync(path.join(ROOT_DIR, 'core', 'runtime', f), 'utf8'))
+    .join('\n');
+
+  const observers = [];
+  const timers = new Map();
+  let timerSeq = 1;
+  let queryCalls = 0;
+  const docListeners = [];
+  const winListeners = [];
+  const headEl = { appendChild() {}, insertBefore() {} };
+  const bodyEl = { nodeType: 1, tagName: 'BODY', classList: { contains: () => false }, style: { removeProperty() {} }, querySelectorAll: () => [] };
+  const fakeDoc = {
+    head: headEl,
+    body: bodyEl,
+    hidden: false,
+    documentElement: { style: { removeProperty() {} }, setAttribute() {}, getAttribute: () => null, removeAttribute() {} },
+    getElementById: () => null,
+    createElement: (tag) => ({ tagName: tag.toUpperCase(), id: '', textContent: '', style: {}, setAttribute() {}, removeAttribute() {}, remove() {} }),
+    getElementsByTagName: (t) => (t === 'head' ? [headEl] : []),
+    querySelector: () => {
+      queryCalls += 1;
+      return null;
+    },
+    querySelectorAll: () => [],
+    addEventListener(type, fn, capture) { docListeners.push({ type, fn, capture: Boolean(capture) }); },
+    removeEventListener(type, fn, capture) {
+      const idx = docListeners.findIndex((l) => l.type === type && l.fn === fn && l.capture === Boolean(capture));
+      if (idx >= 0) docListeners.splice(idx, 1);
+    }
+  };
+  const sandbox = {
+    location: { pathname: '/', href: 'http://127.0.0.1/', search: '' },
+    navigator: { platform: 'MacIntel', onLine: true },
+    history: { pushState() {}, replaceState() {} },
+    addEventListener(type, fn, capture) { winListeners.push({ type, fn, capture: Boolean(capture) }); },
+    removeEventListener(type, fn, capture) {
+      const idx = winListeners.findIndex((l) => l.type === type && l.fn === fn && l.capture === Boolean(capture));
+      if (idx >= 0) winListeners.splice(idx, 1);
+    },
+    setInterval: () => 1,
+    clearInterval() {},
+    setTimeout: (fn, ms) => {
+      const id = timerSeq++;
+      timers.set(id, { id, fn, ms });
+      return id;
+    },
+    clearTimeout: (id) => timers.delete(id),
+    requestAnimationFrame: () => 1,
+    document: fakeDoc,
+    MutationObserver: class {
+      constructor(cb) { this.cb = cb; observers.push(this); }
+      observe() {}
+      disconnect() {}
+    },
+    __AG_BOOT_PAYLOAD__: {
+      version: '1.5.12-mo-perf',
+      platform: 'darwin',
+      enabled: true,
+      cssText: '',
+      customCss: '',
+      themeVars: {},
+      i18nDict: {},
+      modules: { theme: false, i18n: false, metrics: false, promptSuggestions: false },
+      selectors: {},
+      userConfig: { modules: { theme: false, i18n: false } },
+      customJs: ''
+    }
+  };
+  sandbox.window = sandbox;
+  sandbox.top = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(`const __AG_BOOT_PAYLOAD__ = globalThis.__AG_BOOT_PAYLOAD__;\n${code}`, sandbox);
+
+  assert.equal(observers.length, 1);
+  queryCalls = 0;
+  timers.clear();
+
+  // Deep streaming mutations inside chat container must trigger 0 document.querySelector and 0 timers
+  const chatStreamEl = { nodeType: 1, tagName: 'DIV' };
+  const addedSpan = { nodeType: 1, tagName: 'SPAN', matches: () => false };
+  for (let i = 0; i < 30; i++) {
+    observers[0].cb([{ target: chatStreamEl, addedNodes: [addedSpan] }]);
+  }
+  assert.equal(queryCalls, 0, 'Closed settings MO must not run full-DOM querySelector on deep streaming mutations');
+  assert.equal(timers.size, 0, 'Closed settings MO must not schedule scans for unrelated streaming mutations');
+
+  // Direct body portal insertion, #root/#app wrapper, [data-radix-portal], role="dialog", Cmd+, / Ctrl+, shortcut, and route-change all schedule scan
+  const flushTimers = () => {
+    for (const [id, t] of [...timers.entries()]) {
+      timers.delete(id);
+      t.fn();
+    }
+  };
+  const dialogNode = { nodeType: 1, tagName: 'DIV', matches: (sel) => sel.includes('[role="dialog"]') };
+  observers[0].cb([{ target: chatStreamEl, addedNodes: [dialogNode] }]);
+  assert.equal(timers.size, 1, 'Adding a [role="dialog"] element must schedule settings scan');
+  flushTimers();
+
+  const radixNode = { nodeType: 1, tagName: 'DIV', matches: (sel) => sel.includes('[data-radix-portal]') };
+  observers[0].cb([{ target: chatStreamEl, addedNodes: [radixNode] }]);
+  assert.equal(timers.size, 1, 'Adding a [data-radix-portal] element must schedule settings scan');
+  flushTimers();
+
+  const appRootEl = { nodeType: 1, tagName: 'DIV', id: 'root' };
+  const wrapperDiv = { nodeType: 1, tagName: 'DIV', matches: () => false };
+  observers[0].cb([{ target: appRootEl, addedNodes: [wrapperDiv] }]);
+  assert.equal(timers.size, 1, 'Direct #root wrapper element insertion must schedule settings scan');
+  flushTimers();
+
+  observers[0].cb([{ target: bodyEl, addedNodes: [addedSpan] }]);
+  assert.equal(timers.size, 1, 'Direct body portal child insertion must schedule settings scan');
+  flushTimers();
+
+  // Cmd+, / Ctrl+, shortcut arms scan & watchUntil window (plain key does not)
+  const keydownListener = winListeners.find((l) => l.type === 'keydown');
+  assert.ok(keydownListener, 'keydown listener must be registered for Cmd+, / Ctrl+, shortcut');
+  keydownListener.fn({ key: 'a', code: 'KeyA', metaKey: false, ctrlKey: false, altKey: false, isComposing: false });
+  assert.equal(timers.size, 0, 'Ordinary keypress must not schedule settings scan');
+  keydownListener.fn({ key: ',', code: 'Comma', metaKey: true, ctrlKey: false, altKey: false, isComposing: false });
+  assert.ok(timers.size >= 1, 'Cmd+, shortcut must schedule settings scan');
+  flushTimers();
+
+  // popstate / ag-route-change with settingsOpen=true triggers immediate scan
+  const routeListener = winListeners.find((l) => l.type === 'ag-route-change');
+  assert.ok(routeListener, 'ag-route-change listener must be registered');
+  sandbox.location.search = '?settingsOpen=true';
+  routeListener.fn();
+  assert.equal(timers.size, 1, 'Route change to settingsOpen=true must schedule settings scan');
+  flushTimers();
+
+  for (const fn of sandbox.__ag_cleanup_fns || []) fn();
+  assert.equal(docListeners.length, 0, 'Cleanup must remove document click listener');
+  assert.equal(winListeners.length, 0, 'Cleanup must remove window keydown/popstate/ag-route-change listeners');
+
+  // Unchanged 1.5s status poll must skip full pane.innerHTML replacement and preserve SSH host draft
+  const h = createSettingsUiHarness();
+  let pollCb = null;
+  h.sandbox.setInterval = (fn) => {
+    pollCb = fn;
+    return 1;
+  };
+  h.mount('1.5.12-poll-dedupe', {
+    platform: 'darwin',
+    modules: { i18n: true, promptSuggestions: true, metrics: true, sshRemote: true }
+  });
+  const initReq = h.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  const warmingPayload = {
+    ok: true,
+    config: { modules: { i18n: true, promptSuggestions: true, metrics: true, sshRemote: true }, sshHosts: [] },
+    agyStatus: { available: true, running: false, starting: true, standby: false, ready: false, warmed: false, activeModel: '' }
+  };
+  h.sandbox.__ag_on_settings_state(initReq.payload.reqId, warmingPayload);
+  await flushMicrotasks();
+  assert.ok(pollCb, 'Warming state must arm 1.5s status poller');
+
+  // Track innerHTML writes on #ag-settings-pane
+  const pane = h.sandbox.document.getElementById('ag-settings-pane');
+  let htmlWrites = 0;
+  const desc = Object.getOwnPropertyDescriptor(pane, 'innerHTML');
+  Object.defineProperty(pane, 'innerHTML', {
+    get: () => desc.get.call(pane),
+    set: (v) => {
+      htmlWrites += 1;
+      desc.set.call(pane, v);
+    }
+  });
+
+  // Poll returns identical state -> must NOT rewrite pane.innerHTML
+  h.bindingCalls.length = 0;
+  pollCb();
+  const pollReq1 = h.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  assert.ok(pollReq1);
+  h.sandbox.__ag_on_settings_state(pollReq1.payload.reqId, warmingPayload);
+  await flushMicrotasks();
+  assert.equal(htmlWrites, 0, 'Identical poll response must skip full pane.innerHTML rebuild');
+
+  // Even when agyStatus changes while user is typing in #ag-s-host-input, draft text must be preserved
+  h.clickInPane('#ag-s-add-host');
+  const hostInput = { id: 'ag-s-host-input', value: 'gpu-node-01', selectionStart: 11, selectionEnd: 11, focus() {}, setSelectionRange() {}, addEventListener() {} };
+  const origGet = h.sandbox.document.getElementById;
+  h.sandbox.document.getElementById = (id) => (id === 'ag-s-host-input' ? hostInput : origGet(id));
+  htmlWrites = 0;
+  h.bindingCalls.length = 0;
+  pollCb();
+  const pollReq2 = h.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  h.sandbox.__ag_on_settings_state(pollReq2.payload.reqId, {
+    ...warmingPayload,
+    agyStatus: { available: true, running: true, starting: false, standby: false, ready: true, warmed: true, activeModel: 'gemini-4-hydrogen-low' }
+  });
+  await flushMicrotasks();
+  assert.equal(htmlWrites, 1, 'Real agyStatus transition should re-render pane once');
+  assert.equal(hostInput.value, 'gpu-node-01', 'In-progress SSH host input draft must survive status update re-render');
+  h.cleanup();
+});

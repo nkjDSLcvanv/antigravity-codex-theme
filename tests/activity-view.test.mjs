@@ -2008,3 +2008,169 @@ test('PR #34 review fixes: capture keydown ignores rename input, IME Escape/Ente
 
   h.cleanup();
 });
+
+test('Activity View performance fixes: batched markAllPriorityRead storage writes, 300-entry previewCache LRU cap, selective 5s polling, and detached observedRoot recovery', () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const mkCid = (n) => `11111111-2222-4333-8444-${String(n).padStart(12, '0')}`;
+  const cidActive = mkCid(1);
+  const cidIdle1 = mkCid(2);
+  const cidIdle2 = mkCid(3);
+  const cidIdle3 = mkCid(4);
+  const cidIdle4 = mkCid(5);
+
+  const summaries = {
+    [cidActive]: {
+      summary: 'Running Task',
+      status: 2, // running / active
+      lastModifiedTime: { seconds: String(nowSec - 10), nanos: 0 },
+      annotations: {},
+      trajectoryMetadata: { projectId: 'outside-of-project' }
+    }
+  };
+  const topLevel = { [cidActive]: true };
+  const serverUnread = {};
+  const manualUnread = {};
+  for (const cid of [cidIdle1, cidIdle2, cidIdle3, cidIdle4]) {
+    summaries[cid] = {
+      summary: 'Unread ' + cid.slice(-2),
+      status: 1,
+      lastModifiedTime: { seconds: String(nowSec - 20), nanos: 0 },
+      annotations: {},
+      trajectoryMetadata: { projectId: 'outside-of-project' }
+    };
+    topLevel[cid] = true;
+    serverUnread[cid] = true;
+    manualUnread[cid] = Date.now() - 1000;
+  }
+
+  const h = createActivityViewHarness({
+    version: '1.5.12-av-perf',
+    nowSec,
+    indexes: { topLevel, serverUnread, active: { [cidActive]: true } },
+    summaries,
+    localStorage: {
+      'ag-activity-manual-unread-v1': JSON.stringify(manualUnread)
+    },
+    modules: { i18n: true, activityView: true }
+  });
+  const { sandbox, previewRequests, intervals, observers, observedTargets } = h;
+
+  // Instrument localStorage.setItem call counts
+  const storageWrites = [];
+  const origSetItem = sandbox.localStorage.setItem.bind(sandbox.localStorage);
+  sandbox.localStorage.setItem = (k, v) => {
+    storageWrites.push(k);
+    return origSetItem(k, v);
+  };
+
+  sandbox.__ag_set_activity_view_open(true);
+  const panel = h.getPanel();
+
+  // 1. Batched markAllPriorityRead: 4 unread chats must perform only 1 read-times write + 1 manual-unread write
+  storageWrites.length = 0;
+  panel.dispatch('click', {
+    target: { closest: (sel) => (sel === '#ag-activity-options-btn' ? h.makeEl('button', 'ag-activity-options-btn') : null) }
+  });
+  const optMenu = h.getOptionsMenu();
+  optMenu.dispatch('click', {
+    target: {
+      closest: (sel) =>
+        sel === 'button[data-av-act]'
+          ? { disabled: false, getAttribute: (k) => (k === 'data-av-act' ? 'mark-all-read' : null) }
+          : null
+    }
+  });
+  assert.equal(
+    storageWrites.filter((k) => k === 'ag-activity-read-times-v1').length,
+    1,
+    'markAllPriorityRead must persist read-times only once per batch'
+  );
+  assert.equal(
+    storageWrites.filter((k) => k === 'ag-activity-manual-unread-v1').length,
+    1,
+    'markAllPriorityRead must persist manual-unread only once per batch'
+  );
+
+  // 2. Selective 5s poll: resolve initial previews, then fire 5s pollTimer -> only active chat is force-fetched
+  assert.equal(previewRequests.length, 1);
+  const initPreviews = {};
+  for (const cid of previewRequests[0].cascadeIds) {
+    initPreviews[cid] = { text: 'Cached reply ' + cid.slice(-2), hasError: false, sig: '1:1' };
+  }
+  sandbox.__ag_on_activity_previews(previewRequests[0].reqId, {
+    ok: true,
+    sqliteAvailable: true,
+    previews: initPreviews
+  });
+
+  const pollEntry = Array.from(intervals.values()).find((it) => it.ms === 5000);
+  assert.ok(pollEntry, '5s poll timer must be active while Activity View is open');
+  previewRequests.length = 0;
+  pollEntry.fn();
+  assert.equal(previewRequests.length, 1, '5s poll should only issue preview fetch for active item');
+  assert.deepEqual(
+    Array.from(previewRequests[0].cascadeIds),
+    [cidActive],
+    '5s poll must skip already-cached idle items whose modSec has not changed'
+  );
+  // Resolve active request so previewInFlight clears
+  sandbox.__ag_on_activity_previews(previewRequests[0].reqId, {
+    ok: true,
+    sqliteAvailable: true,
+    previews: { [cidActive]: { text: 'Still running', hasError: false, sig: '1:2' } }
+  });
+
+  // 3. previewCache enforces 300-entry LRU cap across >320 distinct conversations
+  for (let batch = 0; batch < 32; batch++) {
+    const batchSummaries = {};
+    const batchTop = {};
+    for (let i = 0; i < 10; i++) {
+      const id = mkCid(100 + batch * 10 + i);
+      batchSummaries[id] = {
+        summary: 'Batch ' + batch + ' #' + i,
+        status: 1,
+        lastModifiedTime: { seconds: String(nowSec - i), nanos: 0 },
+        annotations: {},
+        trajectoryMetadata: { projectId: 'outside-of-project' }
+      };
+      batchTop[id] = true;
+    }
+    h.storeState.trajectorySummaries = {
+      ...h.storeState.trajectorySummaries,
+      indexes: {
+        ...h.storeState.trajectorySummaries.indexes,
+        topLevel: batchTop,
+        active: {},
+        serverUnread: {}
+      },
+      summaries: batchSummaries
+    };
+    previewRequests.length = 0;
+    h.notifyStore();
+    if (previewRequests.length > 0) {
+      const req = previewRequests[previewRequests.length - 1];
+      const map = {};
+      for (const cid of req.cascadeIds) map[cid] = { text: 'Preview ' + cid.slice(-3), hasError: false, sig: 's' };
+      sandbox.__ag_on_activity_previews(req.reqId, { ok: true, sqliteAvailable: true, previews: map });
+    }
+  }
+  assert.equal(
+    sandbox.__ag_get_activity_view_state().previewCount,
+    300,
+    `previewCache size (${sandbox.__ag_get_activity_view_state().previewCount}) must stay capped at 300`
+  );
+
+  // 4. Detached observedRoot recovery: if sidebar root disconnects, renderNow() calls ensureObserverTarget()
+  const initialTarget = observedTargets[observedTargets.length - 1];
+  assert.ok(initialTarget, 'Observer should have bound to initial sidebar root');
+  const obsCountBefore = observedTargets.length;
+  initialTarget.isConnected = false;
+  h.storeState.trajectorySummaries = { ...h.storeState.trajectorySummaries };
+  h.notifyStore();
+  assert.ok(
+    observedTargets.length > obsCountBefore,
+    'renderNow() must call ensureObserverTarget() when observedRoot becomes disconnected'
+  );
+
+  h.cleanup();
+});
