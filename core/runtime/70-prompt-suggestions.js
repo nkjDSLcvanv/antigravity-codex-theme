@@ -78,7 +78,15 @@
         typeof boot.userConfig.promptSuggestionModel === 'string'
           ? boot.userConfig.promptSuggestionModel.trim()
           : '';
-      const persisted = getPersistedPromptSuggestions(activeModelKey);
+      const activeStyleKey =
+        typeof boot !== 'undefined' &&
+        boot &&
+        boot.userConfig &&
+        boot.userConfig.promptSuggestionStyle === 'proactive'
+          ? 'proactive'
+          : 'balanced';
+      const activeCacheBucketKey = activeStyleKey === 'proactive' ? `${activeModelKey}::proactive` : activeModelKey;
+      const persisted = getPersistedPromptSuggestions(activeCacheBucketKey);
       const ASSISTANT_MAX_CHARS = 1400;
       const ASSISTANT_HEAD_CHARS = 400;
       const ASSISTANT_TAIL_CHARS = 1000;
@@ -950,6 +958,123 @@
         return text.length === 0;
       }
 
+      function compactHistorySnippet(text, maxLen) {
+        const cleaned = String(text || '')
+          .replace(/```[\s\S]*?```/g, ' [代码] ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (!cleaned) return '';
+        if (cleaned.length <= maxLen) return cleaned;
+        return cleaned.slice(0, Math.max(1, maxLen - 1)).trimEnd() + '…';
+      }
+
+      function isNotHiddenHistoricalNode(el) {
+        if (!el || el.hidden) return false;
+        if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) return false;
+        return true;
+      }
+
+      function isValidAssistantContentNode(el, pane) {
+        if (!belongsToPane(el, pane)) return false;
+        if (
+          el.closest &&
+          el.closest(USER_MSG_SELECTOR + ', [data-lexical-editor="true"], [data-testid="markdown-code-block-preview"]')
+        ) {
+          return false;
+        }
+        if (el.parentElement && el.parentElement.closest && el.parentElement.closest('[data-markdown-root]')) {
+          return false;
+        }
+        return true;
+      }
+
+      function buildCompressedRecentContext(pane, lastUserEl, lastAssistantEl) {
+        if (!pane || !pane.container || !pane.container.querySelectorAll || !lastUserEl) return '';
+        const rawUserNodes = pane.container.querySelectorAll(USER_MSG_SELECTOR);
+        let lastUserIdx = -1;
+        for (let i = rawUserNodes.length - 1; i >= 0; i--) {
+          if (rawUserNodes[i] === lastUserEl) {
+            lastUserIdx = i;
+            break;
+          }
+        }
+        if (lastUserIdx <= 0) return '';
+
+        // O(1) bounded scan: pick only the 1st valid user node (initial goal) + up to 3 most recent prior user nodes.
+        let firstUser = null;
+        let firstUserIdx = -1;
+        for (let i = 0; i < lastUserIdx; i++) {
+          const el = rawUserNodes[i];
+          if (!belongsToPane(el, pane) || !isNotHiddenHistoricalNode(el)) continue;
+          const text = compactHistorySnippet(getNodeText(el), 130);
+          if (text) {
+            firstUser = { el, text };
+            firstUserIdx = i;
+            break;
+          }
+        }
+        if (!firstUser) return '';
+
+        const recentUsers = [];
+        for (let i = lastUserIdx - 1; i >= firstUserIdx && recentUsers.length < 3; i--) {
+          const el = rawUserNodes[i];
+          if (!belongsToPane(el, pane) || !isNotHiddenHistoricalNode(el)) continue;
+          const text = compactHistorySnippet(getNodeText(el), 130);
+          if (text) recentUsers.push({ el, text, idx: i });
+        }
+        recentUsers.reverse();
+
+        // O(1) bounded tail scan on assistant nodes before lastAssistantEl (no getBoundingClientRect calls).
+        const rawAssistantNodes = pane.container.querySelectorAll('[data-markdown-root]');
+        let lastAssistantIdx = rawAssistantNodes.length;
+        for (let i = rawAssistantNodes.length - 1; i >= 0; i--) {
+          if (rawAssistantNodes[i] === lastAssistantEl) {
+            lastAssistantIdx = i;
+            break;
+          }
+        }
+        const recentAssistants = [];
+        for (let i = lastAssistantIdx - 1; i >= 0 && recentAssistants.length < 6; i--) {
+          const el = rawAssistantNodes[i];
+          if (!isValidAssistantContentNode(el, pane) || !isNotHiddenHistoricalNode(el)) continue;
+          const text = compactHistorySnippet(getNodeText(el), 120);
+          if (text) recentAssistants.push({ el, text });
+        }
+        recentAssistants.reverse();
+
+        const FOLLOWING_BIT = (typeof Node !== 'undefined' && Node.DOCUMENT_POSITION_FOLLOWING) || 4;
+        const lines = [];
+        lines.push(`初始目标：${compactHistorySnippet(firstUser.text, 130)}`);
+
+        for (let r = 0; r < recentUsers.length; r++) {
+          const u = recentUsers[r];
+          const nextU = r + 1 < recentUsers.length ? recentUsers[r + 1].el : lastUserEl;
+          let matchedAssistant = '';
+          for (let j = recentAssistants.length - 1; j >= 0; j--) {
+            const aEl = recentAssistants[j].el;
+            const afterU =
+              typeof u.el.compareDocumentPosition === 'function' &&
+              Boolean(u.el.compareDocumentPosition(aEl) & FOLLOWING_BIT);
+            const beforeNextU =
+              !nextU ||
+              (typeof aEl.compareDocumentPosition === 'function' &&
+                Boolean(aEl.compareDocumentPosition(nextU) & FOLLOWING_BIT));
+            if (afterU && beforeNextU) {
+              matchedAssistant = recentAssistants[j].text;
+              break;
+            }
+          }
+          const uBrief = compactHistorySnippet(u.text, 85);
+          const aBrief = compactHistorySnippet(matchedAssistant, 110);
+          if (u.idx === firstUserIdx && recentUsers.length === 1) {
+            if (aBrief) lines.push(`前轮进展：${aBrief}`);
+          } else {
+            lines.push(aBrief ? `前轮：用户「${uBrief}」→ 助手「${aBrief}」` : `前轮：用户「${uBrief}」`);
+          }
+        }
+        return lines.join('\n').slice(0, 720);
+      }
+
       function extractLatestTurn(pane) {
         if (!pane || !pane.container || !pane.container.querySelectorAll) return null;
 
@@ -958,16 +1083,7 @@
         let lastAssistant = '';
         for (let i = rawAssistantNodes.length - 1; i >= 0; i--) {
           const el = rawAssistantNodes[i];
-          if (!belongsToPane(el, pane)) continue;
-          if (
-            el.closest &&
-            el.closest(USER_MSG_SELECTOR + ', [data-lexical-editor="true"], [data-testid="markdown-code-block-preview"]')
-          ) {
-            continue;
-          }
-          if (el.parentElement && el.parentElement.closest && el.parentElement.closest('[data-markdown-root]')) {
-            continue;
-          }
+          if (!isValidAssistantContentNode(el, pane)) continue;
           if (!isVisibleNode(el)) continue;
           const text = getNodeText(el);
           if (text.length > 0) {
@@ -1006,6 +1122,8 @@
           assistantTailHash,
           conversationId: pane.conversationId,
           scopeKey: pane.scopeKey,
+          lastUserEl,
+          lastAssistantEl,
           lastUser: lastUser.slice(-600),
           lastAssistant: truncateAssistantText(lastAssistant)
         };
@@ -1258,11 +1376,16 @@
         state.inflightReqId = reqId;
         state.inflightFingerprint = turn.fingerprint;
         try {
+          const recentContext =
+            activeStyleKey === 'proactive'
+              ? buildCompressedRecentContext(pane, turn.lastUserEl, turn.lastAssistantEl)
+              : '';
           window.__agRequestPromptSuggestion(
             JSON.stringify({
               reqId,
               fingerprint: turn.fingerprint,
               conversationId: turn.conversationId,
+              recentContext,
               lastUser: turn.lastUser,
               lastAssistant: turn.lastAssistant
             })

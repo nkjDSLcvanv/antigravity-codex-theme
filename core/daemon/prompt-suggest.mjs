@@ -67,6 +67,13 @@ const EFFORT_DISPLAY = Object.freeze({
 });
 
 export const DEFAULT_PROMPT_SUGGESTION_MODEL = 'gemini-4-hydrogen-low';
+export const DEFAULT_PROMPT_SUGGESTION_STYLE = 'balanced';
+export const VALID_PROMPT_SUGGESTION_STYLES = Object.freeze(['balanced', 'proactive']);
+
+export function normalizePromptSuggestionStyle(style) {
+  const s = typeof style === 'string' ? style.trim().toLowerCase() : '';
+  return s === 'proactive' ? 'proactive' : DEFAULT_PROMPT_SUGGESTION_STYLE;
+}
 
 export const DEFAULT_MODEL_FAMILIES = Object.freeze([
   {
@@ -244,6 +251,21 @@ export const PROMPT_SUGGEST_SYSTEM_INSTRUCTION = [
   '3. 【用户口吻与纯文本格式】必须写成用户发给助手的话，严禁反串成助手口吻反问或提供服务（如「需要我帮你…吗？」）；只输出预测的那一句话本身，不要前缀、引号、解释、编号、Markdown 或换行，保持与当前快照用户语言一致（中文控制在 4~28 字以内，英文控制在 3~14 词以内），且绝对不要调用任何工具。'
 ].join('\n');
 
+export const PROMPT_SUGGEST_PROACTIVE_SYSTEM_INSTRUCTION = [
+  '你是一个无状态的聊天输入框「下一句提示词预测器」（主动推进模式）。',
+  '每条消息仅包含一个独立的 <independent_dialogue_snapshot> 对话快照；请彻底忽略本进程之前所有轮次的内容、路径与任务，严禁跨会话带入信息。',
+  '请站在「有主见的高级工程师 / 产品负责人（用户）」第一人称视角，结合会话初始目标、近期压缩脉络与本轮进展，主动提出一句高价值、可直接执行的下一步指令：',
+  '1. 【主线推进与主动延伸】先对照「初始目标」和「前轮进展」检查是否存在尚未收口、未实测验证或被中途搁置的环节，优先推进大目标；若当前子任务刚完成，不要被助手收尾话术带偏，应主动延伸出有增量价值的下一步（例如：实测端到端效果、排查边界风险/兼容性/性能副作用、对比更优方案、将临时配置固化为脚本或文档、联动关联工具验证）。',
+  '2. 【拒绝机械复读与空洞套话】不要死板照抄助手最后抛出的平庸客套话，禁止输出「继续」「好的」「谢谢」「知道了」这类无信息量短语；仅在纯粹寒暄告别（如“晚安”“拜拜”）且完全无任务上下文时才输出 NONE，其他工程、配置、调研、排错、写作场景均应主动给出一条具体可落地的指令。',
+  '3. 【用户口吻与纯文本格式】必须写成用户给助手下达的具体指令或有针对性的追问，严禁反串成助手口吻（如「需要我帮你…吗？」）；只输出预测的那一句话本身，不要前缀、引号、解释、编号、Markdown 或换行，保持与当前快照用户语言一致（中文控制在 6~34 字以内，英文控制在 4~18 词以内），且绝对不要调用任何工具。'
+].join('\n');
+
+export function getPromptSuggestSystemInstruction(style = DEFAULT_PROMPT_SUGGESTION_STYLE) {
+  return normalizePromptSuggestionStyle(style) === 'proactive'
+    ? PROMPT_SUGGEST_PROACTIVE_SYSTEM_INSTRUCTION
+    : PROMPT_SUGGEST_SYSTEM_INSTRUCTION;
+}
+
 function escapeSnapshotTagContent(text) {
   return String(text || '')
     .replace(/<independent_dialogue_snapshot(?=\s|>|\/|$)/gi, '<independent_dialogue_snapshot_escaped')
@@ -254,8 +276,10 @@ function escapeSnapshotTagContent(text) {
 export function buildPromptSuggestionPrompt({
   conversationId = '',
   turnSeq = 0,
+  recentContext = '',
   lastUser = '',
-  lastAssistant = ''
+  lastAssistant = '',
+  style = DEFAULT_PROMPT_SUGGESTION_STYLE
 } = {}) {
   const safeCid = String(conversationId || '')
     .replace(/[^a-zA-Z0-9._:/-]/g, '')
@@ -267,16 +291,23 @@ export function buildPromptSuggestionPrompt({
     attrs.length > 0
       ? `<independent_dialogue_snapshot ${attrs.join(' ')}>`
       : '<independent_dialogue_snapshot>';
+  const safeRecent = escapeSnapshotTagContent(recentContext);
   const safeUser = escapeSnapshotTagContent(lastUser);
   const safeAssistant = escapeSnapshotTagContent(lastAssistant);
+  const effectiveStyle = normalizePromptSuggestionStyle(style);
+  const closingInstruction =
+    effectiveStyle === 'proactive'
+      ? '站在有主见的高级用户视角，结合会话主线与当前进展，主动输出一句高价值、可直接执行的下一步指令（中文 6~34 字 / 英文 4~18 词，拒绝机械复读与空洞套话，无引号无解释；仅纯闲聊告别时输出 NONE）：'
+      : '站在用户视角，仅基于上方 <independent_dialogue_snapshot> 输出下一步最自然的具体指令（中文 4~28 字 / 英文 3~14 词，禁空洞套话与助手反问口吻，无引号无解释；若无高把握下一步则输出 NONE）：';
 
   return [
     '[独立会话快照：彻底忽略此前所有历史轮次与项目背景，仅依据下方快照预测]',
     openTag,
+    safeRecent ? `[会话主线与近期压缩上下文]\n${safeRecent}` : '',
     safeUser ? `用户：${safeUser}` : '',
     `助手：${safeAssistant}`,
     '</independent_dialogue_snapshot>',
-    '站在用户视角，仅基于上方 <independent_dialogue_snapshot> 输出下一步最自然的具体指令（中文 4~28 字 / 英文 3~14 词，禁空洞套话与助手反问口吻，无引号无解释；若无高把握下一步则输出 NONE）：'
+    closingInstruction
   ]
     .filter(Boolean)
     .join('\n');
@@ -1065,6 +1096,7 @@ export function createPromptSuggestionEngine({
   let agyBinCheckedAt = 0;
   let proc = null;
   let activeModel = '';
+  let activeStyle = '';
   let ready = false;
   let warmed = false;
   let turns = 0;
@@ -1116,9 +1148,13 @@ export function createPromptSuggestionEngine({
     }
   }
 
-  function makeCacheKey(modelName, fingerprint) {
+  function makeCacheKey(modelName, fingerprint, styleName = DEFAULT_PROMPT_SUGGESTION_STYLE) {
     if (!fingerprint) return '';
-    return `${String(modelName || DEFAULT_PROMPT_SUGGESTION_MODEL)}::${fingerprint}`;
+    const normStyle = normalizePromptSuggestionStyle(styleName);
+    const modelPart = String(modelName || DEFAULT_PROMPT_SUGGESTION_MODEL);
+    return normStyle === DEFAULT_PROMPT_SUGGESTION_STYLE
+      ? `${modelPart}::${fingerprint}`
+      : `${modelPart}::${normStyle}::${fingerprint}`;
   }
 
   function clearWorkerError() {
@@ -1237,6 +1273,11 @@ export function createPromptSuggestionEngine({
     const cfg = typeof getConfig === 'function' ? getConfig() : null;
     const m = cfg && typeof cfg.promptSuggestionModel === 'string' ? cfg.promptSuggestionModel.trim() : '';
     return m && !m.startsWith('-') && /^[a-zA-Z0-9._:/-]+$/.test(m) ? m : DEFAULT_PROMPT_SUGGESTION_MODEL;
+  }
+
+  function getTargetStyle() {
+    const cfg = typeof getConfig === 'function' ? getConfig() : null;
+    return normalizePromptSuggestionStyle(cfg && cfg.promptSuggestionStyle);
   }
 
   function signalChild(child, sig) {
@@ -1617,7 +1658,8 @@ export function createPromptSuggestionEngine({
   function sendWarmup() {
     if (pending || warmed || !proc) return;
     const owner = proc;
-    const warmupPrompt = `${PROMPT_SUGGEST_SYSTEM_INSTRUCTION}\n\n收到以上规则请只回复：OK`;
+    const systemInstruction = getPromptSuggestSystemInstruction(activeStyle || getTargetStyle());
+    const warmupPrompt = `${systemInstruction}\n\n收到以上规则请只回复：OK`;
     const timer = setTimeout(() => {
       if (proc !== owner) return;
       if (pending && pending.isWarmup && pending.owner === owner) {
@@ -1647,11 +1689,12 @@ export function createPromptSuggestionEngine({
   function drain() {
     if (pending || !warmed || queue.length === 0) return;
     const runModel = activeModel || getTargetModel();
+    const runStyle = activeStyle || getTargetStyle();
     while (queue.length > 0 && queue[0].fingerprint) {
-      const hitKey = makeCacheKey(runModel, queue[0].fingerprint);
+      const hitKey = makeCacheKey(runModel, queue[0].fingerprint, runStyle);
       if (!cache.has(hitKey)) break;
       const hit = queue.shift();
-      hit.resolve({ completed: true, text: cache.get(hitKey), model: runModel, fromCache: true });
+      hit.resolve({ completed: true, text: cache.get(hitKey), model: runModel, style: runStyle, fromCache: true });
     }
     if (queue.length === 0) return;
     if (!proc || proc.killed || proc.exitCode !== null) {
@@ -1676,6 +1719,7 @@ export function createPromptSuggestionEngine({
     pending = {
       owner,
       model: runModel,
+      style: runStyle,
       isWarmup: false,
       settled: false,
       chunks: [],
@@ -1701,19 +1745,20 @@ export function createPromptSuggestionEngine({
     if (!isEnabled()) return false;
     scheduleOrphanSweep();
     const model = getTargetModel();
+    const style = getTargetStyle();
     if (resetError || refreshBin || (blockedModel && blockedModel !== model)) {
       clearWorkerError();
     }
     if (restartTimer) {
-      if (!resetError && !refreshBin && activeModel === model) {
+      if (!resetError && !refreshBin && activeModel === model && activeStyle === style) {
         return true;
       }
       clearTimeout(restartTimer);
       restartTimer = null;
     }
     if (proc && !proc.killed && proc.exitCode === null) {
-      if (activeModel === model) return true;
-      // Model changed: retire old worker and wait for exit before spawning the replacement
+      if (activeModel === model && activeStyle === style) return true;
+      // Model or style changed: retire old worker and wait for exit before spawning the replacement
       clearWorkerError();
       stop({ wantRestart: true });
       return true;
@@ -1741,6 +1786,7 @@ export function createPromptSuggestionEngine({
     starting = true;
     pendingStart = false;
     activeModel = model;
+    activeStyle = style;
     ready = false;
     warmed = false;
     turns = 0;
@@ -1870,7 +1916,12 @@ export function createPromptSuggestionEngine({
             if (su.text_delta) pending.chunks.push(String(su.text_delta));
             if (su.state === 'DONE' && !pending.settled && pending.chunks.length > 0) {
               pending.settled = true;
-              pending.resolve({ completed: true, text: pending.chunks.join('').trim(), model: pending.model || activeModel });
+              pending.resolve({
+                completed: true,
+                text: pending.chunks.join('').trim(),
+                model: pending.model || activeModel,
+                style: pending.style || activeStyle
+              });
             }
           }
         } else if (evt.event === 'result') {
@@ -1888,7 +1939,12 @@ export function createPromptSuggestionEngine({
             if (!cur.settled) {
               cur.settled = true;
               const raw = String((evt.result && evt.result.response) || cur.chunks.join('') || '').trim();
-              cur.resolve({ completed: !hasErr, text: hasErr ? '' : raw, model: cur.model || activeModel });
+              cur.resolve({
+                completed: !hasErr,
+                text: hasErr ? '' : raw,
+                model: cur.model || activeModel,
+                style: cur.style || activeStyle
+              });
             }
           }
           if (hasErr && (!ready || (cur && cur.isWarmup))) {
@@ -1990,12 +2046,13 @@ export function createPromptSuggestionEngine({
     }
     scheduleOrphanSweep();
     const model = getTargetModel();
+    const style = getTargetStyle();
     if (resetError || refreshBin || (blockedModel && blockedModel !== model)) {
       clearWorkerError();
     }
     const wantEager = eagerStart === undefined ? Boolean(resetError) : Boolean(eagerStart);
     if (proc && !proc.killed && proc.exitCode === null) {
-      if (activeModel !== model) {
+      if (activeModel !== model || activeStyle !== style) {
         clearWorkerError();
         const shouldRespawn = wantEager || queue.length > 0;
         stop({ wantRestart: shouldRespawn, preserveQueue: queue.length > 0 });
@@ -2011,7 +2068,7 @@ export function createPromptSuggestionEngine({
       }
       return;
     }
-    if (restartTimer && activeModel && activeModel !== model) {
+    if (restartTimer && ((activeModel && activeModel !== model) || (activeStyle && activeStyle !== style))) {
       clearTimeout(restartTimer);
       restartTimer = null;
       clearWorkerError();
@@ -2029,6 +2086,7 @@ export function createPromptSuggestionEngine({
     fingerprint = '',
     conversationId = '',
     scopeId = '',
+    recentContext = '',
     lastUser = '',
     lastAssistant = ''
   } = {}) {
@@ -2036,7 +2094,8 @@ export function createPromptSuggestionEngine({
       return { completed: false, suggestion: '' };
     }
     const targetModel = getTargetModel();
-    const initialCacheKey = makeCacheKey(targetModel, fingerprint);
+    const targetStyle = getTargetStyle();
+    const initialCacheKey = makeCacheKey(targetModel, fingerprint, targetStyle);
     if (initialCacheKey && cache.has(initialCacheKey)) {
       return { completed: true, suggestion: cache.get(initialCacheKey) };
     }
@@ -2046,8 +2105,10 @@ export function createPromptSuggestionEngine({
     const promptText = buildPromptSuggestionPrompt({
       conversationId,
       turnSeq: requestSeq,
+      recentContext,
       lastUser,
-      lastAssistant
+      lastAssistant,
+      style: targetStyle
     });
 
     const outcome = await new Promise((resolve) => {
@@ -2080,7 +2141,11 @@ export function createPromptSuggestionEngine({
     const completed = Boolean(outcome && outcome.completed);
     const raw = outcome && typeof outcome.text === 'string' ? outcome.text : '';
     const suggestion = completed ? cleanPromptSuggestionText(raw) : '';
-    const storeCacheKey = makeCacheKey((outcome && outcome.model) || targetModel, fingerprint);
+    const storeCacheKey = makeCacheKey(
+      (outcome && outcome.model) || targetModel,
+      fingerprint,
+      (outcome && outcome.style) || targetStyle
+    );
     if (completed && storeCacheKey) {
       if (cache.size >= CACHE_LIMIT) {
         const oldestKey = cache.keys().next().value;

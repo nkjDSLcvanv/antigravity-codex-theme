@@ -1126,6 +1126,7 @@ export function createCdpManager({
               const fingerprint = String(req?.fingerprint || '').trim();
               const conversationId = String(req?.conversationId || '').trim().slice(0, 128);
               const scopeId = conversationId || (target && target.id ? `target:${target.id}` : '');
+              const recentContext = sliceTailUtf16(req?.recentContext, 760);
               const lastUser = sliceTailUtf16(req?.lastUser, 600);
               const lastAssistant = sliceTailUtf16(req?.lastAssistant, 1405);
               void (async () => {
@@ -1136,6 +1137,7 @@ export function createCdpManager({
                       fingerprint,
                       conversationId,
                       scopeId,
+                      recentContext,
                       lastUser,
                       lastAssistant
                     });
@@ -1149,6 +1151,7 @@ export function createCdpManager({
                       fingerprint,
                       conversationId,
                       scopeId,
+                      recentContext,
                       lastUser,
                       lastAssistant
                     });
@@ -1420,6 +1423,7 @@ export function createCdpManager({
                     activityView: activeConfig.activityView,
                     fonts: Object.assign({ mode: 'global', global: '', ui: '', chat: '', code: '' }, activeConfig.fonts || {}),
                     promptSuggestionModel: activeConfig.promptSuggestionModel,
+                    promptSuggestionStyle: activeConfig.promptSuggestionStyle || 'balanced',
                     sshHosts: Array.isArray(activeConfig.sshHosts) ? activeConfig.sshHosts : [],
                     modules: Object.assign({}, activeConfig.modules)
                   },
@@ -1458,7 +1462,9 @@ export function createCdpManager({
                   if (promptSuggester && typeof promptSuggester.syncState === 'function') {
                     promptSuggester.syncState({
                       refreshBin: Boolean(patch?.modules?.promptSuggestions),
-                      resetError: Boolean(patch?.modules?.promptSuggestions || patch?.promptSuggestionModel),
+                      resetError: Boolean(
+                        patch?.modules?.promptSuggestions || patch?.promptSuggestionModel || patch?.promptSuggestionStyle
+                      ),
                       eagerStart: false
                     });
                   }
@@ -1524,6 +1530,7 @@ export function createCdpManager({
                     activityView: activeConfig.activityView,
                     fonts: Object.assign({ mode: 'global', global: '', ui: '', chat: '', code: '' }, activeConfig.fonts || {}),
                     promptSuggestionModel: activeConfig.promptSuggestionModel,
+                    promptSuggestionStyle: activeConfig.promptSuggestionStyle || 'balanced',
                     sshHosts: Array.isArray(activeConfig.sshHosts) ? activeConfig.sshHosts : [],
                     modules: Object.assign({}, activeConfig.modules)
                   },

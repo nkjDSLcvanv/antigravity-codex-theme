@@ -73,9 +73,16 @@ test('sanitizeConfigPatch validates whitelisted fields and preserves untouched c
 
   // Reject unsafe model IDs
   const rejected = sanitizeConfigPatch(next, {
-    promptSuggestionModel: '--evil; rm -rf /'
+    promptSuggestionModel: '--evil; rm -rf /',
+    promptSuggestionStyle: 'aggressive-unknown'
   });
   assert.equal(rejected.promptSuggestionModel, 'gemini-4-neon-xhigh');
+  assert.equal(rejected.promptSuggestionStyle, undefined);
+
+  const styled = sanitizeConfigPatch(next, {
+    promptSuggestionStyle: 'PROACTIVE'
+  });
+  assert.equal(styled.promptSuggestionStyle, 'proactive');
 });
 
 test('openAllowlistedExternalLink only opens hardcoded github, feedback, and agyDocs URLs', () => {
@@ -1770,5 +1777,52 @@ test('75-settings-ui closed-modal MO skips streaming queries, detects shortcut/#
   await flushMicrotasks();
   assert.equal(htmlWrites, 1);
   assert.equal(hostInput.value, 'gpu-node-01');
+  h.cleanup();
+});
+
+test('Settings UI renders promptSuggestionStyle segmented control and persists proactive selection', async () => {
+  const h = createSettingsUiHarness();
+  h.mount('1.6.2-style-seg', {
+    platform: 'win32',
+    modules: { i18n: true, promptSuggestions: true, metrics: true }
+  });
+  const initReq = h.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  assert.ok(initReq);
+  h.sandbox.__ag_on_settings_state(initReq.payload.reqId, {
+    ok: true,
+    config: {
+      promptSuggestionModel: 'gemini-4-hydrogen-low',
+      promptSuggestionStyle: 'balanced',
+      modules: { i18n: true, promptSuggestions: true, metrics: true }
+    },
+    agyStatus: { available: true, running: false, starting: false, standby: true, ready: false, warmed: false, activeModel: '' }
+  });
+  await new Promise((r) => setImmediate(r));
+
+  const pane = h.sandbox.document.getElementById('ag-settings-pane');
+  assert.ok(pane.innerHTML.includes('data-seg="promptSuggestionStyle"'));
+  assert.ok(pane.innerHTML.includes('data-val="proactive"'));
+
+  h.bindingCalls.length = 0;
+  h.sandbox.__agUpdateSettings = (raw) => {
+    h.bindingCalls.push({ name: '__agUpdateSettings', payload: JSON.parse(raw) });
+  };
+  pane.dispatch('click', {
+    preventDefault() {},
+    stopPropagation() {},
+    detail: 1,
+    target: {
+      closest: (sel) =>
+        sel === '.ag-s-seg-btn[data-seg]'
+          ? {
+              getAttribute: (attr) =>
+                attr === 'data-seg' ? 'promptSuggestionStyle' : attr === 'data-val' ? 'proactive' : null
+            }
+          : null
+    }
+  });
+  const upd = h.bindingCalls.find((c) => c.name === '__agUpdateSettings');
+  assert.ok(upd);
+  assert.deepEqual(upd.payload.patch, { promptSuggestionStyle: 'proactive' });
   h.cleanup();
 });

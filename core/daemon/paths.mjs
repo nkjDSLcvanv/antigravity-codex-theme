@@ -171,6 +171,7 @@ const VALID_QUOTA_OTHER_STYLES = new Set(['lines', 'text', 'segments', 'rings', 
 const VALID_FONT_MODES = new Set(['global', 'split']);
 const VALID_SSH_HOST_RE = /^[a-zA-Z0-9_@][a-zA-Z0-9._:@-]{0,127}$/;
 const VALID_SUGGEST_MODEL_RE = /^[a-zA-Z0-9._:/-]{2,80}$/;
+const VALID_SUGGEST_STYLES = new Set(['balanced', 'proactive']);
 
 function sanitizeFontField(raw) {
   let s = String(raw || '')
@@ -249,6 +250,12 @@ export function sanitizeConfigPatch(currentCfg, patch) {
       base.promptSuggestionModel = m;
     }
   }
+  if (typeof patch.promptSuggestionStyle === 'string') {
+    const st = patch.promptSuggestionStyle.trim().toLowerCase();
+    if (VALID_SUGGEST_STYLES.has(st)) {
+      base.promptSuggestionStyle = st;
+    }
+  }
   if (Array.isArray(patch.sshHosts)) {
     const out = [];
     const seen = new Set();
@@ -303,6 +310,7 @@ export function createBundleController({
     manualContextLimit: 0,
     fallbackContextLimit: 256000,
     promptSuggestionModel: 'gemini-4-hydrogen-low',
+    promptSuggestionStyle: 'balanced',
     modules: {
       theme: true,
       i18n: true,
@@ -464,6 +472,9 @@ export function createBundleController({
       rawPromptModel && !rawPromptModel.startsWith('-') && /^[a-zA-Z0-9._:/-]+$/.test(rawPromptModel)
         ? rawPromptModel
         : 'gemini-4-hydrogen-low';
+    const rawPromptStyle =
+      typeof userCfg.promptSuggestionStyle === 'string' ? userCfg.promptSuggestionStyle.trim().toLowerCase() : '';
+    const promptSuggestionStyle = VALID_SUGGEST_STYLES.has(rawPromptStyle) ? rawPromptStyle : 'balanced';
 
     activeConfig = {
       enabled,
@@ -480,6 +491,7 @@ export function createBundleController({
       manualContextLimit,
       fallbackContextLimit,
       promptSuggestionModel,
+      promptSuggestionStyle,
       modules,
       sshHosts: Array.isArray(userCfg.sshHosts) ? userCfg.sshHosts : [],
       themeVars,
@@ -552,6 +564,7 @@ export function createBundleController({
           quotaOtherStyle,
           fonts,
           promptSuggestionModel,
+          promptSuggestionStyle,
           sshHosts: activeConfig.sshHosts,
           modules,
           themeVars,
@@ -596,6 +609,7 @@ export function createBundleController({
         fonts,
         contextLimit,
         promptSuggestionModel,
+        promptSuggestionStyle,
         sshHosts: activeConfig.sshHosts,
         modules,
         themeVars

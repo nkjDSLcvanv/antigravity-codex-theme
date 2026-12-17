@@ -348,6 +348,7 @@
           quotaOtherStyle: bootUserCfg.quotaOtherStyle || boot.quotaOtherStyle || 'lines',
           fonts: normalizeLocalFonts(bootUserCfg.fonts || boot.fonts),
           promptSuggestionModel: bootUserCfg.promptSuggestionModel || 'gemini-4-hydrogen-low',
+          promptSuggestionStyle: bootUserCfg.promptSuggestionStyle === 'proactive' ? 'proactive' : 'balanced',
           sshHosts: Array.isArray(bootUserCfg.sshHosts) ? bootUserCfg.sshHosts.slice() : [],
           modules: Object.assign({}, MODULES, bootUserCfg.modules || {})
         },
@@ -463,6 +464,10 @@
             suggestModelLbl: '预测模型',
             suggestModelDescPre: '由 ',
             suggestModelDescPost: ' 自动分组，推荐 Gemini 4 Hydrogen Low',
+            suggestStyleLbl: '预测风格',
+            suggestStyleDesc: '「均衡」宁缺毋滥；「主动推进」结合初始目标与近 3 轮压缩上下文主动延伸下一步',
+            suggestStyleBalanced: '均衡',
+            suggestStyleProactive: '主动推进',
             refreshModelsTitle: '重新拉取 agy models',
             menuModelsHdr: '模型',
             menuEffortHdr: '思考强度',
@@ -607,6 +612,10 @@
           suggestModelLbl: 'Suggestion Model',
           suggestModelDescPre: 'From ',
           suggestModelDescPost: '; Gemini 4 Hydrogen Low recommended',
+          suggestStyleLbl: 'Suggestion Style',
+          suggestStyleDesc: 'Balanced stays quiet when unsure; Proactive extends next steps from goal & recent turns',
+          suggestStyleBalanced: 'Balanced',
+          suggestStyleProactive: 'Proactive',
           refreshModelsTitle: 'Refresh agy models',
           menuModelsHdr: 'Models',
           menuEffortHdr: 'Thinking effort',
@@ -755,6 +764,10 @@
             quotaOtherStyle: res.config.quotaOtherStyle || uiState.config.quotaOtherStyle,
             fonts: res.config.fonts ? normalizeLocalFonts(res.config.fonts) : uiState.config.fonts,
             promptSuggestionModel: res.config.promptSuggestionModel || uiState.config.promptSuggestionModel,
+            promptSuggestionStyle:
+              res.config.promptSuggestionStyle === 'proactive' || res.config.promptSuggestionStyle === 'balanced'
+                ? res.config.promptSuggestionStyle
+                : uiState.config.promptSuggestionStyle,
             sshHosts: Array.isArray(res.config.sshHosts) ? res.config.sshHosts.slice() : uiState.config.sshHosts,
             modules: Object.assign({}, uiState.config.modules, res.config.modules || {})
           };
@@ -988,6 +1001,20 @@
         }
         if (patch.promptSuggestionModel) {
           uiState.config.promptSuggestionModel = patch.promptSuggestionModel;
+          if (uiState.config.modules.promptSuggestions && uiState.agyStatus.available) {
+            uiState.agyStatus = Object.assign({}, uiState.agyStatus, {
+              running: false,
+              starting: false,
+              standby: true,
+              ready: false,
+              warmed: false,
+              errorCode: '',
+              lastError: ''
+            });
+          }
+        }
+        if (patch.promptSuggestionStyle === 'proactive' || patch.promptSuggestionStyle === 'balanced') {
+          uiState.config.promptSuggestionStyle = patch.promptSuggestionStyle;
           if (uiState.config.modules.promptSuggestions && uiState.agyStatus.available) {
             uiState.agyStatus = Object.assign({}, uiState.agyStatus, {
               running: false,
@@ -2649,6 +2676,32 @@
           '<svg id="ag-s-refresh-icon" class="' +
           (refreshingModels ? 'ag-s-spin' : '') +
           '" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.67M13.5 2.5v2.8h-2.8"/></svg>' +
+          '</button>' +
+          '</div>' +
+          '</div>' +
+          '<div class="ag-s-subrow"' +
+          (psOn ? '' : ' hidden') +
+          '>' +
+          '<div class="ag-s-row-info">' +
+          '<div class="ag-s-sub-label">' +
+          escHtml(s.suggestStyleLbl) +
+          '</div>' +
+          '<div class="ag-s-sub-desc">' +
+          escHtml(s.suggestStyleDesc) +
+          '</div>' +
+          '</div>' +
+          '<div class="ag-s-seg" role="group" aria-label="' +
+          escHtml(s.suggestStyleLbl) +
+          '">' +
+          '<button type="button" class="ag-s-seg-btn" data-seg="promptSuggestionStyle" data-val="balanced" aria-pressed="' +
+          (cfg.promptSuggestionStyle !== 'proactive' ? 'true' : 'false') +
+          '">' +
+          escHtml(s.suggestStyleBalanced) +
+          '</button>' +
+          '<button type="button" class="ag-s-seg-btn" data-seg="promptSuggestionStyle" data-val="proactive" aria-pressed="' +
+          (cfg.promptSuggestionStyle === 'proactive' ? 'true' : 'false') +
+          '">' +
+          escHtml(s.suggestStyleProactive) +
           '</button>' +
           '</div>' +
           '</div>' +
