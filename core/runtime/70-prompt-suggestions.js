@@ -1336,6 +1336,17 @@
         return true;
       }
 
+      function hasNativeSuggestedInput(editor, inputBox) {
+        const host = editor && editor.parentElement;
+        if (host && typeof host.querySelector === 'function' && host.querySelector('[data-testid="suggested-input-tab-badge"]')) {
+          return true;
+        }
+        if (inputBox && inputBox !== host && typeof inputBox.querySelector === 'function') {
+          return Boolean(inputBox.querySelector('[data-testid="suggested-input-tab-badge"]'));
+        }
+        return false;
+      }
+
       function syncOverlays(existingPanes) {
         if (disposed) return;
         const panes = Array.isArray(existingPanes) ? existingPanes : discoverPanes();
@@ -1358,6 +1369,7 @@
             state.currentFingerprint &&
             !dismissedFingerprints.has(state.currentFingerprint) &&
             !isEditorImeComposing(editor) &&
+            !hasNativeSuggestedInput(editor, pane.inputBox) &&
             isEditorEmpty(editor)
           ) {
             if (pane.turn === undefined || pane.generating === undefined) {
@@ -1454,6 +1466,10 @@
         prunePaneStates(panes);
         const pane = panes.find((p) => p.editor === editor);
         if (!pane) return false;
+        if (hasNativeSuggestedInput(editor, pane.inputBox)) {
+          syncOverlays(panes);
+          return false;
+        }
         const state = paneStates.get(editor);
         if (!state || !state.currentSuggestion || !state.currentFingerprint) return false;
         if (dismissedFingerprints.has(state.currentFingerprint)) return false;
@@ -1707,6 +1723,10 @@
         prunePaneStates(panes);
         const pane = panes.find((p) => p.editor === editor);
         if (!pane) return;
+        if (hasNativeSuggestedInput(editor, pane.inputBox)) {
+          syncOverlays(panes);
+          return;
+        }
         const state = paneStates.get(editor);
         if (
           !state ||

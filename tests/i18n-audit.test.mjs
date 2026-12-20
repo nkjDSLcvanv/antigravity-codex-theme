@@ -312,7 +312,29 @@ test('core/i18n.json has zero case-insensitive duplicates, zero identity keys, a
     'Details',
     'Arguments',
     'Runs',
-    'Sources'
+    'Sources',
+    'Continue',
+    'Automatic',
+    'Preferences',
+    'Agent',
+    'System',
+    'Import',
+    'Language',
+    'Dictation',
+    'Updated',
+    'Added',
+    'Removed',
+    'In',
+    'Control',
+    'Send',
+    'Purchase',
+    'File',
+    'Enable',
+    'Unpair',
+    'Zoom',
+    'Desktop',
+    'Turn',
+    'Subagent'
   ];
   for (const w of scopedShortWords) {
     assert.equal(
@@ -1901,6 +1923,274 @@ test('60-i18n-engine perf: short-circuits non-alpha & contextual closest() looku
       { type: 'childList', target: analyticsContainer, addedNodes: [{ nodeType: 3, nodeValue: '43k' }] }
     ]);
     assert.equal(closestCalls, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('Antigravity 2.42.0: localizes custom MCP form, grouped Settings, plugin updates, remote control, computer use, cost popover & Chrome cookie imports while scoping short words safely', () => {
+  const dynamicCases = [
+    ['3 auto-updated · 1 needs setup', '3 个已自动更新 · 1 个需要设置'],
+    ['2 auto-updated', '2 个已自动更新'],
+    ['1 auto-updated plugin needs setup', '1 个自动更新的插件需要设置'],
+    ['2 plugins auto-updated', '2 个插件已自动更新'],
+    ['1 plugin update available', '有 1 项插件更新可用'],
+    ['3 updates available', '有 3 项可用更新'],
+    ['2 updates failed: timeout', '2 项更新失败：timeout'],
+    ['2 plugins. All plugins in this bundle are blocked by organization policy.', '2 个插件。此组合包中的所有插件均已被组织策略阻止。'],
+    ['1 plugin. Remaining plugins are blocked by organization policy.', '1 个插件。其余插件已被组织策略阻止。'],
+    ['2 plugins blocked by organization policy are skipped.', '已跳过 2 个被组织策略阻止的插件。'],
+    ['3 plugins.', '3 个插件。'],
+    ['2 removed', '已移除 2 项'],
+    ['2 remote devices connected to this computer.', '已有 2 台远程设备连接到此计算机。'],
+    ['4 cookies', '4 条 Cookie'],
+    ['3 apps', '3 个应用'],
+    ['+1 added · 2 removed', '+1 新增 · 2 移除'],
+    ['+3 added', '+3 新增'],
+    ['Add bundle installs 2 plugins; the ones you already have stay as they are.', '添加组合包将安装 2 个插件；您已安装的插件将保持不变。'],
+    ['Added my-mcp, but it failed to start', '已添加“my-mcp”，但未能启动'],
+    ['Added with update in Core Bundle', '已随组合包 Core Bundle 更新添加'],
+    ['All plugins in this bundle are blocked by organization policy: restricted', '此组合包中的所有插件均已被组织策略阻止：restricted'],
+    ['Allow for 15 minutes', '允许 15 分钟'],
+    ['Allow for 2 hours', '允许 2 小时'],
+    ['Also saved in demo-project', '也已保存在 demo-project'],
+    ["Always isn't offered for helper: it runs as a standalone executable without an app bundle.", '无法为 helper 提供“始终允许”：它以独立可执行文件运行，不包含应用包。'],
+    ['An MCP server with this URL is already configured: my-mcp.', '已存在使用此 URL 的 MCP 服务器：my-mcp。'],
+    ['Automatically create new Git and Worktree workspaces when the conversation starts, and reuse node_modules', '开始对话时自动创建新的 Git 和 Worktree 工作区，并复用 node_modules'],
+    ['Automatically create a new Worktree workspace when the conversation starts', '开始对话时自动创建新的 Worktree 工作区'],
+    ["Always allow 'git status'", "始终允许 'git status'"],
+    ['Bring rules, skills, MCP servers, and recent local chats from other coding apps into Antigravity Insiders.', '将其他编程应用中的规则、技能、MCP 服务器及近期本地会话导入 Antigravity Insiders。'],
+    ['Input: $3.00 / 1M tokens', '输入：$3.00 / 1M tokens'],
+    ['Output: $15.00 / 1M tokens', '输出：$15.00 / 1M tokens'],
+    ['Cache: $0.30 / 1M tokens', '缓存：$0.30 / 1M tokens'],
+    ['Configure remote control, network secrets, environment variables, and runtime settings for your local and Cloud environments.', '配置本地和 云端 环境的远程控制、网络密钥、环境变量与运行时设置。'],
+    ['Confirm action in Slack', '确认 Slack 中的操作'],
+    ['Connected 5 mins ago', '5 分钟前连接'],
+    ['Connected 1 hr ago', '1 小时前连接'],
+    ['abc123 · Connected just now', 'abc123 · 刚刚连接'],
+    ['abc123 · Connected 5 mins ago', 'abc123 · 5 分钟前连接'],
+    ['Conversation: Fix auth', '所属对话：Fix auth'],
+    ['Cost summary: Turn: 12k/3k $0.01', '费用摘要：Turn: 12k/3k $0.01'],
+    ["Couldn't import cookies for 2 sites. Try again.", '无法导入 2 个网站的 Cookie，请重试。'],
+    ["Couldn't import cookies for github.com. Try again.", '无法导入 github.com 的 Cookie，请重试。'],
+    ['Delete in Mail', '在 Mail 中删除'],
+    ['Expires in 4:32', '将于 4:32 后过期'],
+    ['Expires in 5 minutes', '将于 5 分钟后过期'],
+    ['Foreground action in Finder', 'Finder 中的前台操作'],
+    ['Header 1 name', '标头 1 名称'],
+    ['Header 2 value', '标头 2 值'],
+    ['Include Linear in bundle', '在组合包中包含 Linear'],
+    ['Imported 3 cookies for github.com from Chrome Work. No cookies found for gitlab.com in Chrome.', '已从 Chrome（Work）为 github.com 导入 3 条 Cookie；未在 Chrome 中找到 gitlab.com 的 Cookie。'],
+    ["Imported 2 cookies for 1 site; couldn't import jira.com.", '已为 1 个网站导入 2 条 Cookie；无法导入 jira.com。'],
+    ['Imported 1 cookie from Chrome and reloaded github.com.', '已从 Chrome 导入 1 条 Cookie 并重新加载 github.com。'],
+    ['Imported 4 cookies from Chrome Default.', '已从 Chrome（Default）导入 4 条 Cookie。'],
+    ['Imported 2 cookies.', '已导入 2 条 Cookie。'],
+    ['Maximum 5 attachments reached', '已达到 5 个附件上限'],
+    ['New version 2.1.0', '新版本 2.1.0'],
+    ['Open Daily Digest automation details', '打开自动化任务“Daily Digest”详情'],
+    ['Purchase in App Store', '在 App Store 中购买'],
+    ['Remote active (2)', '远程设备活跃 (2)'],
+    ['Remaining plugins in this bundle are blocked by organization policy: blocked', '此组合包中的其余插件均已被组织策略阻止：blocked'],
+    ['Remove header 2', '移除标头 2'],
+    ['Removed with update in Core Bundle', '已随组合包 Core Bundle 更新移除'],
+    ['Resuming environment to load report.pdf', '正在恢复环境以加载 report.pdf'],
+    ['Resume environment to load report.pdf', '恢复环境以加载 report.pdf'],
+    ['Retry loading image.png', '重试加载 image.png'],
+    ['Retry updating Linear', '重试更新“Linear”'],
+    ['Review setup for Linear', '检查“Linear”的设置'],
+    ['Searching docs.github.com for "actions"', '正在 docs.github.com 中搜索“actions”'],
+    ['Searched docs.github.com for "actions"', '已在 docs.github.com 中搜索“actions”'],
+    ['Send in Slack', '在 Slack 中发送'],
+    ['Share in Messages', '在 Messages 中分享'],
+    ['Sign in to Linear', '登录 Linear'],
+    ['Setup required to finish updating 2 plugins', '需要完成设置以完成 2 个插件的更新'],
+    ['Setup required to finish updating Linear', '需要完成设置以完成“Linear”的更新'],
+    ['Turn: 12.3k/4.5k $0.0123', '本轮：12.3k/4.5k $0.0123'],
+    ['Tot: 80k/12k', '总计：80k/12k'],
+    ['Turn ($0.0123)', '本轮（$0.0123）'],
+    ['Subagent ($0.0050)', '子智能体（$0.0050）'],
+    ['Grand Total ($0.0200)', '总计（$0.0200）'],
+    ['Cumulative Total ($0.0173)', '累计总计（$0.0173）'],
+    ['Unable to load image: decode error', '无法加载图片：decode error'],
+    ['Unpair iPhone 16 (abc123)', '取消配对 iPhone 16 (abc123)'],
+    ['Update all 3 plugins', '更新全部 3 个插件'],
+    ['Updated 2 of 3, 1 failed: network error', '已更新 2 / 3 个，1 个失败：network error'],
+    ['Updated 2 plugins; 1 paused to review changes', '已更新 2 个插件；1 个已暂停待审查更改'],
+    ['Updated 1 plugin', '已更新 1 个插件'],
+    ['Updated 2 sites. No cookies found for gitlab.com in Chrome.', '已更新 2 个网站；未在 Chrome 中找到 gitlab.com 的 Cookie。'],
+    ["Updated 1 site; couldn't import jira.com.", '已更新 1 个网站；无法导入 jira.com。'],
+    ['Updated 2 sites.', '已更新 2 个网站。'],
+    ['Updated Linear; paused to review changes', '已更新“Linear”；已暂停待审查更改'],
+    ['Updated Linear to 2.1.0', '已将“Linear”更新至 2.1.0'],
+    ['Updated in Core Bundle', '已在组合包 Core Bundle 中更新'],
+    ['Updated with Core Bundle', '已随组合包 Core Bundle 一同更新'],
+    ['Using computer · Finder · Thinking (12s)…', '正在操控桌面 · Finder · 思考中 (12s)…'],
+    ['Using computer · Thinking (5s)…', '正在操控桌面 · 思考中 (5s)…'],
+    ['Using computer · Finder · Click Send (8s)', '正在操控桌面 · Finder · Click Send (8s)'],
+    ['Using computer · Finder (4s)', '正在操控桌面 · Finder (4s)'],
+    ['Using computer (9s)', '正在操控桌面 (9s)'],
+    ["Your network's proxy blocked voice dictation. Ask your admin to allow connections to speech.googleapis.com.", '当前网络代理拦截了语音听写服务。请联系管理员放行至 speech.googleapis.com 的连接。'],
+    ['Your network blocked voice dictation. Ask your admin to allow HTTP/2 to speech.googleapis.com and exempt it from TLS inspection.', '当前网络拦截了语音听写服务。请联系管理员放行至 speech.googleapis.com 的 HTTP/2 连接，并将其排除在 TLS 检查之外。'],
+    ['Your network blocked voice dictation. Ask your admin to allow HTTP/2 to speech.googleapis.com.', '当前网络拦截了语音听写服务。请联系管理员放行至 speech.googleapis.com 的 HTTP/2 连接。'],
+    ['Your network blocked voice dictation. Ask your admin to exempt speech.googleapis.com from TLS inspection.', '当前网络拦截了语音听写服务。请联系管理员将 speech.googleapis.com 排除在 TLS 检查之外。'],
+    ['Zoom 150%, reset to fit', '缩放 150%，重置为适应窗口'],
+    ["Google Chrome can't be controlled by Computer Use. Set up Browser Use in Browser Settings to handle web pages.", 'Google Chrome 无法由桌面操控控制。请在“浏览器设置”中配置浏览器操作以处理网页。'],
+    ['iPhone 16 connected to this computer.', 'iPhone 16 已连接到此计算机。'],
+    ['my-app (archived)', 'my-app（已归档）']
+  ];
+
+  const dynamicNodes = dynamicCases.map(([input]) => ({ nodeType: 3, nodeValue: input, parentElement: mkEl() }));
+
+  // Container-scoped short words & scoped dynamic templates
+  const customMcpEl = mkEl({ closestMatchers: ['[data-testid="custom-mcp-server-form"]'] });
+  const mcpNodes = ['Name', 'Add', 'Value', 'Continue', 'Automatic'].map((v) => ({
+    nodeType: 3,
+    nodeValue: v,
+    parentElement: customMcpEl
+  }));
+
+  const sidebarEl = mkEl({ closestMatchers: ['[data-testid="settings-sidebar"]'] });
+  const sidebarNodes = ['Preferences', 'Agent', 'System', 'Voice', 'Import'].map((v) => ({
+    nodeType: 3,
+    nodeValue: v,
+    parentElement: sidebarEl
+  }));
+
+  const modalVoiceH1 = { nodeType: 3, nodeValue: 'Voice', parentElement: mkEl({ tagName: 'H1', closestMatchers: ['.settings-modal-container'] }) };
+  const modalVoiceSelect = { nodeType: 3, nodeValue: 'Voice', parentElement: mkEl({ tagName: 'SPAN', closestMatchers: ['.settings-modal-container'] }) };
+  const modalLang = { nodeType: 3, nodeValue: 'Language', parentElement: mkEl({ closestMatchers: ['.settings-modal-container'] }) };
+  const modalDictation = { nodeType: 3, nodeValue: 'Dictation', parentElement: mkEl({ closestMatchers: ['.settings-modal-container'] }) };
+
+  const titleBarVoice = { nodeType: 3, nodeValue: 'Settings - Voice', parentElement: mkEl({ closestMatchers: ['[data-testid="settings-title-bar-text"]'] }) };
+  const titleBarImport = { nodeType: 3, nodeValue: 'Settings - Import', parentElement: mkEl({ closestMatchers: ['[data-testid="settings-title-bar-text"]'] }) };
+
+  const plugPopEl = mkEl({ closestMatchers: ['[data-testid="plugin-updates-popover"]'] });
+  const plugRowEl = mkEl({ closestMatchers: ['[data-testid="plugin-updates-row"]'] });
+  const plugNodes = [
+    { nodeType: 3, nodeValue: 'Update', parentElement: plugPopEl },
+    { nodeType: 3, nodeValue: 'Updated', parentElement: plugPopEl },
+    { nodeType: 3, nodeValue: 'Added', parentElement: plugPopEl },
+    { nodeType: 3, nodeValue: 'Removed', parentElement: plugPopEl },
+    { nodeType: 3, nodeValue: 'In Core Bundle', parentElement: plugRowEl },
+    { nodeType: 3, nodeValue: 'Adds Linear · Removes Jira', parentElement: plugRowEl },
+    { nodeType: 3, nodeValue: 'Update Linear', parentElement: plugRowEl },
+    { nodeType: 3, nodeValue: 'Updating Linear', parentElement: plugRowEl }
+  ];
+
+  const cuCardEl = mkEl({ closestMatchers: ['[data-testid="computer-confirmation-card"]'] });
+  const cuNodes = ['In', 'Control', 'Send', 'Purchase'].map((v) => ({ nodeType: 3, nodeValue: v, parentElement: cuCardEl }));
+
+  const uploadEl = mkEl({ closestMatchers: ['[data-testid="permission-upload-details"]'] });
+  const uploadNodes = ['File', 'To'].map((v) => ({ nodeType: 3, nodeValue: v, parentElement: uploadEl }));
+
+  const cautionEl = mkEl({ closestMatchers: ['[data-testid="plugin-source-caution-modal"]'] });
+  const cautionNodes = ['Enable', 'Continue'].map((v) => ({ nodeType: 3, nodeValue: v, parentElement: cautionEl }));
+
+  const autoCardEl = mkEl({ closestMatchers: ['[data-testid="chat-automation-card-enable"]'] });
+  const autoNodes = [
+    { nodeType: 3, nodeValue: 'Enable', parentElement: autoCardEl },
+    { nodeType: 3, nodeValue: 'Enable Daily Digest', parentElement: autoCardEl }
+  ];
+
+  const rcRowEl = mkEl({ closestMatchers: ['[data-testid^="rc-device-row-"]'] });
+  const rcUnpairNode = { nodeType: 3, nodeValue: 'Unpair', parentElement: rcRowEl };
+  const zoomNode = { nodeType: 3, nodeValue: 'Zoom', parentElement: mkEl({ closestMatchers: ['[data-testid="zoomable-media-viewport"]'] }) };
+  const desktopNode = { nodeType: 3, nodeValue: 'Desktop', parentElement: mkEl({ closestMatchers: ['[data-testid="computer-subagent-app-group"]'] }) };
+  const tabEl = mkEl({ closestMatchers: ['[data-testid="computer-live-window-tab"]'] });
+  const tabNodes = [
+    { nodeType: 3, nodeValue: 'Dismiss Finder', parentElement: tabEl },
+    { nodeType: 3, nodeValue: 'Finder, live', parentElement: tabEl },
+    { nodeType: 3, nodeValue: 'Finder, completed', parentElement: tabEl }
+  ];
+  const signerNode = { nodeType: 3, nodeValue: 'Signed by Apple Inc.', parentElement: mkEl({ closestMatchers: ['[data-testid="computer-app-policy-signer"]'] }) };
+
+  const costPopEl = mkEl({
+    closestMatchers: ['[role="dialog"]'],
+    textContent: 'Turn ($0.01) Input: Cache: Pricing is based on public API pricing'
+  });
+  const costNodes = ['Input:', 'Cache:', 'Output:', 'Thinking:', 'Generations:', 'Turn', 'Subagent'].map((v) => ({
+    nodeType: 3,
+    nodeValue: v,
+    parentElement: costPopEl
+  }));
+
+  const goToEl = mkEl({ parentElement: { textContent: 'Go to Workspace > Restore to Snapshot in the top menu.' } });
+  const goToNode = { nodeType: 3, nodeValue: 'Go to', parentElement: goToEl };
+
+  const preservedInputs = [
+    'Preferences', 'Agent', 'System', 'Import', 'Language', 'Dictation',
+    'Update', 'Updated', 'Added', 'Removed', 'In', 'Control', 'Send', 'Purchase',
+    'File', 'To', 'Enable', 'Continue', 'Automatic', 'Unpair', 'Zoom', 'Desktop',
+    'Turn', 'Subagent', 'Input:', 'Output:', 'Cache:', 'Go to', 'OAuth',
+    'Update README', 'In Core Bundle', 'Enable debug', 'Dismiss warning', 'Signed by me',
+    'Sign in to your account to continue.'
+  ];
+  const preservedNodes = preservedInputs.map((v) => ({ nodeType: 3, nodeValue: v, parentElement: mkEl() }));
+
+  const h = runI18nHarness({
+    nodes: [
+      ...dynamicNodes,
+      ...mcpNodes,
+      ...sidebarNodes,
+      modalVoiceH1,
+      modalVoiceSelect,
+      modalLang,
+      modalDictation,
+      titleBarVoice,
+      titleBarImport,
+      ...plugNodes,
+      ...cuNodes,
+      ...uploadNodes,
+      ...cautionNodes,
+      ...autoNodes,
+      rcUnpairNode,
+      zoomNode,
+      desktopNode,
+      ...tabNodes,
+      signerNode,
+      ...costNodes,
+      goToNode,
+      ...preservedNodes
+    ]
+  });
+  try {
+    for (let i = 0; i < dynamicCases.length; i++) {
+      assert.equal(
+        dynamicNodes[i].nodeValue,
+        dynamicCases[i][1],
+        `2.42.0 dynamic mismatch for ${JSON.stringify(dynamicCases[i][0])}`
+      );
+    }
+    assert.deepEqual(mcpNodes.map((n) => n.nodeValue), ['名称', '添加', '值', '继续', '自动']);
+    assert.deepEqual(sidebarNodes.map((n) => n.nodeValue), ['偏好设置', '智能体', '系统', '语音', '导入']);
+    assert.equal(modalVoiceH1.nodeValue, '语音');
+    assert.equal(modalVoiceSelect.nodeValue, '音色');
+    assert.equal(modalLang.nodeValue, '语言');
+    assert.equal(modalDictation.nodeValue, '语音听写');
+    assert.equal(titleBarVoice.nodeValue, '系统设置 - 语音');
+    assert.equal(titleBarImport.nodeValue, '系统设置 - 导入');
+    assert.deepEqual(plugNodes.map((n) => n.nodeValue), [
+      '更新', '已更新', '已添加', '已移除', '包含于 Core Bundle', '添加 Linear · 移除 Jira', '更新“Linear”', '正在更新“Linear”'
+    ]);
+    assert.deepEqual(cuNodes.map((n) => n.nodeValue), ['位于', '控件', '发送', '购买']);
+    assert.deepEqual(uploadNodes.map((n) => n.nodeValue), ['文件', '目标']);
+    assert.deepEqual(cautionNodes.map((n) => n.nodeValue), ['启用', '继续']);
+    assert.deepEqual(autoNodes.map((n) => n.nodeValue), ['启用', '启用 Daily Digest']);
+    assert.equal(rcUnpairNode.nodeValue, '取消配对');
+    assert.equal(zoomNode.nodeValue, '缩放');
+    assert.equal(desktopNode.nodeValue, '桌面');
+    assert.deepEqual(tabNodes.map((n) => n.nodeValue), ['关闭 Finder', 'Finder，运行中', 'Finder，已完成']);
+    assert.equal(signerNode.nodeValue, '签名机构：Apple Inc.');
+    assert.deepEqual(costNodes.map((n) => n.nodeValue), ['输入：', '缓存：', '输出：', '思考：', '生成次数：', '本轮', '子智能体']);
+    assert.equal(goToNode.nodeValue, '前往');
+
+    for (let i = 0; i < preservedInputs.length; i++) {
+      assert.equal(
+        preservedNodes[i].nodeValue,
+        preservedInputs[i],
+        `Unscoped 2.42.0 text must stay untranslated: ${preservedInputs[i]}`
+      );
+    }
   } finally {
     h.cleanup();
   }

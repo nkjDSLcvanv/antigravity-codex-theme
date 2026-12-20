@@ -3927,3 +3927,82 @@ test('frontend perf & dark CSS: single innerText read, zero keydown layout on no
 
   for (const fn of h.window.__ag_cleanup_fns) fn();
 });
+
+test('Antigravity 2.42.0 native suggested-input-tab-badge: hides plugin Ghost Text and yields Tab/ArrowRight/Escape cleanly until badge disappears', () => {
+  const h = createPromptSuggestionsHarness();
+  const pane = h.makePane({
+    cascadeId: 'conv-native-yield',
+    userText: '检查改动',
+    assistantText: '已完成检查。'
+  });
+  h.body.appendChild(pane.view);
+
+  h.finishGeneration(pane);
+  assert.equal(h.requests.length, 1);
+  h.window.__ag_on_prompt_suggestion(h.requests[0].reqId, { ok: true, completed: true, suggestion: '继续跑单测' });
+  assert.equal(h.getVisibleOverlayText(pane.host), '继续跑单测');
+  assert.equal(pane.host.getAttribute('data-ag-has-suggestion'), 'true');
+
+  // Mount Antigravity 2.42.0 native suggested-input-tab-badge inside editor host
+  const nativeBadge = h.document.createElement('BUTTON');
+  nativeBadge.setAttribute('data-testid', 'suggested-input-tab-badge');
+  nativeBadge.textContent = 'Tab ⇥';
+  pane.host.appendChild(nativeBadge);
+
+  // Even before MutationObserver flush, keydown must yield immediately and hide plugin overlay
+  pane.editor.focus();
+  let preventedTab = false;
+  h.document.dispatchEvent('keydown', {
+    key: 'Tab',
+    keyCode: 9,
+    preventDefault() {
+      preventedTab = true;
+    },
+    stopPropagation() {}
+  });
+  assert.equal(preventedTab, false, 'Tab must not be hijacked when native suggested-input-tab-badge is mounted');
+  assert.equal(h.getVisibleOverlayText(pane.host), '');
+  assert.equal(pane.host.getAttribute('data-ag-has-suggestion'), null);
+
+  let preventedRight = false;
+  h.document.dispatchEvent('keydown', {
+    key: 'ArrowRight',
+    keyCode: 39,
+    preventDefault() {
+      preventedRight = true;
+    },
+    stopPropagation() {}
+  });
+  assert.equal(preventedRight, false, 'ArrowRight must pass through while native suggestion badge is active');
+
+  let preventedEsc = false;
+  h.document.dispatchEvent('keydown', {
+    key: 'Escape',
+    keyCode: 27,
+    preventDefault() {
+      preventedEsc = true;
+    },
+    stopPropagation() {}
+  });
+  assert.equal(preventedEsc, false, 'Escape must pass through without dismissing plugin cached suggestion');
+
+  // Once native badge disappears, plugin overlay restores and Tab accepts normally
+  nativeBadge.remove();
+  h.observers[0].trigger([{ type: 'childList', target: pane.host, addedNodes: [], removedNodes: [nativeBadge] }]);
+  h.flushRafs();
+  assert.equal(h.getVisibleOverlayText(pane.host), '继续跑单测');
+  assert.equal(pane.host.getAttribute('data-ag-has-suggestion'), 'true');
+
+  let acceptedTab = false;
+  h.document.dispatchEvent('keydown', {
+    key: 'Tab',
+    keyCode: 9,
+    preventDefault() {
+      acceptedTab = true;
+    },
+    stopPropagation() {}
+  });
+  assert.equal(acceptedTab, true, 'Tab must accept plugin suggestion once native badge is removed');
+
+  for (const fn of h.window.__ag_cleanup_fns) fn();
+});

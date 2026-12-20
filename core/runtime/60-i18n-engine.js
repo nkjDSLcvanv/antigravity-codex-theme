@@ -269,6 +269,128 @@
     const RE_START_SUBAGENTS = /^(Starting|Started)\s+(\d+)\s+subagents?$/i;
     const RE_OPEN_SUBAGENT = /^Open Subagent:\s*([^\r\n]+)$/;
     const RE_ZIPPING_FOLDER = /^Zipping\s+(.+?)(?:…|\.\.\.)$/i;
+    const RE_AUTO_UPDATED_SETUP = /^(\d+)\s+auto-updated\s*·\s*(\d+)\s+needs?\s+setup$/i;
+    const RE_N_AUTO_UPDATED = /^(\d+)\s+auto-updated$/i;
+    const RE_N_AUTO_UPDATED_PLUGIN_SETUP = /^(\d+)\s+auto-updated\s+plugins?\s+needs?\s+setup$/i;
+    const RE_N_PLUGINS_AUTO_UPDATED = /^(\d+)\s+plugins?\s+auto-updated$/i;
+    const RE_N_PLUGIN_UPDATES_AVAIL = /^(\d+)\s+plugin\s+updates?\s+available$/i;
+    const RE_N_UPDATES_AVAIL = /^(\d+)\s+updates?\s+available$/i;
+    const RE_N_UPDATES_FAILED = /^(\d+)\s+updates?\s+failed:\s*(.+)$/i;
+    const RE_N_PLUGINS_ALL_BLOCKED = /^(\d+)\s+plugins?\.\s*All plugins in this bundle are blocked by organization policy\.?$/i;
+    const RE_N_PLUGINS_REM_BLOCKED = /^(\d+)\s+plugins?\.\s*Remaining plugins are blocked by organization policy\.?$/i;
+    const RE_N_PLUGINS_BLOCKED_SKIPPED = /^(\d+)\s+plugins?\s+blocked by organization policy\s+(?:is|are)\s+skipped\.?$/i;
+    const RE_N_PLUGINS_ONLY = /^(\d+)\s+plugins?(\.)?$/i;
+    const RE_N_REMOVED = /^(\d+)\s+removed$/i;
+    const RE_N_REMOTE_DEVICES_CONN = /^(\d+)\s+remote devices?\s+connected to this computer\.?$/i;
+    const RE_N_COOKIES = /^(\d+)\s+cookies?$/i;
+    const RE_N_APPS = /^(\d+)\s+apps?$/i;
+    const RE_PLUS_ADDED_REMOVED = /^\+(\d+)\s+added\s*·\s*(\d+)\s+removed$/i;
+    const RE_PLUS_ADDED = /^\+(\d+)\s+added$/i;
+    const RE_ADD_BUNDLE_INSTALLS =
+      /^Add bundle installs\s+(\d+)\s+plugins?(;\s*the ones you already have stay as they are)?\.?$/i;
+    const RE_ADDED_SERVER_FAILED = /^Added\s+([^\r\n]{1,120}),\s*but it failed to start\.?$/i;
+    const RE_ADDED_WITH_UPDATE_IN = /^Added with update in\s+([^\r\n]{1,160})$/i;
+    const RE_ALL_PLUGINS_BLOCKED_REASON = /^All plugins in this bundle are blocked by organization policy:\s*(.+)$/i;
+    const RE_ALLOW_FOR_DURATION = /^Allow for\s+(\d+)\s+(minutes?|hours?)$/i;
+    const RE_ALSO_SAVED_IN = /^Also saved in\s+([^\r\n]{1,120})$/;
+    const RE_ALWAYS_NOT_OFFERED_APP =
+      /^Always isn['’]t offered for\s+([^\r\n]{1,120}):\s*it runs as a standalone executable without an app bundle\.?$/i;
+    const RE_MCP_URL_ALREADY_CONFIGURED = /^An MCP server with this URL is already configured:\s*([^\r\n]{1,120}?)\.?$/i;
+    const RE_AUTO_CREATE_DUAL_WS =
+      /^Automatically create new\s+([^\r\n]{1,60})\s+and\s+([^\r\n]{1,60})\s+workspaces when the conversation starts(?:,\s*and reuse\s+([^\r\n]{1,120}))?\.?$/i;
+    const RE_AUTO_CREATE_SINGLE_WS =
+      /^Automatically create a new\s+([^\r\n]{1,60})\s+workspace when the conversation starts(?:,\s*and reuse\s+([^\r\n]{1,120}))?\.?$/i;
+    const RE_ALWAYS_ALLOW_PATTERN = /^Always allow '([^\r\n]{1,120})'$/;
+    const RE_BRING_FROM_CODING_APPS =
+      /^Bring rules, skills, MCP servers, and recent local chats from other coding apps into\s+([^\r\n]{1,60}?)\.?$/i;
+    const RE_RATE_PER_1M_TOKENS = /^(Input|Output|Cache):\s*([^\r\n]{1,32})\s*\/\s*1M tokens$/i;
+    const RE_CONFIG_REMOTE_ENVIRONMENTS =
+      /^Configure remote control, network secrets, environment variables, and runtime settings for your local and\s+([^\r\n]{1,40})\s+environments\.?$/i;
+    const RE_CONFIRM_ACTION_IN = /^Confirm action in\s+([^\r\n]{1,100})$/;
+    const RE_CONNECTED_AGO = /^Connected\s+(\d+)\s+(mins?|hrs?)\s+ago$/i;
+    const RE_CONVERSATION_TITLE = /^Conversation:\s*([^\r\n]{1,160})$/;
+    const RE_COST_SUMMARY = /^Cost summary:\s*(.+)$/;
+    const RE_COULDNT_IMPORT_N_SITES = /^Couldn['’]t import cookies for\s+(\d+)\s+sites?\.\s*Try again\.?$/i;
+    const RE_COULDNT_IMPORT_SITE_RETRY = /^Couldn['’]t import cookies for\s+([^\r\n]{1,120}?)\.\s*Try again\.?$/i;
+    const RE_DELETE_IN_APP = /^Delete in\s+([^\r\n]{1,100})$/;
+    const RE_EXPIRES_IN = /^Expires in\s+([^\r\n]{1,40})$/i;
+    const RE_FOREGROUND_ACTION_IN = /^Foreground action in\s+([^\r\n]{1,100})$/;
+    const RE_HEADER_POS_FIELD = /^Header\s+(\d+)\s+(name|value)$/i;
+    const RE_INCLUDE_PLUGIN_BUNDLE = /^Include\s+([^\r\n]{1,120})\s+in bundle$/i;
+    const RE_IMPORTED_COOKIES_SITE_EMPTY =
+      /^Imported\s+(\d+)\s+cookies?\s+for\s+([^\r\n]+?)\s+from Chrome(?:\s+([^\r\n]+?))?\.\s*No cookies found for\s+([^\r\n]+?)\s+in Chrome\.?$/i;
+    const RE_IMPORTED_COOKIES_FAILED_SITES =
+      /^Imported\s+(\d+)\s+cookies?\s+for\s+(\d+)\s+sites?;\s*couldn['’]t import\s+([^\r\n]+?)\.?$/i;
+    const RE_IMPORTED_COOKIES_RELOADED =
+      /^Imported\s+(\d+)\s+cookies?\s+from Chrome(?:\s+([^\r\n]+?))?\s+and reloaded\s+([^\r\n]+?)\.?$/i;
+    const RE_IMPORTED_COOKIES_FOR_SITE =
+      /^Imported\s+(\d+)\s+cookies?\s+for\s+([^\r\n]+?)\s+from Chrome(?:\s+([^\r\n]+?))?\.?$/i;
+    const RE_IMPORTED_COOKIES_FROM_CHROME =
+      /^Imported\s+(\d+)\s+cookies?\s+from Chrome(?:\s+([^\r\n]+?))?\.?$/i;
+    const RE_IMPORTED_COOKIES_ONLY = /^Imported\s+(\d+)\s+cookies?\.?$/i;
+    const RE_MAX_ATTACHMENTS_REACHED = /^Maximum\s+(\d+)\s+attachments?\s+reached$/i;
+    const RE_NEW_VERSION = /^New version\s+([^\r\n]{1,40})$/;
+    const RE_OPEN_AUTOMATION_DETAILS = /^Open\s+([^\r\n]{1,120})\s+automation details$/;
+    const RE_PURCHASE_IN_APP = /^Purchase in\s+([^\r\n]{1,100})$/;
+    const RE_REMOTE_ACTIVE_COUNT = /^Remote active\s*\((\d+)\)$/;
+    const RE_REMAINING_PLUGINS_BLOCKED_REASON =
+      /^Remaining plugins in this bundle are blocked by organization policy:\s*(.+)$/i;
+    const RE_REMOVE_HEADER_POS = /^Remove header\s+(\d+)$/i;
+    const RE_REMOVED_WITH_UPDATE_IN = /^Removed with update in\s+([^\r\n]{1,160})$/i;
+    const RE_RESUME_ENV_LOAD = /^(Resuming|Resume) environment to load\s+([^\r\n]{1,120})$/;
+    const RE_RETRY_LOADING_ITEM = /^Retry loading\s+([^\r\n]{1,120})$/;
+    const RE_RETRY_UPDATING_NAME = /^Retry updating\s+([^\r\n]{1,120})$/;
+    const RE_REVIEW_SETUP_FOR = /^Review setup for\s+([^\r\n]{1,120})$/;
+    const RE_SEARCH_DOMAIN_FOR = /^(Searching|Searched)\s+([^\s"]+)\s+for\s+"(.+)"$/;
+    const RE_SEND_IN_APP = /^Send in\s+([^\r\n]{1,100})$/;
+    const RE_SHARE_IN_APP = /^Share in\s+([^\r\n]{1,100})$/;
+    const RE_SIGN_IN_TO_APP = /^Sign in to\s+([^.\r\n]{1,60})$/;
+    const RE_SETUP_REQ_UPDATING_PLUGINS = /^Setup required to finish updating\s+(\d+)\s+plugins?$/i;
+    const RE_SETUP_REQ_UPDATING_NAME = /^Setup required to finish updating\s+([^\r\n]{1,120})$/;
+    const RE_COST_SECTION_HEADER = /^(Turn|Subagent|Grand Total|Cumulative Total)\s*\((\$[\d.,]+)\)$/;
+    const RE_COST_INLINE_SUMMARY = /^(Turn|Tot):\s*([0-9.,]+[kMB]?\/[0-9.,]+[kMB]?)(?:\s+(\$[\d.,]+))?$/;
+    const RE_UNABLE_LOAD_IMAGE = /^Unable to load image:\s*(.+)$/;
+    const RE_UNPAIR_DEVICE_ID = /^Unpair\s+([^\r\n]{1,120})\s*\(([^)\r\n]{1,64})\)$/;
+    const RE_UPDATE_ALL_PLUGINS = /^Update all\s+(\d+)\s+plugins?$/i;
+    const RE_UPDATED_OF_FAILED = /^Updated\s+(\d+)\s+of\s+(\d+),\s*(\d+)\s+failed:\s*(.+)$/i;
+    const RE_UPDATED_PLUGINS_PARKED = /^Updated\s+(\d+)\s+plugins?;\s*(\d+)\s+paused to review changes$/i;
+    const RE_UPDATED_N_PLUGINS = /^Updated\s+(\d+)\s+plugins?$/i;
+    const RE_UPDATED_SITES_NO_COOKIES =
+      /^Updated\s+(\d+)\s+sites?\.\s*No cookies found for\s+([^\r\n]+?)\s+in Chrome\.?$/i;
+    const RE_UPDATED_SITES_FAILED = /^Updated\s+(\d+)\s+sites?;\s*couldn['’]t import\s+([^\r\n]+?)\.?$/i;
+    const RE_UPDATED_N_SITES = /^Updated\s+(\d+)\s+sites?\.?$/i;
+    const RE_UPDATED_NAME_PAUSED = /^Updated\s+([^\r\n]{1,120});\s*paused to review changes$/i;
+    const RE_UPDATED_NAME_TO_VER = /^Updated\s+([^\r\n]{1,120})\s+to\s+([^\r\n]{1,40})$/;
+    const RE_UPDATED_IN_BUNDLE = /^Updated in\s+([^\r\n]{1,160})$/i;
+    const RE_UPDATED_WITH_BUNDLE = /^Updated with\s+([^\r\n]{1,160})$/i;
+    const RE_USING_COMP_APPS_THINKING = /^Using computer\s*·\s*([^\r\n·]+?)\s*·\s*Thinking(?:\s*\((\d+)s\))?(?:…|\.\.\.)$/;
+    const RE_USING_COMP_THINKING_SEC = /^Using computer\s*·\s*Thinking\s*\((\d+)s\)(?:…|\.\.\.)$/;
+    const RE_USING_COMP_APPS_INTENT = /^Using computer\s*·\s*([^\r\n·]+?)\s*·\s*(.+)$/;
+    const RE_USING_COMP_TAIL = /^Using computer\s*·\s*(.+)$/;
+    const RE_USING_COMP_SEC = /^Using computer\s*\((\d+)s\)$/;
+    const RE_VOICE_PROXY_BLOCKED =
+      /^Your network['’]s proxy blocked voice dictation\.\s*Ask your admin to allow connections to\s+([^\r\n]{1,120}?)\.?$/i;
+    const RE_VOICE_NET_HTTP2_TLS =
+      /^Your network blocked voice dictation\.\s*Ask your admin to allow HTTP\/2 to\s+([^\r\n]{1,120}?)\s+and exempt it from TLS inspection\.?$/i;
+    const RE_VOICE_NET_HTTP2 =
+      /^Your network blocked voice dictation\.\s*Ask your admin to allow HTTP\/2 to\s+([^\r\n]{1,120}?)\.?$/i;
+    const RE_VOICE_NET_TLS =
+      /^Your network blocked voice dictation\.\s*Ask your admin to exempt\s+([^\r\n]{1,120}?)\s+from TLS inspection\.?$/i;
+    const RE_ZOOM_RESET_FIT = /^Zoom\s+([\d.]+%),\s*reset to fit$/i;
+    const RE_BROWSER_BLOCKED_BY_CU =
+      /^([^\r\n]{1,80})\s+can['’]t be controlled by Computer Use\.\s*(Browser Use is disabled by your organization['’]s administrator|Set up Browser Use in Browser Settings to handle web pages|Browser Use isn['’]t available to handle web pages right now)\.?$/i;
+    const RE_DEVICE_CONNECTED_COMPUTER = /^([^\r\n]{1,120})\s+connected to this computer\.$/;
+    const RE_CLIENT_CONNECTED_STATE = /^([^\r\n·]{1,64})\s*·\s*(Connected just now|Connected\s+(\d+)\s+(mins?|hrs?)\s+ago)$/i;
+    const RE_SCOPED_IN_BUNDLES = /^In\s+([^\r\n]{1,160})$/;
+    const RE_SCOPED_ADDS_REMOVES = /^Adds\s+([^\r\n·]{1,160})\s*·\s*Removes\s+([^\r\n]{1,160})$/;
+    const RE_SCOPED_ADDS_ONLY = /^Adds\s+([^\r\n]{1,160})$/;
+    const RE_SCOPED_REMOVES_ONLY = /^Removes\s+([^\r\n]{1,160})$/;
+    const RE_SCOPED_PLUGIN_UPDATE = /^(Update|Updating)\s+(?!all\b)([^\r\n]{1,120})$/;
+    const RE_SCOPED_ENABLE_NAME = /^Enable\s+([^\r\n]{1,120})$/;
+    const RE_SCOPED_DISMISS_APP = /^Dismiss\s+([^\r\n]{1,100})$/;
+    const RE_SCOPED_APP_LIVE_STATE = /^([^\r\n]{1,100}),\s*(live|completed)$/;
+    const RE_SCOPED_SIGNED_BY = /^Signed by\s+([^\r\n]{1,160})$/;
+    const RE_SUFFIX_ARCHIVED = / \(archived\)$/i;
     const RE_PERM_DELETE = /^Permanently delete\s+(.*)\s+including\s+(\d+)\s+active\s+conversations\.?$/i;
     const RE_WORKED_FOR_UPDATES = /^Worked for\s+([<0-9smhd\s]+?)\s*·\s*(\d+)\s+updates?$/i;
     const RE_WORKED_FOR = /^Worked for\s+([<0-9smhd]+(?:\s+\d+[smhd])*)$/i;
@@ -519,6 +641,19 @@
         .trim();
     }
 
+    function formatExpiryDurationZh(str) {
+      const s = String(str || '').trim();
+      if (!s) return s;
+      if (/^\d+:\d{2}(?::\d{2})?$/.test(s)) return s;
+      return formatCompactDurationZh(
+        s
+          .replace(/(\d+)\s*days?\b/gi, '$1d')
+          .replace(/(\d+)\s*(?:hours?|hrs?)\b/gi, '$1h')
+          .replace(/(\d+)\s*(?:minutes?|mins?)\b/gi, '$1m')
+          .replace(/(\d+)\s*(?:seconds?|secs?)\b/gi, '$1s')
+      );
+    }
+
     function formatUpdatedAtZh(datePart, timePart) {
       if (!datePart) return '更新于 ' + timePart.trim();
       const mEnDate = datePart.trim().match(/^([A-Za-z]{3})\s+(\d{1,2})$/);
@@ -578,8 +713,23 @@
       'Replace', 'Queued', 'Accurate', 'Skip', 'Configure', 'Global', 'Key', 'Value', 'Scope',
       'Repo', 'Status', 'Name', 'Tomorrow', 'Rewind to before', 'Rewind', 'Thinking', 'Update',
       'Before', 'After', 'Admin', 'Member', 'Accept', 'Decline', 'Review', 'comment', 's',
-      'Yes', 'Apps', 'Table', 'Reorder', 'Details', 'Arguments', 'Runs', 'Sources'
+      'Yes', 'Apps', 'Table', 'Reorder', 'Details', 'Arguments', 'Runs', 'Sources',
+      'Continue', 'Automatic', 'Preferences', 'Agent', 'System', 'Voice', 'Import', 'Language',
+      'Dictation', 'Updated', 'Added', 'Removed', 'In', 'Control', 'Send', 'Purchase', 'File',
+      'Enable', 'Unpair', 'Zoom', 'Desktop', 'Go to', 'Input:', 'Cache:', 'Output:', 'Thinking:',
+      'Generations:', 'Turn', 'Subagent'
     ]);
+    const COST_POPOVER_LABEL_MAP = {
+      'Input:': '输入：',
+      'Cache:': '缓存：',
+      'Output:': '输出：',
+      'Thinking:': '思考：',
+      'Generations:': '生成次数：',
+      Turn: '本轮',
+      Subagent: '子智能体'
+    };
+    const RE_COST_POPOVER_SENTINEL =
+      /Pricing is based on public API pricing|费用基于公开 API 定价|Cumulative Total|累计总计|Grand Total|总计|Response \(incl\. tool calls\)|响应（含工具调用）/;
 
     function resolveContextualDictTranslation(trimmed, contextEl, baseVal, isAttr) {
       if (!contextEl || !contextEl.closest) return baseVal;
@@ -636,6 +786,56 @@
           if (trimmed.startsWith('Switch to ') && contextEl.closest('[data-testid="customizations-offline-switch-button"]')) {
             const mSwitchEnv = trimmed.match(RE_SWITCH_TO_ENV);
             if (mSwitchEnv) return '切换到 ' + mSwitchEnv[1].trim();
+          }
+          if (
+            (trimmed.startsWith('In ') || trimmed.startsWith('Adds ') || trimmed.startsWith('Removes ')) &&
+            contextEl.closest(
+              '[data-testid="plugin-updates-popover"], [data-testid="plugin-updates-row"], [data-testid="plugin-auto-updates-row"]'
+            )
+          ) {
+            const mInBund = trimmed.match(RE_SCOPED_IN_BUNDLES);
+            if (mInBund) return '包含于 ' + mInBund[1].trim();
+            const mAddsRem = trimmed.match(RE_SCOPED_ADDS_REMOVES);
+            if (mAddsRem) return '添加 ' + mAddsRem[1].trim() + ' · 移除 ' + mAddsRem[2].trim();
+            const mAddsOnly = trimmed.match(RE_SCOPED_ADDS_ONLY);
+            if (mAddsOnly) return '添加 ' + mAddsOnly[1].trim();
+            const mRemOnly = trimmed.match(RE_SCOPED_REMOVES_ONLY);
+            if (mRemOnly) return '移除 ' + mRemOnly[1].trim();
+          }
+          if (
+            (trimmed.startsWith('Update ') || trimmed.startsWith('Updating ')) &&
+            contextEl.closest(
+              '[data-testid="plugin-card-update-button"], [data-testid="plugin-detail-update-button"], [data-testid="plugin-updates-row"]'
+            )
+          ) {
+            const mPlugUpd = trimmed.match(RE_SCOPED_PLUGIN_UPDATE);
+            if (mPlugUpd) {
+              return (mPlugUpd[1] === 'Updating' ? '正在更新“' : '更新“') + mPlugUpd[2].trim() + '”';
+            }
+          }
+          if (
+            trimmed.startsWith('Enable ') &&
+            contextEl.closest('[data-testid="chat-automation-card"], [data-testid="chat-automation-card-enable"]')
+          ) {
+            const mEnable = trimmed.match(RE_SCOPED_ENABLE_NAME);
+            if (mEnable) return '启用 ' + mEnable[1].trim();
+          }
+          if (
+            contextEl.closest('[data-testid="computer-live-window-tab"], [data-testid="computer-live-window-tab-dismiss"]')
+          ) {
+            const mDismiss = trimmed.match(RE_SCOPED_DISMISS_APP);
+            if (mDismiss) return '关闭 ' + mDismiss[1].trim();
+            const mAppState = trimmed.match(RE_SCOPED_APP_LIVE_STATE);
+            if (mAppState) {
+              return mAppState[1].trim() + (mAppState[2] === 'live' ? '，运行中' : '，已完成');
+            }
+          }
+          if (
+            trimmed.startsWith('Signed by ') &&
+            contextEl.closest('[data-testid="computer-app-policy-signer"], [data-testid="computer-app-policy"]')
+          ) {
+            const mSign = trimmed.match(RE_SCOPED_SIGNED_BY);
+            if (mSign) return '签名机构：' + mSign[1].trim();
           }
         }
         if (inSuppressScope && contextEl.closest('[data-testid="rewind-request-step"]')) {
@@ -775,6 +975,14 @@
         if (trimmed === 'To') return '对象';
         if (trimmed === 'Site') return '网站';
         if (trimmed === 'Verified') return '已核验';
+        if (trimmed === 'In') return '位于';
+        if (trimmed === 'Control') return '控件';
+        if (trimmed === 'Send') return '发送';
+        if (trimmed === 'Purchase') return '购买';
+      }
+      if (baseVal === undefined && contextEl.closest('[data-testid="permission-upload-details"]')) {
+        if (trimmed === 'File') return '文件';
+        if (trimmed === 'To') return '目标';
       }
       if (baseVal === undefined && contextEl.closest('[data-testid="replace-skill-modal"]')) {
         if (trimmed === 'A personal skill named') return '名为';
@@ -824,9 +1032,15 @@
       ) {
         return '状态';
       }
-      if (baseVal === undefined && contextEl.closest('[data-testid="add-user-mcp-server-form"]')) {
+      if (
+        baseVal === undefined &&
+        contextEl.closest('[data-testid="add-user-mcp-server-form"], [data-testid="custom-mcp-server-form"]')
+      ) {
         if (trimmed === 'Name') return '名称';
         if (trimmed === 'Add') return '添加';
+        if (trimmed === 'Value') return '值';
+        if (trimmed === 'Continue') return '继续';
+        if (trimmed === 'Automatic') return '自动';
       }
       if (
         baseVal === undefined &&
@@ -853,8 +1067,84 @@
       if (trimmed === 'Thinking' && contextEl.closest('[data-testid="model-selector-mode-row"]')) {
         return '思考';
       }
-      if (trimmed === 'Update' && baseVal === undefined && contextEl.closest('[data-testid="update-confirm-modal-confirm"]')) {
+      if (
+        trimmed === 'Update' &&
+        baseVal === undefined &&
+        contextEl.closest(
+          '[data-testid="update-confirm-modal-confirm"], [data-testid="plugin-updates-popover"], [data-testid="plugin-updates-row"], [data-testid="plugin-auto-updates-row"], [data-testid="plugin-detail-update-button"], [data-testid="bundle-detail"], [data-testid^="bundle-card-"]'
+        )
+      ) {
         return '更新';
+      }
+      if (
+        baseVal === undefined &&
+        contextEl.closest(
+          '[data-testid="plugin-updates-popover"], [data-testid="plugin-updates-row"], [data-testid="plugin-auto-updates-row"]'
+        )
+      ) {
+        if (trimmed === 'Updated') return '已更新';
+        if (trimmed === 'Added') return '已添加';
+        if (trimmed === 'Removed') return '已移除';
+      }
+      if (contextEl.closest('[data-testid="settings-sidebar"]')) {
+        if (trimmed === 'Preferences') return '偏好设置';
+        if (trimmed === 'Agent') return '智能体';
+        if (trimmed === 'System') return '系统';
+        if (trimmed === 'Voice') return '语音';
+        if (trimmed === 'Import') return '导入';
+      }
+      if (contextEl.closest('.settings-modal-container')) {
+        if (trimmed === 'Voice' && contextEl.tagName === 'H1') return '语音';
+        if (trimmed === 'Import' && (contextEl.tagName === 'H1' || contextEl.closest('[data-testid="settings-import-section"]'))) {
+          return '导入';
+        }
+        if (baseVal === undefined && trimmed === 'Language') return '语言';
+        if (baseVal === undefined && trimmed === 'Dictation') return '语音听写';
+      }
+      if (baseVal === undefined && contextEl.closest('[data-testid="plugin-source-caution-modal"]')) {
+        if (trimmed === 'Enable') return '启用';
+        if (trimmed === 'Continue') return '继续';
+      }
+      if (
+        trimmed === 'Enable' &&
+        baseVal === undefined &&
+        contextEl.closest('[data-testid="chat-automation-card"], [data-testid="chat-automation-card-enable"]')
+      ) {
+        return '启用';
+      }
+      if (
+        trimmed === 'Unpair' &&
+        baseVal === undefined &&
+        contextEl.closest('[data-testid="rc-status-popover"], [data-testid^="rc-device-row-"]')
+      ) {
+        return '取消配对';
+      }
+      if (
+        trimmed === 'Zoom' &&
+        baseVal === undefined &&
+        contextEl.closest('[data-testid="zoomable-media-viewport"], [data-testid="media-viewport-toolbar"], [data-testid="media-zoom-controls"]')
+      ) {
+        return '缩放';
+      }
+      if (
+        trimmed === 'Desktop' &&
+        baseVal === undefined &&
+        contextEl.closest('[data-testid="computer-subagent-app-group"], [data-testid="running-items-computer-subagents"]')
+      ) {
+        return '桌面';
+      }
+      if (trimmed === 'Go to' && baseVal === undefined) {
+        const pTxt = contextEl.parentElement ? contextEl.parentElement.textContent || '' : '';
+        if (pTxt.includes('Workspace > Restore to Snapshot') || pTxt.includes('工作区 > 恢复到快照')) {
+          return '前往';
+        }
+      }
+      if (baseVal === undefined && Object.prototype.hasOwnProperty.call(COST_POPOVER_LABEL_MAP, trimmed)) {
+        const pop = contextEl.closest('[role="dialog"], [data-radix-popper-content-wrapper], [data-floating-ui-portal]');
+        const popTxt = pop ? pop.textContent || '' : '';
+        if (popTxt && RE_COST_POPOVER_SENTINEL.test(popTxt)) {
+          return COST_POPOVER_LABEL_MAP[trimmed];
+        }
       }
       if (baseVal === undefined && contextEl.closest('[data-testid="image-diff-view"]')) {
         if (trimmed === 'Before') return '修改前';
@@ -1049,7 +1339,50 @@
         if (mItemsSel) return replaceTrimmed(raw, trimmed, '已选择 ' + mItemsSel[1] + ' 项');
         const mChatsSkip = trimmed.match(RE_CHATS_ALREADY_IMPORTED);
         if (mChatsSkip) return replaceTrimmed(raw, trimmed, '已有 ' + mChatsSkip[1] + ' 个会话导入过，已自动跳过。');
+        const mAutoUpdSetup = trimmed.match(RE_AUTO_UPDATED_SETUP);
+        if (mAutoUpdSetup) {
+          return replaceTrimmed(raw, trimmed, mAutoUpdSetup[1] + ' 个已自动更新 · ' + mAutoUpdSetup[2] + ' 个需要设置');
+        }
+        const mNAutoUpd = trimmed.match(RE_N_AUTO_UPDATED);
+        if (mNAutoUpd) return replaceTrimmed(raw, trimmed, mNAutoUpd[1] + ' 个已自动更新');
+        const mNAutoPlugSetup = trimmed.match(RE_N_AUTO_UPDATED_PLUGIN_SETUP);
+        if (mNAutoPlugSetup) return replaceTrimmed(raw, trimmed, mNAutoPlugSetup[1] + ' 个自动更新的插件需要设置');
+        const mNPlugAuto = trimmed.match(RE_N_PLUGINS_AUTO_UPDATED);
+        if (mNPlugAuto) return replaceTrimmed(raw, trimmed, mNPlugAuto[1] + ' 个插件已自动更新');
+        const mNPlugUpdAvail = trimmed.match(RE_N_PLUGIN_UPDATES_AVAIL);
+        if (mNPlugUpdAvail) return replaceTrimmed(raw, trimmed, '有 ' + mNPlugUpdAvail[1] + ' 项插件更新可用');
+        const mNUpdAvail = trimmed.match(RE_N_UPDATES_AVAIL);
+        if (mNUpdAvail) return replaceTrimmed(raw, trimmed, '有 ' + mNUpdAvail[1] + ' 项可用更新');
+        const mNUpdFail = trimmed.match(RE_N_UPDATES_FAILED);
+        if (mNUpdFail) return replaceTrimmed(raw, trimmed, mNUpdFail[1] + ' 项更新失败：' + mNUpdFail[2].trim());
+        const mNPlugAllBlk = trimmed.match(RE_N_PLUGINS_ALL_BLOCKED);
+        if (mNPlugAllBlk) {
+          return replaceTrimmed(raw, trimmed, mNPlugAllBlk[1] + ' 个插件。此组合包中的所有插件均已被组织策略阻止。');
+        }
+        const mNPlugRemBlk = trimmed.match(RE_N_PLUGINS_REM_BLOCKED);
+        if (mNPlugRemBlk) {
+          return replaceTrimmed(raw, trimmed, mNPlugRemBlk[1] + ' 个插件。其余插件已被组织策略阻止。');
+        }
+        const mNPlugSkip = trimmed.match(RE_N_PLUGINS_BLOCKED_SKIPPED);
+        if (mNPlugSkip) return replaceTrimmed(raw, trimmed, '已跳过 ' + mNPlugSkip[1] + ' 个被组织策略阻止的插件。');
+        const mNPlugOnly = trimmed.match(RE_N_PLUGINS_ONLY);
+        if (mNPlugOnly) return replaceTrimmed(raw, trimmed, mNPlugOnly[1] + ' 个插件' + (mNPlugOnly[2] ? '。' : ''));
+        const mNRem = trimmed.match(RE_N_REMOVED);
+        if (mNRem) return replaceTrimmed(raw, trimmed, '已移除 ' + mNRem[1] + ' 项');
+        const mNRemDev = trimmed.match(RE_N_REMOTE_DEVICES_CONN);
+        if (mNRemDev) return replaceTrimmed(raw, trimmed, '已有 ' + mNRemDev[1] + ' 台远程设备连接到此计算机。');
+        const mNCookies = trimmed.match(RE_N_COOKIES);
+        if (mNCookies) return replaceTrimmed(raw, trimmed, mNCookies[1] + ' 条 Cookie');
+        const mNApps = trimmed.match(RE_N_APPS);
+        if (mNApps) return replaceTrimmed(raw, trimmed, mNApps[1] + ' 个应用');
         return null;
+      }
+
+      if (c0 === 43) {
+        const mPlusAddRem = trimmed.match(RE_PLUS_ADDED_REMOVED);
+        if (mPlusAddRem) return replaceTrimmed(raw, trimmed, '+' + mPlusAddRem[1] + ' 新增 · ' + mPlusAddRem[2] + ' 移除');
+        const mPlusAdd = trimmed.match(RE_PLUS_ADDED);
+        if (mPlusAdd) return replaceTrimmed(raw, trimmed, '+' + mPlusAdd[1] + ' 新增');
       }
 
       if (
@@ -1083,6 +1416,33 @@
           return replaceTrimmed(raw, trimmed, mOrgBlock[1].trim() + ' 已被组织策略阻止');
         }
       }
+      if (trimmed.includes('be controlled by Computer Use')) {
+        const mCuBrowser = trimmed.match(RE_BROWSER_BLOCKED_BY_CU);
+        if (mCuBrowser) {
+          const tailLow = mCuBrowser[2].toLowerCase();
+          const tailZh = tailLow.includes('disabled by your organization')
+            ? '您的组织管理员已停用浏览器操作。'
+            : tailLow.includes('set up browser use')
+            ? '请在“浏览器设置”中配置浏览器操作以处理网页。'
+            : '浏览器操作当前无法处理网页。';
+          return replaceTrimmed(raw, trimmed, mCuBrowser[1].trim() + ' 无法由桌面操控控制。' + tailZh);
+        }
+      }
+      if (trimmed.endsWith('connected to this computer.')) {
+        const mDevConn = trimmed.match(RE_DEVICE_CONNECTED_COMPUTER);
+        if (mDevConn) {
+          return replaceTrimmed(raw, trimmed, mDevConn[1].trim() + ' 已连接到此计算机。');
+        }
+      }
+      if (trimmed.includes('· Connected ')) {
+        const mCliConn = trimmed.match(RE_CLIENT_CONNECTED_STATE);
+        if (mCliConn) {
+          const tailZh = mCliConn[3]
+            ? mCliConn[3] + (/^h/i.test(mCliConn[4]) ? ' 小时前连接' : ' 分钟前连接')
+            : '刚刚连接';
+          return replaceTrimmed(raw, trimmed, mCliConn[1].trim() + ' · ' + tailZh);
+        }
+      }
       if (c0 === 183) {
         return null;
       }
@@ -1098,6 +1458,14 @@
           const wsRaw = mSlowEmbed[1].trim();
           const wsZh = wsRaw === 'Workspace' ? '工作区' : lookupRawDict(wsRaw) || wsRaw;
           return replaceTrimmed(raw, trimmed, '内嵌加载受阻或较慢，请改在 ' + wsZh + ' 中打开。');
+        }
+        const mBringApps = trimmed.match(RE_BRING_FROM_CODING_APPS);
+        if (mBringApps) {
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            '将其他编程应用中的规则、技能、MCP 服务器及近期本地会话导入 ' + mBringApps[1].trim() + '。'
+          );
         }
       } else if (firstUpper === 'C') {
         const mChooseMode = trimmed.match(RE_CHOOSE_MODEL_FOR);
@@ -1150,6 +1518,34 @@
         if (mPermCmd && contextEl && contextEl.closest && contextEl.closest('[data-testid="permission-details-toggle"]')) {
           return replaceTrimmed(raw, trimmed, '命令：' + mPermCmd[1].trim());
         }
+        const mCacheRate = trimmed.match(RE_RATE_PER_1M_TOKENS);
+        if (mCacheRate) return replaceTrimmed(raw, trimmed, '缓存：' + mCacheRate[2].trim() + ' / 1M tokens');
+        const mCfgEnv = trimmed.match(RE_CONFIG_REMOTE_ENVIRONMENTS);
+        if (mCfgEnv) {
+          const surfRaw = mCfgEnv[1].trim();
+          const surfZh = surfRaw === 'Cloud' ? '云端' : surfRaw === 'Remote' ? '远程' : lookupRawDict(surfRaw) || surfRaw;
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            '配置本地和 ' + surfZh + ' 环境的远程控制、网络密钥、环境变量与运行时设置。'
+          );
+        }
+        const mConfirmIn = trimmed.match(RE_CONFIRM_ACTION_IN);
+        if (mConfirmIn) return replaceTrimmed(raw, trimmed, '确认 ' + mConfirmIn[1].trim() + ' 中的操作');
+        const mConnAgo = trimmed.match(RE_CONNECTED_AGO);
+        if (mConnAgo) {
+          return replaceTrimmed(raw, trimmed, mConnAgo[1] + (/^h/i.test(mConnAgo[2]) ? ' 小时前连接' : ' 分钟前连接'));
+        }
+        const mConvTitle = trimmed.match(RE_CONVERSATION_TITLE);
+        if (mConvTitle) return replaceTrimmed(raw, trimmed, '所属对话：' + mConvTitle[1].trim());
+        const mCostSum = trimmed.match(RE_COST_SUMMARY);
+        if (mCostSum) return replaceTrimmed(raw, trimmed, '费用摘要：' + mCostSum[1].trim());
+        const mCostSecC = trimmed.match(RE_COST_SECTION_HEADER);
+        if (mCostSecC) return replaceTrimmed(raw, trimmed, '累计总计（' + mCostSecC[2] + '）');
+        const mImpNSites = trimmed.match(RE_COULDNT_IMPORT_N_SITES);
+        if (mImpNSites) return replaceTrimmed(raw, trimmed, '无法导入 ' + mImpNSites[1] + ' 个网站的 Cookie，请重试。');
+        const mImpSiteRetry = trimmed.match(RE_COULDNT_IMPORT_SITE_RETRY);
+        if (mImpSiteRetry) return replaceTrimmed(raw, trimmed, '无法导入 ' + mImpSiteRetry[1].trim() + ' 的 Cookie，请重试。');
       } else if (firstUpper === 'S') {
         const mSignInSurf = trimmed.match(RE_SIGN_IN_SURFACE);
         if (mSignInSurf) {
@@ -1163,10 +1559,15 @@
         if (mSignInUse) {
           return replaceTrimmed(raw, trimmed, '登录后即可使用 ' + mSignInUse[1].trim() + '！');
         }
+        const mSignInApp = trimmed.match(RE_SIGN_IN_TO_APP);
+        if (mSignInApp) {
+          return replaceTrimmed(raw, trimmed, '登录 ' + mSignInApp[1].trim());
+        }
         const mSettingsBar = trimmed.match(RE_SETTINGS_TITLE_BAR);
         if (mSettingsBar && contextEl && contextEl.closest && contextEl.closest('[data-testid="settings-title-bar-text"]')) {
           const secRaw = mSettingsBar[1].trim();
-          return replaceTrimmed(raw, trimmed, '系统设置 - ' + (lookupRawDict(secRaw) || secRaw));
+          const secZh = secRaw === 'Voice' ? '语音' : secRaw === 'Import' ? '导入' : lookupRawDict(secRaw) || secRaw;
+          return replaceTrimmed(raw, trimmed, '系统设置 - ' + secZh);
         }
         const mSeeAll = trimmed.match(RE_SEE_ALL);
         if (mSeeAll) return replaceTrimmed(raw, trimmed, '查看全部 (' + mSeeAll[1] + ')');
@@ -1199,11 +1600,31 @@
         }
         const mSearchGoogle = trimmed.match(RE_SEARCH_GOOGLE);
         if (mSearchGoogle) return replaceTrimmed(raw, trimmed, '使用 Google 搜索“' + mSearchGoogle[1] + '”');
+        const mSearchDomain = trimmed.match(RE_SEARCH_DOMAIN_FOR);
+        if (mSearchDomain) {
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            (mSearchDomain[1] === 'Searching' ? '正在 ' : '已在 ') + mSearchDomain[2] + ' 中搜索“' + mSearchDomain[3] + '”'
+          );
+        }
+        const mSendIn = trimmed.match(RE_SEND_IN_APP);
+        if (mSendIn) return replaceTrimmed(raw, trimmed, '在 ' + mSendIn[1].trim() + ' 中发送');
+        const mShareIn = trimmed.match(RE_SHARE_IN_APP);
+        if (mShareIn) return replaceTrimmed(raw, trimmed, '在 ' + mShareIn[1].trim() + ' 中分享');
+        const mSetupPlugN = trimmed.match(RE_SETUP_REQ_UPDATING_PLUGINS);
+        if (mSetupPlugN) return replaceTrimmed(raw, trimmed, '需要完成设置以完成 ' + mSetupPlugN[1] + ' 个插件的更新');
+        const mSetupPlugName = trimmed.match(RE_SETUP_REQ_UPDATING_NAME);
+        if (mSetupPlugName) return replaceTrimmed(raw, trimmed, '需要完成设置以完成“' + mSetupPlugName[1].trim() + '”的更新');
+        const mCostSecS = trimmed.match(RE_COST_SECTION_HEADER);
+        if (mCostSecS) return replaceTrimmed(raw, trimmed, '子智能体（' + mCostSecS[2] + '）');
         const mSysDef = trimmed.match(RE_SYSTEM_DEFAULT_APP);
         if (mSysDef) return replaceTrimmed(raw, trimmed, '系统默认（' + mSysDef[1].trim() + '）');
         const activeSearch = translateEphemeralActive(trimmed, contextEl);
         if (activeSearch) return replaceTrimmed(raw, trimmed, activeSearch);
       } else if (firstUpper === 'P') {
+        const mPurchaseIn = trimmed.match(RE_PURCHASE_IN_APP);
+        if (mPurchaseIn) return replaceTrimmed(raw, trimmed, '在 ' + mPurchaseIn[1].trim() + ' 中购买');
         const mPluginsEnv = trimmed.match(RE_PLUGINS_ENV);
         if (mPluginsEnv) {
           const envRaw = mPluginsEnv[1].trim();
@@ -1230,6 +1651,8 @@
           if (mMoveGrp) return replaceTrimmed(raw, trimmed, '移至分组：' + mMoveGrp[1].trim());
           const mManageApp = trimmed.match(RE_MANAGE_APP_SETTINGS);
           if (mManageApp) return replaceTrimmed(raw, trimmed, '管理 ' + mManageApp[1].trim() + ' 的应用设置。');
+          const mMaxAttach = trimmed.match(RE_MAX_ATTACHMENTS_REACHED);
+          if (mMaxAttach) return replaceTrimmed(raw, trimmed, '已达到 ' + mMaxAttach[1] + ' 个附件上限');
         }
         const mNamed = trimmed.match(RE_NAMED_LIMIT_RESETS);
         if (mNamed) {
@@ -1249,6 +1672,16 @@
           if (mWorked) return replaceTrimmed(raw, trimmed, '已工作 ' + mWorked[1]);
         }
       } else if (firstUpper === 'T') {
+        const mCostInline = trimmed.match(RE_COST_INLINE_SUMMARY);
+        if (mCostInline) {
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            (mCostInline[1] === 'Turn' ? '本轮：' : '总计：') + mCostInline[2] + (mCostInline[3] ? ' ' + mCostInline[3] : '')
+          );
+        }
+        const mCostSecT = trimmed.match(RE_COST_SECTION_HEADER);
+        if (mCostSecT) return replaceTrimmed(raw, trimmed, '本轮（' + mCostSecT[2] + '）');
         const mEffortFor = trimmed.match(RE_THINKING_EFFORT_FOR);
         if (mEffortFor) return replaceTrimmed(raw, trimmed, mEffortFor[1].trim() + ' 的思考强度');
         const mTakeCtrl = trimmed.match(RE_TAKE_CONTROL_OF);
@@ -1299,6 +1732,8 @@
         const mQuotaT = translateQuotaExhaustedZh(trimmed);
         if (mQuotaT) return replaceTrimmed(raw, trimmed, mQuotaT);
       } else if (firstUpper === 'F') {
+        const mFgIn = trimmed.match(RE_FOREGROUND_ACTION_IN);
+        if (mFgIn) return replaceTrimmed(raw, trimmed, mFgIn[1].trim() + ' 中的前台操作');
         const mFoundComp = trimmed.match(RE_FOUND_ON_COMPUTER);
         if (mFoundComp) {
           return replaceTrimmed(raw, trimmed, '在本机检测到 ' + mFoundComp[1].trim() + '。');
@@ -1307,12 +1742,65 @@
         if (mSwarmFrom && (isSwarmFrame || mSwarmFrom[1].startsWith('@'))) {
           return replaceTrimmed(raw, trimmed, '来自 ' + mSwarmFrom[1]);
         }
+      } else if (firstUpper === 'H') {
+        const mHdrPos = trimmed.match(RE_HEADER_POS_FIELD);
+        if (mHdrPos) {
+          return replaceTrimmed(raw, trimmed, '标头 ' + mHdrPos[1] + (mHdrPos[2].toLowerCase() === 'name' ? ' 名称' : ' 值'));
+        }
       } else if (firstUpper === 'I') {
+        const mInRate = trimmed.match(RE_RATE_PER_1M_TOKENS);
+        if (mInRate) return replaceTrimmed(raw, trimmed, '输入：' + mInRate[2].trim() + ' / 1M tokens');
+        const mIncBund = trimmed.match(RE_INCLUDE_PLUGIN_BUNDLE);
+        if (mIncBund) return replaceTrimmed(raw, trimmed, '在组合包中包含 ' + mIncBund[1].trim());
+        const mImpCookEmpty = trimmed.match(RE_IMPORTED_COOKIES_SITE_EMPTY);
+        if (mImpCookEmpty) {
+          const prof = mImpCookEmpty[3] ? '（' + mImpCookEmpty[3].trim() + '）' : ' ';
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            '已从 Chrome' + prof + '为 ' + mImpCookEmpty[2].trim() + ' 导入 ' + mImpCookEmpty[1] + ' 条 Cookie；未在 Chrome 中找到 ' + mImpCookEmpty[4].trim() + ' 的 Cookie。'
+          );
+        }
+        const mImpCookFail = trimmed.match(RE_IMPORTED_COOKIES_FAILED_SITES);
+        if (mImpCookFail) {
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            '已为 ' + mImpCookFail[2] + ' 个网站导入 ' + mImpCookFail[1] + ' 条 Cookie；无法导入 ' + mImpCookFail[3].trim() + '。'
+          );
+        }
+        const mImpCookRel = trimmed.match(RE_IMPORTED_COOKIES_RELOADED);
+        if (mImpCookRel) {
+          const prof = mImpCookRel[2] ? '（' + mImpCookRel[2].trim() + '）' : ' ';
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            '已从 Chrome' + prof + '导入 ' + mImpCookRel[1] + ' 条 Cookie 并重新加载 ' + mImpCookRel[3].trim() + '。'
+          );
+        }
+        const mImpCookSite = trimmed.match(RE_IMPORTED_COOKIES_FOR_SITE);
+        if (mImpCookSite) {
+          const prof = mImpCookSite[3] ? '（' + mImpCookSite[3].trim() + '）' : ' ';
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            '已从 Chrome' + prof + '为 ' + mImpCookSite[2].trim() + ' 导入 ' + mImpCookSite[1] + ' 条 Cookie。'
+          );
+        }
+        const mImpCookChrome = trimmed.match(RE_IMPORTED_COOKIES_FROM_CHROME);
+        if (mImpCookChrome) {
+          const prof = mImpCookChrome[2] ? '（' + mImpCookChrome[2].trim() + '）' : ' ';
+          return replaceTrimmed(raw, trimmed, '已从 Chrome' + prof + '导入 ' + mImpCookChrome[1] + ' 条 Cookie。');
+        }
+        const mImpCookOnly = trimmed.match(RE_IMPORTED_COOKIES_ONLY);
+        if (mImpCookOnly) return replaceTrimmed(raw, trimmed, '已导入 ' + mImpCookOnly[1] + ' 条 Cookie。');
         const mImpDone = trimmed.match(RE_IMPORTED_N_ITEMS);
         if (mImpDone) {
           return replaceTrimmed(raw, trimmed, '已将 ' + mImpDone[1] + ' 项内容导入 Antigravity。');
         }
       } else if (firstUpper === 'N') {
+        const mNewVer = trimmed.match(RE_NEW_VERSION);
+        if (mNewVer) return replaceTrimmed(raw, trimmed, '新版本 ' + mNewVer[1].trim());
         const mNoConn = trimmed.match(RE_NO_CONNECTORS_MATCH);
         if (mNoConn) {
           return replaceTrimmed(raw, trimmed, '没有匹配“' + mNoConn[1] + '”的连接器');
@@ -1336,6 +1824,10 @@
           return replaceTrimmed(raw, trimmed, '永不允许 ' + mNeverAllow[1].trim());
         }
       } else if (firstUpper === 'O') {
+        const mOutRate = trimmed.match(RE_RATE_PER_1M_TOKENS);
+        if (mOutRate) return replaceTrimmed(raw, trimmed, '输出：' + mOutRate[2].trim() + ' / 1M tokens');
+        const mOpenAuto = trimmed.match(RE_OPEN_AUTOMATION_DETAILS);
+        if (mOpenAuto) return replaceTrimmed(raw, trimmed, '打开自动化任务“' + mOpenAuto[1].trim() + '”详情');
         const mOpenSub = trimmed.match(RE_OPEN_SUBAGENT);
         if (mOpenSub) return replaceTrimmed(raw, trimmed, '打开子智能体：' + mOpenSub[1].trim());
         const mOpenHandle = trimmed.match(RE_SWARM_OPEN_HANDLE);
@@ -1356,10 +1848,17 @@
           return replaceTrimmed(raw, trimmed, '打开 ' + mOpenPanel[1].trim() + ' 面板');
         }
       } else if (firstUpper === 'G') {
+        const mCostSecG = trimmed.match(RE_COST_SECTION_HEADER);
+        if (mCostSecG) return replaceTrimmed(raw, trimmed, '总计（' + mCostSecG[2] + '）');
         const mGoBoard = trimmed.match(RE_SWARM_GOTO_SEQ);
         if (mGoBoard) return replaceTrimmed(raw, trimmed, '跳转到看板中的 #' + mGoBoard[1]);
       } else if (firstUpper === 'E' || firstUpper === 'R' || firstUpper === 'L') {
         if (firstUpper === 'E') {
+          const mExpIn = trimmed.match(RE_EXPIRES_IN);
+          if (mExpIn) {
+            const durZh = formatExpiryDurationZh(mExpIn[1]);
+            return replaceTrimmed(raw, trimmed, '将于 ' + durZh + (RE_HAS_CJK.test(durZh.slice(-1)) ? '后过期' : ' 后过期'));
+          }
           const mExportPct = trimmed.match(RE_SWARM_EXPORTING_PCT);
           if (mExportPct) return replaceTrimmed(raw, trimmed, '正在导出 ' + mExportPct[1] + '%');
           const mOauthField = trimmed.match(RE_OAUTH_ENTER_FIELD);
@@ -1370,6 +1869,30 @@
           if (mLoadEarlier) return replaceTrimmed(raw, trimmed, '正在加载更早的发言…（还有 ' + mLoadEarlier[1] + ' 条更早）');
         }
         if (firstUpper === 'R') {
+          const mRemActive = trimmed.match(RE_REMOTE_ACTIVE_COUNT);
+          if (mRemActive) return replaceTrimmed(raw, trimmed, '远程设备活跃 (' + mRemActive[1] + ')');
+          const mRemPlugBlk = trimmed.match(RE_REMAINING_PLUGINS_BLOCKED_REASON);
+          if (mRemPlugBlk) {
+            return replaceTrimmed(raw, trimmed, '此组合包中的其余插件均已被组织策略阻止：' + mRemPlugBlk[1].trim());
+          }
+          const mRemHdr = trimmed.match(RE_REMOVE_HEADER_POS);
+          if (mRemHdr) return replaceTrimmed(raw, trimmed, '移除标头 ' + mRemHdr[1]);
+          const mRemWithUpd = trimmed.match(RE_REMOVED_WITH_UPDATE_IN);
+          if (mRemWithUpd) return replaceTrimmed(raw, trimmed, '已随组合包 ' + mRemWithUpd[1].trim() + ' 更新移除');
+          const mResEnv = trimmed.match(RE_RESUME_ENV_LOAD);
+          if (mResEnv) {
+            return replaceTrimmed(
+              raw,
+              trimmed,
+              (mResEnv[1] === 'Resuming' ? '正在恢复环境以加载 ' : '恢复环境以加载 ') + mResEnv[2].trim()
+            );
+          }
+          const mRetryLoad = trimmed.match(RE_RETRY_LOADING_ITEM);
+          if (mRetryLoad) return replaceTrimmed(raw, trimmed, '重试加载 ' + mRetryLoad[1].trim());
+          const mRetryUpd = trimmed.match(RE_RETRY_UPDATING_NAME);
+          if (mRetryUpd) return replaceTrimmed(raw, trimmed, '重试更新“' + mRetryUpd[1].trim() + '”');
+          const mRevSetup = trimmed.match(RE_REVIEW_SETUP_FOR);
+          if (mRevSetup) return replaceTrimmed(raw, trimmed, '检查“' + mRevSetup[1].trim() + '”的设置');
           const mReorderMsg = trimmed.match(RE_REORDER_MSG);
           if (mReorderMsg) {
             return replaceTrimmed(raw, trimmed, '调整顺序：' + mReorderMsg[1].trim());
@@ -1437,6 +1960,8 @@
           }
         }
       } else if (firstUpper === 'D') {
+        const mDelInApp = trimmed.match(RE_DELETE_IN_APP);
+        if (mDelInApp) return replaceTrimmed(raw, trimmed, '在 ' + mDelInApp[1].trim() + ' 中删除');
         const mDirectLimits = trimmed.match(RE_DIRECT_UPLOAD_LIMITS);
         if (mDirectLimits) {
           return replaceTrimmed(
@@ -1481,6 +2006,84 @@
           return replaceTrimmed(raw, trimmed, '已由 ' + mVerBy[1].trim() + ' 核验');
         }
       } else if (firstUpper === 'U') {
+        const mUnableImg = trimmed.match(RE_UNABLE_LOAD_IMAGE);
+        if (mUnableImg) return replaceTrimmed(raw, trimmed, '无法加载图片：' + mUnableImg[1].trim());
+        const mUnpairDev = trimmed.match(RE_UNPAIR_DEVICE_ID);
+        if (mUnpairDev) {
+          return replaceTrimmed(raw, trimmed, '取消配对 ' + mUnpairDev[1].trim() + ' (' + mUnpairDev[2].trim() + ')');
+        }
+        const mUpdAllPlug = trimmed.match(RE_UPDATE_ALL_PLUGINS);
+        if (mUpdAllPlug) return replaceTrimmed(raw, trimmed, '更新全部 ' + mUpdAllPlug[1] + ' 个插件');
+        const mUpdOfFail = trimmed.match(RE_UPDATED_OF_FAILED);
+        if (mUpdOfFail) {
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            '已更新 ' + mUpdOfFail[1] + ' / ' + mUpdOfFail[2] + ' 个，' + mUpdOfFail[3] + ' 个失败：' + mUpdOfFail[4].trim()
+          );
+        }
+        const mUpdPlugPark = trimmed.match(RE_UPDATED_PLUGINS_PARKED);
+        if (mUpdPlugPark) {
+          return replaceTrimmed(raw, trimmed, '已更新 ' + mUpdPlugPark[1] + ' 个插件；' + mUpdPlugPark[2] + ' 个已暂停待审查更改');
+        }
+        const mUpdNPlug = trimmed.match(RE_UPDATED_N_PLUGINS);
+        if (mUpdNPlug) return replaceTrimmed(raw, trimmed, '已更新 ' + mUpdNPlug[1] + ' 个插件');
+        const mUpdSitesEmpty = trimmed.match(RE_UPDATED_SITES_NO_COOKIES);
+        if (mUpdSitesEmpty) {
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            '已更新 ' + mUpdSitesEmpty[1] + ' 个网站；未在 Chrome 中找到 ' + mUpdSitesEmpty[2].trim() + ' 的 Cookie。'
+          );
+        }
+        const mUpdSitesFail = trimmed.match(RE_UPDATED_SITES_FAILED);
+        if (mUpdSitesFail) {
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            '已更新 ' + mUpdSitesFail[1] + ' 个网站；无法导入 ' + mUpdSitesFail[2].trim() + '。'
+          );
+        }
+        const mUpdNSites = trimmed.match(RE_UPDATED_N_SITES);
+        if (mUpdNSites) return replaceTrimmed(raw, trimmed, '已更新 ' + mUpdNSites[1] + ' 个网站。');
+        const mUpdNamePaused = trimmed.match(RE_UPDATED_NAME_PAUSED);
+        if (mUpdNamePaused) return replaceTrimmed(raw, trimmed, '已更新“' + mUpdNamePaused[1].trim() + '”；已暂停待审查更改');
+        const mUpdNameVer = trimmed.match(RE_UPDATED_NAME_TO_VER);
+        if (mUpdNameVer) {
+          return replaceTrimmed(raw, trimmed, '已将“' + mUpdNameVer[1].trim() + '”更新至 ' + mUpdNameVer[2].trim());
+        }
+        const mUpdInBund = trimmed.match(RE_UPDATED_IN_BUNDLE);
+        if (mUpdInBund) return replaceTrimmed(raw, trimmed, '已在组合包 ' + mUpdInBund[1].trim() + ' 中更新');
+        const mUpdWithBund = trimmed.match(RE_UPDATED_WITH_BUNDLE);
+        if (mUpdWithBund) return replaceTrimmed(raw, trimmed, '已随组合包 ' + mUpdWithBund[1].trim() + ' 一同更新');
+        const mUsingCompAppsThink = trimmed.match(RE_USING_COMP_APPS_THINKING);
+        if (mUsingCompAppsThink) {
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            '正在操控桌面 · ' +
+              mUsingCompAppsThink[1].trim() +
+              ' · 思考中' +
+              (mUsingCompAppsThink[2] ? ' (' + mUsingCompAppsThink[2] + 's)' : '') +
+              '…'
+          );
+        }
+        const mUsingCompThinkSec = trimmed.match(RE_USING_COMP_THINKING_SEC);
+        if (mUsingCompThinkSec) {
+          return replaceTrimmed(raw, trimmed, '正在操控桌面 · 思考中 (' + mUsingCompThinkSec[1] + 's)…');
+        }
+        const mUsingCompAppsIntent = trimmed.match(RE_USING_COMP_APPS_INTENT);
+        if (mUsingCompAppsIntent) {
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            '正在操控桌面 · ' + mUsingCompAppsIntent[1].trim() + ' · ' + mUsingCompAppsIntent[2].trim()
+          );
+        }
+        const mUsingCompTail = trimmed.match(RE_USING_COMP_TAIL);
+        if (mUsingCompTail) return replaceTrimmed(raw, trimmed, '正在操控桌面 · ' + mUsingCompTail[1].trim());
+        const mUsingCompSec = trimmed.match(RE_USING_COMP_SEC);
+        if (mUsingCompSec) return replaceTrimmed(raw, trimmed, '正在操控桌面 (' + mUsingCompSec[1] + 's)');
         const mUntilTomorrow = trimmed.match(RE_UNTIL_TOMORROW);
         if (mUntilTomorrow) {
           return replaceTrimmed(raw, trimmed, '推迟至明天 ' + mUntilTomorrow[1].trim() + '。');
@@ -1506,11 +2109,47 @@
           return replaceTrimmed(raw, trimmed, '取消信任 ' + mUntrustPath[1].trim());
         }
       } else if (firstUpper === 'Z') {
+        const mZoomFit = trimmed.match(RE_ZOOM_RESET_FIT);
+        if (mZoomFit) return replaceTrimmed(raw, trimmed, '缩放 ' + mZoomFit[1] + '，重置为适应窗口');
         const mZip = trimmed.match(RE_ZIPPING_FOLDER);
         if (mZip) {
           return replaceTrimmed(raw, trimmed, '正在打包 ' + mZip[1] + '…');
         }
       } else if (firstUpper === 'Y') {
+        const mVoiceProxy = trimmed.match(RE_VOICE_PROXY_BLOCKED);
+        if (mVoiceProxy) {
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            '当前网络代理拦截了语音听写服务。请联系管理员放行至 ' + mVoiceProxy[1].trim() + ' 的连接。'
+          );
+        }
+        const mVoiceHttp2Tls = trimmed.match(RE_VOICE_NET_HTTP2_TLS);
+        if (mVoiceHttp2Tls) {
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            '当前网络拦截了语音听写服务。请联系管理员放行至 ' +
+              mVoiceHttp2Tls[1].trim() +
+              ' 的 HTTP/2 连接，并将其排除在 TLS 检查之外。'
+          );
+        }
+        const mVoiceHttp2 = trimmed.match(RE_VOICE_NET_HTTP2);
+        if (mVoiceHttp2) {
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            '当前网络拦截了语音听写服务。请联系管理员放行至 ' + mVoiceHttp2[1].trim() + ' 的 HTTP/2 连接。'
+          );
+        }
+        const mVoiceTls = trimmed.match(RE_VOICE_NET_TLS);
+        if (mVoiceTls) {
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            '当前网络拦截了语音听写服务。请联系管理员将 ' + mVoiceTls[1].trim() + ' 排除在 TLS 检查之外。'
+          );
+        }
         const mAttachUpTo = trimmed.match(RE_ATTACH_UP_TO_FILES);
         if (mAttachUpTo) {
           return replaceTrimmed(raw, trimmed, '每条消息最多可附加 ' + mAttachUpTo[1] + ' 个文件。');
@@ -1560,6 +2199,70 @@
         const mQuotaY = translateQuotaExhaustedZh(trimmed);
         if (mQuotaY) return replaceTrimmed(raw, trimmed, mQuotaY);
       } else if (firstUpper === 'A') {
+        const mAddBundInst = trimmed.match(RE_ADD_BUNDLE_INSTALLS);
+        if (mAddBundInst) {
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            '添加组合包将安装 ' + mAddBundInst[1] + ' 个插件' + (mAddBundInst[2] ? '；您已安装的插件将保持不变。' : '。')
+          );
+        }
+        const mAddedSrvFail = trimmed.match(RE_ADDED_SERVER_FAILED);
+        if (mAddedSrvFail) {
+          return replaceTrimmed(raw, trimmed, '已添加“' + mAddedSrvFail[1].trim() + '”，但未能启动');
+        }
+        const mAddedUpdIn = trimmed.match(RE_ADDED_WITH_UPDATE_IN);
+        if (mAddedUpdIn) {
+          return replaceTrimmed(raw, trimmed, '已随组合包 ' + mAddedUpdIn[1].trim() + ' 更新添加');
+        }
+        const mAllPlugBlkReason = trimmed.match(RE_ALL_PLUGINS_BLOCKED_REASON);
+        if (mAllPlugBlkReason) {
+          return replaceTrimmed(raw, trimmed, '此组合包中的所有插件均已被组织策略阻止：' + mAllPlugBlkReason[1].trim());
+        }
+        const mAllowDur = trimmed.match(RE_ALLOW_FOR_DURATION);
+        if (mAllowDur) {
+          return replaceTrimmed(raw, trimmed, '允许 ' + mAllowDur[1] + (/^h/i.test(mAllowDur[2]) ? ' 小时' : ' 分钟'));
+        }
+        const mAlsoSaved = trimmed.match(RE_ALSO_SAVED_IN);
+        if (mAlsoSaved) return replaceTrimmed(raw, trimmed, '也已保存在 ' + mAlsoSaved[1].trim());
+        const mAlwaysNoApp = trimmed.match(RE_ALWAYS_NOT_OFFERED_APP);
+        if (mAlwaysNoApp) {
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            '无法为 ' + mAlwaysNoApp[1].trim() + ' 提供“始终允许”：它以独立可执行文件运行，不包含应用包。'
+          );
+        }
+        const mMcpUrlDup = trimmed.match(RE_MCP_URL_ALREADY_CONFIGURED);
+        if (mMcpUrlDup) {
+          return replaceTrimmed(raw, trimmed, '已存在使用此 URL 的 MCP 服务器：' + mMcpUrlDup[1].trim() + '。');
+        }
+        const mAutoDualWs = trimmed.match(RE_AUTO_CREATE_DUAL_WS);
+        if (mAutoDualWs) {
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            '开始对话时自动创建新的 ' +
+              mAutoDualWs[1].trim() +
+              ' 和 ' +
+              mAutoDualWs[2].trim() +
+              ' 工作区' +
+              (mAutoDualWs[3] ? '，并复用 ' + mAutoDualWs[3].trim() : '')
+          );
+        }
+        const mAutoSingleWs = trimmed.match(RE_AUTO_CREATE_SINGLE_WS);
+        if (mAutoSingleWs) {
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            '开始对话时自动创建新的 ' +
+              mAutoSingleWs[1].trim() +
+              ' 工作区' +
+              (mAutoSingleWs[2] ? '，并复用 ' + mAutoSingleWs[2].trim() : '')
+          );
+        }
+        const mAlwaysPat = trimmed.match(RE_ALWAYS_ALLOW_PATTERN);
+        if (mAlwaysPat) return replaceTrimmed(raw, trimmed, "始终允许 '" + mAlwaysPat[1] + "'");
         const mAcceptInv = trimmed.match(RE_INVITE_ACTION_TO);
         if (mAcceptInv) {
           return replaceTrimmed(raw, trimmed, '接受对 ' + mAcceptInv[2].trim() + ' 的邀请');
@@ -1615,6 +2318,12 @@
           if (base) {
             const baseZh = resolveContextualDictTranslation(base, contextEl, lookupRawDict(base), false) || base;
             return replaceTrimmed(raw, trimmed, baseZh + '（实验性）');
+          }
+        }
+        if (RE_SUFFIX_ARCHIVED.test(trimmed)) {
+          const base = trimmed.replace(RE_SUFFIX_ARCHIVED, '').trim();
+          if (base) {
+            return replaceTrimmed(raw, trimmed, base + '（已归档）');
           }
         }
       }

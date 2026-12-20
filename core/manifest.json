@@ -57,8 +57,8 @@
       "bytes": 46212
     },
     "i18n.json": {
-      "sha256": "ff5ec8c41591a4efd473742e5e02e5fdbb4f9faee83433ccd2e6ef3b40436347",
-      "bytes": 168605
+      "sha256": "25c9edcae0be386c3148136b695fa7c21ab894e9ab1cec6e64373ac98507e923",
+      "bytes": 187319
     },
     "installer/cdp-launch.mjs": {
       "sha256": "f6933b49b8278515dea08f85810ae1e466b49c21fa1f161b7644ca16147cfcd7",
@@ -109,8 +109,8 @@
       "bytes": 53219
     },
     "runtime/60-i18n-engine.js": {
-      "sha256": "3abde34146ef5a9880778a665ee27e9d9fc916db8fef7e853e1a1d8cb642acd6",
-      "bytes": 101952
+      "sha256": "65bd91a3cb11f79f6399f7c8b78afe7cff2afa770052e61027522a14dbae782b",
+      "bytes": 143631
     },
     "runtime/65-activity-view.js": {
       "sha256": "c00101219a4a82bef317b43440b8fe33b2fec47b1040674cf26c2977ae128ca2",
@@ -121,8 +121,8 @@
       "bytes": 81515
     },
     "runtime/70-prompt-suggestions.js": {
-      "sha256": "6eb2e72820675b475aa1324f160a88984861aaa387e5bb1137d7364c919c8e26",
-      "bytes": 77661
+      "sha256": "5c3ff791b7f0674dbf76628fb689fb529b403197a0029f9f16ea8c3e24143ebb",
+      "bytes": 78477
     },
     "runtime/75-settings-ui.js": {
       "sha256": "4bf0c7faa72d48db89a71e35e1fc668f528269f00115867ebcfbad41cb8d2f0a",
