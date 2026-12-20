@@ -153,6 +153,30 @@ test('parseAgyModelsOutput parses Antigravity 2.36.0+ single-tab columns, filter
   const oss = families.find((f) => f.key === 'gpt-oss-120b');
   assert.ok(oss);
   assert.equal(oss.singleId, 'gpt-oss-120b-medium');
+
+  // Unnumbered Gemini names (Gemini Helium / Gemini Hydrogen / Gemini Carbon) pin Helium first and fall back to Hydrogen
+  const rawWithHelium = [
+    'gemini-4-carbon-high\tGemini Carbon (High)',
+    'gemini-4-hydrogen-low\tGemini Hydrogen (Low)',
+    'gemini-4-hydrogen-medium\tGemini Hydrogen (Medium)',
+    'gemini-helium-high\tGemini Helium (High)',
+    'gemini-helium-low\tGemini Helium (Low)',
+    'gemini-pro-orchestrator\tOrchestrator (Carbon)'
+  ].join('\n');
+  const famHelium = parseAgyModelsOutput(rawWithHelium);
+  assert.equal(famHelium[0].name, 'Gemini Helium');
+  assert.equal(famHelium[0].recommended, true);
+  assert.equal(famHelium[0].defaultEffort, 'Low');
+
+  const rawNoHelium = [
+    'gemini-4-carbon-high\tGemini Carbon (High)',
+    'gemini-4-hydrogen-low\tGemini Hydrogen (Low)',
+    'gemini-4-hydrogen-medium\tGemini Hydrogen (Medium)'
+  ].join('\n');
+  const famHydrogen = parseAgyModelsOutput(rawNoHelium);
+  assert.equal(famHydrogen[0].name, 'Gemini Hydrogen');
+  assert.equal(famHydrogen[0].recommended, true);
+  assert.equal(famHydrogen[0].defaultEffort, 'Low');
 });
 
 test('deriveEffortFromModelId maps model ID suffixes to valid agy --effort flags', () => {

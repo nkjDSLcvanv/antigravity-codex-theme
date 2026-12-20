@@ -195,7 +195,8 @@ export function parseAgyModelsOutput(rawOutput, { includeOrchestrator = false } 
 
   const familyValues = Array.from(familyMap.values());
   const recFam =
-    familyValues.find((f) => /gemini\s*4\s*hydrogen/i.test(f.name)) ||
+    familyValues.find((f) => /gemini(?:\s*4)?\s*helium/i.test(f.name)) ||
+    familyValues.find((f) => /gemini(?:\s*4)?\s*hydrogen/i.test(f.name)) ||
     familyValues.find((f) => /gemini\s*3\.8\s*flash/i.test(f.name));
   if (recFam) recFam.recommended = true;
 

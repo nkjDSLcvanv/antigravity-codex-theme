@@ -1,6 +1,6 @@
 {
   "name": "antigravity-codex-theme",
-  "version": "1.6.2",
+  "version": "1.6.3",
   "minNodeVersion": "22.13.0",
   "fullMetricsNodeVersion": "22.13.0",
   "files": {
@@ -25,12 +25,12 @@
       "bytes": 2218
     },
     "daemon/paths.mjs": {
-      "sha256": "52398f2137e6477daf93e5e54fc2ab68529f335cc29fce010e9f391e7c35df5f",
+      "sha256": "ff5fa7d27c11f9064fccfec8bb47b6cfbdabebcb2ca949e1fdf734837fa36544",
       "bytes": 29017
     },
     "daemon/prompt-suggest.mjs": {
-      "sha256": "7bfceff33a354c0cb52652224a3abc030ff60c5b6304f49703cef3fad3b58f57",
-      "bytes": 72306
+      "sha256": "a6aca150b72a1819acba37f0a529f79a809c5a72384f43a9c9758592c388d460",
+      "bytes": 72385
     },
     "daemon/protobuf.mjs": {
       "sha256": "b8424744ae867c6265c649d731572e9334e8d053840f0c99a94167a29019baa1",
@@ -57,11 +57,11 @@
       "bytes": 46212
     },
     "i18n.json": {
-      "sha256": "e69c6a5b9cb97ec8541e77dc3cddcc33584476d5d9feecf36df9a1085d50e7b4",
-      "bytes": 168061
+      "sha256": "ff5ec8c41591a4efd473742e5e02e5fdbb4f9faee83433ccd2e6ef3b40436347",
+      "bytes": 168605
     },
     "installer/cdp-launch.mjs": {
-      "sha256": "0eb6ecc59944c17ee34783ec35829f1e76abe6a9edf832460bccd24bb6f1d8e2",
+      "sha256": "f6933b49b8278515dea08f85810ae1e466b49c21fa1f161b7644ca16147cfcd7",
       "bytes": 28826
     },
     "installer/env.mjs": {
@@ -81,7 +81,7 @@
       "bytes": 27292
     },
     "runtime/00-head.js": {
-      "sha256": "75082d7223e91cba67b11e25f3ba5358b9fc1b9fd0feba8fd0332caf0bf1bcfc",
+      "sha256": "3ac9d0cae11138dc29aca57d7625546c5e904f0f6692b555479da8ef9bdd0f7b",
       "bytes": 21179
     },
     "runtime/10-guards.js": {
@@ -97,8 +97,8 @@
       "bytes": 9672
     },
     "runtime/40-status-machine.js": {
-      "sha256": "967a3b6f4db8c6c3a9b8643f57ba62c4ddc89071a674d0bac7d877840e0b6be5",
-      "bytes": 13141
+      "sha256": "1af41550e47c5d301de1f70b7fd936c0275fd57fcc174e189642344f176e3336",
+      "bytes": 14595
     },
     "runtime/50-telemetry-ui.js": {
       "sha256": "893613d1843e7559c58487688adac1d3f7b9e91754b5ca3e56c8cd672f55b3a4",

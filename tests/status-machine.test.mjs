@@ -191,6 +191,43 @@ test('Waiting >= 60s transitions to amber slow pulse and notes model switch cold
   assert.ok(!sameModelSnap.noteHtml.includes('模型已切换'), 'Extra High + running-state suffix must match as the same model');
   assert.ok(!sameModelSnap.noteHtml.includes('Model cannot be changed'), 'running-state suffix must never leak into tooltip');
   assert.ok(sameModelSnap.noteHtml.includes('长上下文预填充或后端排队耗时较长'));
+
+  // Orchestrator trigger labels vs underlying routed Gemini generation labels must NOT trigger false model-switch warnings
+  for (const [curModel, lastModelLabel] of [
+    ['Orchestrator Gemini Carbon High', 'Gemini Carbon (High)'],
+    ['Orchestrator Gemini Carbon High', 'Gemini Helium (High)'],
+    ['Orchestrator (Neon)', 'Gemini Neon (XHigh)'],
+    ['Gemini Carbon (High)', 'Orchestrator (Carbon)']
+  ]) {
+    const orchSnap = computeStatusSnapshot({
+      now: NOW,
+      st: { pendingKind: 'llm', lastModelLabel },
+      live: { matched: true, hasProvider: true, hasTrajectory: true, effRunStatus: 2 },
+      waitSec: 179,
+      lastHb: NOW - 1000,
+      curModel
+    });
+    assert.equal(orchSnap.visualState, 'slow');
+    assert.ok(!orchSnap.noteHtml.includes('模型已切换'), `${curModel} vs ${lastModelLabel} must not false-trigger model switch`);
+    assert.ok(orchSnap.noteHtml.includes('长上下文预填充或后端排队耗时较长'));
+  }
+
+  // Genuine cross-family switches involving Orchestrator (e.g. Claude <-> Orchestrator) still report cold prefill
+  for (const [curModel, lastModelLabel] of [
+    ['Orchestrator Gemini Carbon High', 'Claude Opus 5.5 (High)'],
+    ['Claude Sonnet 5.5 (Medium)', 'Orchestrator (Carbon)']
+  ]) {
+    const crossSnap = computeStatusSnapshot({
+      now: NOW,
+      st: { pendingKind: 'llm', lastModelLabel },
+      live: { matched: true, hasProvider: true, hasTrajectory: true, effRunStatus: 2 },
+      waitSec: 90,
+      lastHb: NOW - 1000,
+      curModel
+    });
+    assert.equal(crossSnap.visualState, 'slow');
+    assert.ok(crossSnap.noteHtml.includes('模型已切换为'), `${curModel} vs ${lastModelLabel} must still report cross-family switch`);
+  }
 });
 
 test('Model retry transitions to amber slow pulse with live countdown', () => {
