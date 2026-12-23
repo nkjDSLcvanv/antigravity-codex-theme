@@ -1,6 +1,6 @@
 {
   "name": "antigravity-codex-theme",
-  "version": "1.6.3",
+  "version": "1.6.4",
   "minNodeVersion": "22.13.0",
   "fullMetricsNodeVersion": "22.13.0",
   "files": {
@@ -25,7 +25,7 @@
       "bytes": 2218
     },
     "daemon/paths.mjs": {
-      "sha256": "ff5fa7d27c11f9064fccfec8bb47b6cfbdabebcb2ca949e1fdf734837fa36544",
+      "sha256": "eea1a3c37443d88f11c7087ea6d4d970e5a391cb79d75b7860e530a370bef1c9",
       "bytes": 29017
     },
     "daemon/prompt-suggest.mjs": {
@@ -57,11 +57,11 @@
       "bytes": 46212
     },
     "i18n.json": {
-      "sha256": "25c9edcae0be386c3148136b695fa7c21ab894e9ab1cec6e64373ac98507e923",
-      "bytes": 187319
+      "sha256": "f354dbc99c1c75b601c656f022b08771070abe82f5186de2b8cbab15b41d331e",
+      "bytes": 202064
     },
     "installer/cdp-launch.mjs": {
-      "sha256": "f6933b49b8278515dea08f85810ae1e466b49c21fa1f161b7644ca16147cfcd7",
+      "sha256": "870488a24349a0c9cff75d1dd50d95e4d9377bc2837bc7419c42bf9b45cc0595",
       "bytes": 28826
     },
     "installer/env.mjs": {
@@ -81,7 +81,7 @@
       "bytes": 27292
     },
     "runtime/00-head.js": {
-      "sha256": "3ac9d0cae11138dc29aca57d7625546c5e904f0f6692b555479da8ef9bdd0f7b",
+      "sha256": "e3e3357e8f617372c47ae8052d1c4ffff4c613f42f3ef45185e7796a64973159",
       "bytes": 21179
     },
     "runtime/10-guards.js": {
@@ -109,8 +109,8 @@
       "bytes": 53219
     },
     "runtime/60-i18n-engine.js": {
-      "sha256": "65bd91a3cb11f79f6399f7c8b78afe7cff2afa770052e61027522a14dbae782b",
-      "bytes": 143631
+      "sha256": "50ef72d53fd09903d7269b0006308524f99751cae36c0189e94373c43d0d7b9d",
+      "bytes": 171241
     },
     "runtime/65-activity-view.js": {
       "sha256": "c00101219a4a82bef317b43440b8fe33b2fec47b1040674cf26c2977ae128ca2",
@@ -137,8 +137,8 @@
       "bytes": 17747
     },
     "styles/00-base.css": {
-      "sha256": "32e196d1f14d77f41266fdd58151b76db828d78a367a7e9f3cc75da75aa8bedf",
-      "bytes": 16138
+      "sha256": "bc1b2befdfa4b8c1e3c59e9dc4686b2ce8cd2119ed8f4d820fbcd244ece007ad",
+      "bytes": 16711
     },
     "styles/10-light-codex.css": {
       "sha256": "9ba3160b6f9958d56e64e321fbf363327adadcd8f61c4d9b5c71482c385c416c",

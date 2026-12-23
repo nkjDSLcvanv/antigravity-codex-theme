@@ -9,8 +9,8 @@ Follow this guide when a user asks you to install, selectively install specific 
 
 > **Platform & Node.js Alignment**:
 > - Minimum Node.js version: **`>= 22.13.0`** (aligned with `package.json`, required for built-in `node:sqlite`).
-> - Supported Antigravity versions: **`2.30.x` – `2.42.0+`** (includes single-icon M1/M2 `--remote-debugging-port=0` opt-in relaunch for `2.33.0+`).
-> - Real-device verified platforms: **macOS, Windows, and Linux desktops** with Antigravity **`2.31.0` / `2.32.1` / `2.33.0` / `2.34.0` / `2.35.2` / `2.36.0` / `2.37.0` / `2.38.0` / `2.39.0` / `2.40.0` / `2.41.1` / `2.41.3` / `2.42.0`** (covering macOS `LaunchAgent`, Windows `schtasks` + `.lnk`, and Linux `systemd --user` + `.desktop`), plus GitHub Actions CI (`ubuntu-latest`) for syntax checks and unit tests.
+> - Supported Antigravity versions: **`2.30.x` – `2.43.0+`** (includes single-icon M1/M2 `--remote-debugging-port=0` opt-in relaunch for `2.33.0+`).
+> - Real-device verified platforms: **macOS, Windows, and Linux desktops** with Antigravity **`2.31.0` / `2.32.1` / `2.33.0` / `2.34.0` / `2.35.2` / `2.36.0` / `2.37.0` / `2.38.0` / `2.39.0` / `2.40.0` / `2.41.1` / `2.41.3` / `2.42.0` / `2.43.0`** (covering macOS `LaunchAgent`, Windows `schtasks` + `.lnk`, and Linux `systemd --user` + `.desktop`), plus GitHub Actions CI (`ubuntu-latest`) for syntax checks and unit tests.
 
 ## 1. Key Paths & Service Identifiers
 
@@ -31,7 +31,7 @@ Users can install all features or only the modules they request:
 | Feature ID | Config Keys | Purpose |
 | :--- | :--- | :--- |
 | `theme` | `modules.theme` | Codex pure-white light & charcoal-dark themes (`00-base.css`, `10-light-codex.css`, `20-dark-codex.css`, `20-theme-sync.js`, including Swarm iframe sync) |
-| `i18n` | `modules.i18n` | 2,700+ Chinese UI & Electron native right-click context menu localization entries (`core/i18n.json`, `60-i18n-engine.js`, preserving English model names & project/branch/group names) |
+| `i18n` | `modules.i18n` | 2,900+ Chinese UI & Electron native right-click context menu localization entries (`core/i18n.json`, `60-i18n-engine.js`, preserving English model names & project/branch/group names) |
 | `metrics` | `modules.metrics`, `modules.quota`, `modules.quotaSidebar`, `modules.sshRemote` | 4-state session status indicator (`会话状态`), L1/L2 expandable usage panels, Ink 5h/7d model quota display with live refresh & passive sync, split-screen multi-conversation stats, Side Question pane, and opt-in in-memory SSH Remote telemetry via `sshHosts` |
 | `fixes` | `modules.deadlockHealer`, `modules.zoomShortcuts` | Settings modal router deadlock fix & `Cmd/Ctrl + -/=/0` zoom shortcuts (`10-guards.js`) |
 | `suggest` | `modules.promptSuggestions` | Opt-in (default `false`) Ghost Text + `Tab`/`→` prompt suggestions via background `agy` worker pre-warmed on message send/generation, with per-model in-memory cache & in-flight preservation across session switches, strict `--settings` tool lockdown, and 12m idle sleep (`prompt-suggest.mjs`, `70-prompt-suggestions.js`, `40-prompt-suggestions.css`) |

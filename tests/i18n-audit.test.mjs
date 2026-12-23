@@ -334,7 +334,24 @@ test('core/i18n.json has zero case-insensitive duplicates, zero identity keys, a
     'Zoom',
     'Desktop',
     'Turn',
-    'Subagent'
+    'Subagent',
+    'Devices',
+    'Memory',
+    'subagent',
+    'Enabled',
+    'Amber',
+    'Red',
+    'Subtle',
+    'Disconnected',
+    'Revert',
+    'Authorize',
+    'Deprecated',
+    'Experimental',
+    'Unavailable',
+    'Enterprise',
+    'Policy',
+    'Synced',
+    'Remove'
   ];
   for (const w of scopedShortWords) {
     assert.equal(
@@ -2189,6 +2206,228 @@ test('Antigravity 2.42.0: localizes custom MCP form, grouped Settings, plugin up
         preservedNodes[i].nodeValue,
         preservedInputs[i],
         `Unscoped 2.42.0 text must stay untranslated: ${preservedInputs[i]}`
+      );
+    }
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('Antigravity 2.43.0: localizes permission-trigger-command, Devices & Memory settings, custom marketplaces, split-send, quota limits & media controls while scoping short words safely', () => {
+  const dynamicCases = [
+    ['3 running', '3 项运行中'],
+    ['2 selected', '已选择 2 项'],
+    ['15 minutes', '15 分钟'],
+    ['2 hours', '2 小时'],
+    ['2 days, 3 hours', '2 天 3 小时'],
+    ['1 hour, 15 minutes', '1 小时 15 分钟'],
+    ['3 comments on plan.md. Open', '针对“plan.md”的 3 条评论，点击打开'],
+    ['Comment on plan.md', '针对“plan.md”的评论'],
+    ['Comment on plan', '评论计划'],
+    ['12 plugins · Synced 5m ago', '12 个插件 · 上次同步：5 分钟前'],
+    ['12 plugins · Maintained by Google', '12 个插件 · 由 Google 维护'],
+    ['Not synced yet · Maintained by Acme', '尚未同步 · 由 Acme 维护'],
+    ['Synced · Maintained by Acme', '已同步 · 由 Acme 维护'],
+    ['Acme Store has not synced yet. Its plugins show up here once it has.', 'Acme Store 尚未同步，同步后其中的插件会显示在此处。'],
+    ['Mac Studio permissions are unavailable', '“Mac Studio”的权限不可用'],
+    ['Agent note (unverified): looks good', '智能体备注（未验证）：looks good'],
+    ['Allowed host "api.example.com" must be an exact DNS hostname (for example, api.example.com).', '允许的主机“api.example.com”必须是确切的 DNS 主机名（例如 api.example.com）。'],
+    ['Audio: "demo clip"', '音频：“demo clip”'],
+    ['Video: "demo clip"', '视频：“demo clip”'],
+    ['Image: "demo clip"', '图片：“demo clip”'],
+    ['Authorize in Slack', '在 Slack 中授权'],
+    ['Available to your cloud conversations as My MacBook', '可供您的云端对话使用（显示为“My MacBook”）'],
+    ['Billing is not enabled for your organization. Please ask your administrator to review billing in the Gemini Admin Console at https://admin.google.com.', '您所在组织尚未启用结算功能，请联系管理员前往 Gemini 管理控制台（https://admin.google.com）检查结算设置。'],
+    ['Change permissions on Mac Studio', '在“Mac Studio”上更改权限'],
+    ['Chat sessions (4)', '聊天会话（4）'],
+    ['Commands (3)', '命令（3）'],
+    ['MCP servers (2)', 'MCP 服务器（2）'],
+    ['Plugins (8)', '插件（8）'],
+    ['Prompts (5)', '提示词（5）'],
+    ['Rules (6)', '规则（6）'],
+    ['Skills (7)', '技能（7）'],
+    ['Subagents (2)', '子智能体（2）'],
+    ['Tools & setup (10)', '工具与配置（10）'],
+    ["Choose what to bring over from Cursor. Your existing setup won't be affected.", '请选择要从 Cursor 导入的内容，您现有的配置不会受到影响。'],
+    ['Click to load audio from example.com', '点击从 example.com 加载音频'],
+    ['Click to load video from example.com', '点击从 example.com 加载视频'],
+    ['Click to load from example.com', '点击从 example.com 加载'],
+    ['Could not add marketplace: 404', '无法添加插件市场：404'],
+    ['Detected setup that can be added to Antigravity', '检测到可添加到 Antigravity 的配置'],
+    ['Display language was automatically set to English based on your system settings.', '已根据您的系统设置将显示语言自动设为“English”。'],
+    ['Environment: env-123', '环境：env-123'],
+    ['Import from Cursor', '从 Cursor 导入'],
+    ['Imported 3 items.', '已导入 3 项内容。'],
+    ['Loaded image from example.com', '已从 example.com 加载图片'],
+    ['Loaded video from example.com', '已从 example.com 加载视频'],
+    ['Loaded audio from example.com', '已从 example.com 加载音频'],
+    ['Loading Mac Studio permissions…', '正在加载“Mac Studio”的权限…'],
+    ['Marketplace: Acme Store', '插件市场：Acme Store'],
+    ['Models within this group: Gemini Neon, Gemini Carbon', '此分组中的模型：Gemini Neon, Gemini Carbon'],
+    ['New Cloud Workspace', '新建云端工作区'],
+    ['New Remote Workspace', '新建远程工作区'],
+    ['Open https://example.com?\n\nTerminal hyperlinks can point to a different address than the displayed text.', '要打开 https://example.com 吗？\n\n终端超链接可能会指向与显示文本不同的地址。'],
+    ['Permanently delete demo-repo.', '永久删除“demo-repo”。'],
+    ['Playback speed 1.5x', '播放速度 1.5x'],
+    ['Point at a marketplace.json on any HTTPS server, or at a git remote that contains one.', '指定任意 HTTPS 服务器上的 marketplace.json 文件，或包含该文件的 Git 远程仓库。'],
+    ['Run of "Daily Sync" failed.', '“Daily Sync”运行失败。'],
+    ['Select workspace, current: My MacBook (Remote)', '选择工作区，当前：My MacBook（远程）'],
+    ['Select workspace, current: My MacBook', '选择工作区，当前：My MacBook'],
+    ['Stop all 3 items', '停止全部 3 项'],
+    ['Subagent: Researcher', '子智能体：Researcher'],
+    ['Synced 5m ago', '上次同步：5 分钟前'],
+    ['This workspace is managed by the Daily Sync automation and can only be deleted by deleting that automation.', '此工作区由自动化任务“Daily Sync”管理，只能通过删除该自动化任务来删除。'],
+    ['This project is managed by the Daily Sync automation and can only be deleted by deleting that automation.', '此项目由自动化任务“Daily Sync”管理，只能通过删除该自动化任务来删除。'],
+    ['Up to 100 characters (for example, Dutch (Nederlands) or concise Formal Japanese).', '最多 100 个字符（例如，荷兰语 (Nederlands) 或简洁的正式日语）。'],
+    ['View 1 comment', '查看 1 条评论'],
+    ['View all 5 comments', '查看全部 5 条评论'],
+    ['Wildcard host "*.example.com" is not supported. Enter exact DNS hostnames (for example, api.example.com).', '不支持通配符主机“*.example.com”。请输入确切的 DNS 主机名（例如 api.example.com）。'],
+    ['Your daily limit refreshes in less than a minute.', '您的每日限额将在 不到 1 分钟后刷新。'],
+    ['You have hit your weekly limit, the 5-hour limit does not currently apply. Your weekly limit will fully refresh in 2 days, 3 hours.', '您已达到每周限额，当前不适用 5 小时限额。您的每周限额将在 2 天 3 小时后完全刷新。'],
+    ['You have hit your 5-hour limit, so the weekly limit does not currently apply. Your 5-hour limit will refresh in 1 hour, 15 minutes.', '您已达到 5 小时限额，当前不适用每周限额。您的 5 小时限额将在 1 小时 15 分钟后刷新。'],
+    ['You have hit your weekly limit, it refreshes in 2 days. If on a supported paid plan, you can use AI credits in the interim or upgrade to a higher tier.', '您已达到每周限额，将在 2 天后刷新。若使用受支持的付费方案，期间可使用 AI 点数或升级至更高级别方案。'],
+    ['You have hit your 5-hour limit, it will refresh in 30 minutes. Contact your administrator for pay-as-you-go overages.', '您已达到 5 小时限额，将在 30 分钟后刷新。如需随用随付超额用量，请联系管理员。']
+  ];
+
+  const dynamicNodes = dynamicCases.map(([input]) => ({ nodeType: 3, nodeValue: input, parentElement: mkEl() }));
+
+  // Container-scoped short words & 2.43.0 scoped dynamic rules
+  const permTrigEl = mkEl({ closestMatchers: ['[data-testid="permission-trigger-command"]'] });
+  const permTrigSplit = { nodeType: 3, nodeValue: 'Command: ', parentElement: permTrigEl };
+  const permTrigFull = { nodeType: 3, nodeValue: 'Command: npm test', parentElement: permTrigEl };
+  const inlinePermDetails = { nodeType: 3, nodeValue: 'Details', parentElement: mkEl({ closestMatchers: ['[data-testid="inline-permission-card"]'] }) };
+
+  const sidebarDevices = { nodeType: 3, nodeValue: 'Devices', parentElement: mkEl({ closestMatchers: ['[data-testid="settings-sidebar"]'] }) };
+  const titleBarDevices = { nodeType: 3, nodeValue: 'Settings - Devices', parentElement: mkEl({ closestMatchers: ['[data-testid="settings-title-bar-text"]'] }) };
+  const modalDevicesH1 = { nodeType: 3, nodeValue: 'Devices', parentElement: mkEl({ tagName: 'H1', closestMatchers: ['.settings-modal-container'] }) };
+  const memToggle = { nodeType: 3, nodeValue: 'Memory', parentElement: mkEl({ closestMatchers: ['[data-testid="settings-memory-toggle-row"]'] }) };
+  const memManage = { nodeType: 3, nodeValue: 'Manage', parentElement: mkEl({ closestMatchers: ['[data-testid="settings-memory-manage-button"]'] }) };
+  const respLang = { nodeType: 3, nodeValue: 'Language', parentElement: mkEl({ closestMatchers: ['[data-testid="response-language-section"]'] }) };
+  const subagentGroup = { nodeType: 3, nodeValue: 'subagent', parentElement: mkEl({ closestMatchers: ['[data-testid="running-subagent-group"]'] }) };
+
+  const badgeRowEl = mkEl({ closestMatchers: ['[data-testid="sidebar-notification-badge-color-setting-row"]'] });
+  const badgeNodes = ['Amber', 'Red', 'Subtle'].map((v) => ({ nodeType: 3, nodeValue: v, parentElement: badgeRowEl }));
+
+  const bridgeStatus = { nodeType: 3, nodeValue: 'Disconnected', parentElement: mkEl({ closestMatchers: ['[data-testid="local-machine-bridge-status-text"]'] }) };
+  const butterRevert = { nodeType: 3, nodeValue: 'Revert', parentElement: mkEl({ closestMatchers: ['[data-testid="auto-locale-butter-bar-revert"]'] }) };
+  const cuAuth = { nodeType: 3, nodeValue: 'Authorize', parentElement: mkEl({ closestMatchers: ['[data-testid="computer-confirmation-card"]'] }) };
+
+  const autoCardEl = mkEl({ closestMatchers: ['[data-testid="chat-automation-card-enabled"]'] });
+  const autoEnabledNodes = [
+    { nodeType: 3, nodeValue: 'Enabled', parentElement: autoCardEl },
+    { nodeType: 3, nodeValue: 'Daily Sync enabled', parentElement: autoCardEl }
+  ];
+
+  const modelPanelEl = mkEl({ closestMatchers: ['[data-testid="model-selector-panel"]'] });
+  const modelTagNodes = ['Deprecated', 'Experimental', 'Unavailable', 'Enterprise', 'Policy'].map((v) => ({
+    nodeType: 3,
+    nodeValue: v,
+    parentElement: modelPanelEl
+  }));
+
+  const mktRowEl = mkEl({ closestMatchers: ['[data-testid^="manage-marketplace-row"]'] });
+  const mktNodes = [
+    { nodeType: 3, nodeValue: 'Synced', parentElement: mktRowEl },
+    { nodeType: 3, nodeValue: 'Remove', parentElement: mktRowEl },
+    { nodeType: 3, nodeValue: 'Remove Acme', parentElement: mktRowEl }
+  ];
+
+  const audioTime = { nodeType: 3, nodeValue: '0:12 of 1:45', parentElement: mkEl({ closestMatchers: ['[data-testid="inline-audio-time"]'] }) };
+  const liveEl = mkEl({ closestMatchers: ['[aria-live]'] });
+  const liveNodes = [
+    { nodeType: 3, nodeValue: 'Memory settings loaded', parentElement: liveEl },
+    { nodeType: 3, nodeValue: 'Memory failed to load', parentElement: liveEl },
+    { nodeType: 3, nodeValue: 'Loading Memory', parentElement: liveEl }
+  ];
+
+  const permMenuEl = mkEl({ closestMatchers: ['[data-testid="permissions-menu"]'] });
+  const machNodes = [
+    { nodeType: 3, nodeValue: 'Mac Studio setting', parentElement: permMenuEl },
+    { nodeType: 3, nodeValue: 'Mac Studio Permissions', parentElement: permMenuEl }
+  ];
+
+  const delDlgEl = mkEl({
+    closestMatchers: ['[role="dialog"]'],
+    textContent: 'Permanently delete this workspace including 2 active conversations.'
+  });
+  const delNodes = ['Permanently delete', 'this workspace', 'this project', 'including'].map((v) => ({
+    nodeType: 3,
+    nodeValue: v,
+    parentElement: delDlgEl
+  }));
+
+  const preservedInputs = [
+    'Extra High', 'New', 'Ctrl', 'Shift', 'Alt', 'Esc', 'Beta',
+    'Devices', 'Memory', 'subagent', 'Enabled', 'Amber', 'Red', 'Subtle',
+    'Disconnected', 'Revert', 'Authorize', 'Deprecated', 'Experimental',
+    'Unavailable', 'Enterprise', 'Policy', 'Synced', 'Remove',
+    'Remove Acme', 'Daily Sync enabled', '0:12 of 1:45', 'Server stopped',
+    'Mac Studio setting', 'Mac Studio Permissions', 'Command: npm test'
+  ];
+  const preservedNodes = preservedInputs.map((v) => ({ nodeType: 3, nodeValue: v, parentElement: mkEl() }));
+
+  const h = runI18nHarness({
+    nodes: [
+      ...dynamicNodes,
+      permTrigSplit,
+      permTrigFull,
+      inlinePermDetails,
+      sidebarDevices,
+      titleBarDevices,
+      modalDevicesH1,
+      memToggle,
+      memManage,
+      respLang,
+      subagentGroup,
+      ...badgeNodes,
+      bridgeStatus,
+      butterRevert,
+      cuAuth,
+      ...autoEnabledNodes,
+      ...modelTagNodes,
+      ...mktNodes,
+      audioTime,
+      ...liveNodes,
+      ...machNodes,
+      ...delNodes,
+      ...preservedNodes
+    ]
+  });
+  try {
+    for (let i = 0; i < dynamicCases.length; i++) {
+      assert.equal(
+        dynamicNodes[i].nodeValue,
+        dynamicCases[i][1],
+        `2.43.0 dynamic mismatch for ${JSON.stringify(dynamicCases[i][0])}`
+      );
+    }
+    assert.equal(permTrigSplit.nodeValue, '命令： ');
+    assert.equal(permTrigFull.nodeValue, '命令：npm test');
+    assert.equal(inlinePermDetails.nodeValue, '详情');
+    assert.equal(sidebarDevices.nodeValue, '设备');
+    assert.equal(titleBarDevices.nodeValue, '系统设置 - 设备');
+    assert.equal(modalDevicesH1.nodeValue, '设备');
+    assert.equal(memToggle.nodeValue, '记忆');
+    assert.equal(memManage.nodeValue, '管理');
+    assert.equal(respLang.nodeValue, '语言');
+    assert.equal(subagentGroup.nodeValue, '子智能体');
+    assert.deepEqual(badgeNodes.map((n) => n.nodeValue), ['琥珀色', '红色', '柔和']);
+    assert.equal(bridgeStatus.nodeValue, '已断开连接');
+    assert.equal(butterRevert.nodeValue, '还原');
+    assert.equal(cuAuth.nodeValue, '授权');
+    assert.deepEqual(autoEnabledNodes.map((n) => n.nodeValue), ['已启用', '“Daily Sync”已启用']);
+    assert.deepEqual(modelTagNodes.map((n) => n.nodeValue), ['已弃用', '实验性', '不可用', '企业', '策略']);
+    assert.deepEqual(mktNodes.map((n) => n.nodeValue), ['已同步', '移除', '移除 Acme']);
+    assert.equal(audioTime.nodeValue, '已播放 0:12，共 1:45');
+    assert.deepEqual(liveNodes.map((n) => n.nodeValue), ['“Memory”设置已加载', '“Memory”加载失败', '正在加载“Memory”']);
+    assert.deepEqual(machNodes.map((n) => n.nodeValue), ['“Mac Studio”的设置', '“Mac Studio”的权限']);
+    assert.deepEqual(delNodes.map((n) => n.nodeValue), ['永久删除', '此工作区', '此项目', '及']);
+
+    for (let i = 0; i < preservedInputs.length; i++) {
+      assert.equal(
+        preservedNodes[i].nodeValue,
+        preservedInputs[i],
+        `Unscoped 2.43.0 text must stay untranslated: ${preservedInputs[i]}`
       );
     }
   } finally {
