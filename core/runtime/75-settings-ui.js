@@ -129,6 +129,7 @@
       let boundSidebarClick = null;
       let watchUntil = 0;
       let lastRenderedSig = '';
+      let lastRenderedZh = null;
 
       const bootUserCfg = boot.userConfig && typeof boot.userConfig === 'object' ? boot.userConfig : {};
       const normalizeLocalFonts = (raw) => {
@@ -371,7 +372,9 @@
       };
 
       function isZhUi() {
-        return Boolean(uiState.config.modules.i18n);
+        return typeof isPluginZhUi === 'function'
+          ? isPluginZhUi(uiState.config.modules.i18n)
+          : Boolean(uiState.config.modules.i18n);
       }
 
       function getStrings() {
@@ -505,6 +508,8 @@
             updDescMainDiff: '远端 main 分支有文件差异（含热修复或本地未推送改动），可一键同步最新 main',
             updDescUpdating: '正在下载并校验更新文件，同时备份旧版本，请稍候…',
             updDescApplied: '已更新完成，后台服务正在重启并热重载到当前窗口…',
+            updDescNetTimeout:
+              '连接 raw.githubusercontent.com 超时或网络异常。后台服务默认不走系统代理，建议开启代理的 TUN / 增强模式，或在终端运行 node ~/.gemini/antigravity/codex-theme/install.mjs update',
             updPillChecking: '检查中…',
             updPillLatest: '已是最新',
             updPillAhead: '本地领先',
@@ -649,6 +654,8 @@
           updDescMainDiff: 'Remote main branch differs (hotfix or local changes); click Sync main to pull latest',
           updDescUpdating: 'Downloading and verifying update files while backing up previous version…',
           updDescApplied: 'Update applied; restarting background daemon to hot-reload this window…',
+          updDescNetTimeout:
+            'Timed out or failed reaching raw.githubusercontent.com. The background daemon does not use the system proxy by default; enable TUN / Enhanced Mode or run node ~/.gemini/antigravity/codex-theme/install.mjs update',
           updPillChecking: 'Checking…',
           updPillLatest: 'Up to date',
           updPillAhead: 'Local ahead',
@@ -731,6 +738,20 @@
         }
       };
 
+      function formatUpdateErrorText(rawError, s) {
+        const msg = String(rawError || '').trim();
+        if (!msg) return s.updPillErr;
+        if (
+          !/hot-reload|热重载/i.test(msg) &&
+          /(?:aborted due to timeout|TimeoutError|\bETIMEDOUT\b|UND_ERR_CONNECT_TIMEOUT|\btimed out\b|fetch failed|\bECONNRESET\b|\bECONNREFUSED\b|\bENOTFOUND\b|\bEAI_AGAIN\b|^Network error$)/i.test(
+            msg
+          )
+        ) {
+          return s.updDescNetTimeout;
+        }
+        return msg.slice(0, 160);
+      }
+
       function getRemoteStateSig() {
         try {
           return JSON.stringify([
@@ -738,7 +759,8 @@
             uiState.agyStatus,
             uiState.families,
             uiState.installedFonts,
-            typeof window.__ag_open_usage_analytics === 'function'
+            typeof window.__ag_open_usage_analytics === 'function',
+            isZhUi()
           ]);
         } catch {
           return '';
@@ -850,7 +872,7 @@
         window.__ag_settings_update_cache = Object.assign({}, uiState.update);
         renderPane();
 
-        const res = await callDaemonBinding('__agCheckPluginUpdate', {}, 20000);
+        const res = await callDaemonBinding('__agCheckPluginUpdate', {}, 32000);
         if (disposed) return;
         if (!res || !res.ok) {
           uiState.update = Object.assign({}, uiState.update, {
@@ -899,13 +921,13 @@
         if (paneEl) window.__ag_settings_scroll_top = paneEl.scrollTop;
         renderPane();
 
-        const res = await callDaemonBinding('__agApplyPluginUpdate', { ref }, 60000);
+        const res = await callDaemonBinding('__agApplyPluginUpdate', { ref }, 90000);
         if (disposed) return;
         if (!res || !res.ok) {
           uiState.update = Object.assign({}, uiState.update, {
             phase: 'done',
             status: 'error',
-            error: (res && res.error) || 'Update failed',
+            error: res ? res.error || 'Update failed' : 'Network error',
             cachedCoreHash: currentCoreHash,
             cachedDaemonBootId: currentDaemonBootId,
             cachedPatchVersion: PATCH_VERSION
@@ -2696,7 +2718,7 @@
               descText = s.updDescMainDiff;
             } else if (u.status === 'error') {
               pillHtml = '<span class="ag-s-upd-pill" data-tone="err">' + escHtml(s.updPillErr) + '</span>';
-              descText = u.error ? String(u.error).slice(0, 140) : s.updPillErr;
+              descText = formatUpdateErrorText(u.error, s);
             }
 
             const showApply = u.status === 'update_available' || u.status === 'main_diff' || u.phase === 'updating';
@@ -2752,6 +2774,7 @@
           '</div>';
 
         lastRenderedSig = getRemoteStateSig();
+        lastRenderedZh = isZhUi();
         if (prevScroll > 0) pane.scrollTop = prevScroll;
 
         if (addingHost) {
@@ -3208,6 +3231,8 @@
             });
             syncStatusPoller();
           }
+        } else if (lastRenderedZh !== null && lastRenderedZh !== isZhUi()) {
+          renderPane();
         }
       }
 

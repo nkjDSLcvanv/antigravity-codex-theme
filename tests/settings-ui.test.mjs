@@ -812,27 +812,27 @@ test('75-settings-ui invalidates cross-version stale caches and always aligns bo
 });
 
 test('75-settings-ui cleanup sanitizes transient checking/updating cache and cancels pending RPC timers (Issue #17)', () => {
-  // Case A: Disposing mid-checking cancels 20s RPC timeout and reverts phase from checking
+  // Case A: Disposing mid-checking cancels 32s RPC timeout and reverts phase from checking
   const hCheck = createSettingsUiHarness();
   hCheck.mount('1.4.2-stable-clean');
   hCheck.clickInPane('#ag-s-check-update');
   assert.equal(hCheck.sandbox.__ag_settings_update_cache.phase, 'checking');
   assert.equal(hCheck.sandbox.__ag_settings_update_cache.cachedPatchVersion, '1.4.2-stable-clean');
   assert.ok(
-    Array.from(hCheck.activeTimers.values()).some((t) => t.ms === 20000),
-    'In-flight checkPluginUpdate must register a 20s timeout timer'
+    Array.from(hCheck.activeTimers.values()).some((t) => t.ms === 32000),
+    'In-flight checkPluginUpdate must register a 32s timeout timer'
   );
 
   hCheck.cleanup();
   assert.equal(hCheck.activeTimers.size, 0, 'All pending RPC timers must be cleared on cleanup');
   assert.ok(
-    hCheck.clearedTimers.some((t) => t.ms === 20000),
-    'Cleanup must explicitly clearTimeout the 20s checkPluginUpdate timer'
+    hCheck.clearedTimers.some((t) => t.ms === 32000),
+    'Cleanup must explicitly clearTimeout the 32s checkPluginUpdate timer'
   );
   assert.notEqual(hCheck.sandbox.__ag_settings_update_cache.phase, 'checking');
   assert.equal(hCheck.sandbox.__ag_settings_update_cache.phase, 'idle');
 
-  // Case B: Disposing mid-updating cancels 60s RPC timeout and reverts phase from updating
+  // Case B: Disposing mid-updating cancels 90s RPC timeout and reverts phase from updating
   const hApply = createSettingsUiHarness({
     initialCache: {
       phase: 'done',
@@ -848,15 +848,15 @@ test('75-settings-ui cleanup sanitizes transient checking/updating cache and can
   hApply.clickInPane('#ag-s-apply-update');
   assert.equal(hApply.sandbox.__ag_settings_update_cache.phase, 'updating');
   assert.ok(
-    Array.from(hApply.activeTimers.values()).some((t) => t.ms === 60000),
-    'In-flight applyPluginUpdateAction must register a 60s timeout timer'
+    Array.from(hApply.activeTimers.values()).some((t) => t.ms === 90000),
+    'In-flight applyPluginUpdateAction must register a 90s timeout timer'
   );
 
   hApply.cleanup();
   assert.equal(hApply.activeTimers.size, 0, 'All pending RPC timers must be cleared on cleanup');
   assert.ok(
-    hApply.clearedTimers.some((t) => t.ms === 60000),
-    'Cleanup must explicitly clearTimeout the 60s applyPluginUpdateAction timer'
+    hApply.clearedTimers.some((t) => t.ms === 90000),
+    'Cleanup must explicitly clearTimeout the 90s applyPluginUpdateAction timer'
   );
   assert.equal(hApply.sandbox.__ag_settings_update_cache.phase, 'done');
   assert.equal(hApply.sandbox.__ag_settings_update_cache.status, 'update_available');
@@ -1771,4 +1771,132 @@ test('75-settings-ui closed-modal MO skips streaming queries, detects shortcut/#
   assert.equal(htmlWrites, 1);
   assert.equal(hostInput.value, 'gpu-node-01');
   h.cleanup();
+});
+
+test('Issue #54: plugin UI follows Antigravity host Chinese locale when modules.i18n is disabled without misreading navigator.language', () => {
+  // 1. OS navigator.language is zh-CN, but Antigravity host UI is English & modules.i18n is OFF -> stay English
+  const hEnHost = createSettingsUiHarness();
+  hEnHost.sandbox.navigator.language = 'zh-CN';
+  hEnHost.sandbox.chrome = { i18n: { getUILanguage: () => 'en' } };
+  hEnHost.sandbox.document.documentElement.lang = 'en';
+  hEnHost.mount('1.6.4-host-en', { modules: { i18n: false } });
+  assert.match(hEnHost.getPaneHtml(), /Model Quota \(Panel\)/);
+  assert.doesNotMatch(hEnHost.getPaneHtml(), /模型额度（状态栏面板）/);
+  hEnHost.cleanup();
+
+  // 2. Antigravity 2.43.0 native Simplified Chinese active via chrome.i18n.getUILanguage() while modules.i18n is OFF -> Chinese UI
+  const hZhChrome = createSettingsUiHarness();
+  hZhChrome.sandbox.chrome = { i18n: { getUILanguage: () => 'zh-CN' } };
+  hZhChrome.sandbox.document.documentElement.lang = 'en';
+  hZhChrome.mount('1.6.4-host-zh-chrome', { modules: { i18n: false } });
+  assert.match(hZhChrome.getPaneHtml(), /模型额度（状态栏面板）/);
+  assert.match(hZhChrome.getPaneHtml(), /插件版本/);
+  hZhChrome.cleanup();
+
+  // 3. Fallback to document.documentElement.lang when chrome.i18n is absent
+  const hZhDoc = createSettingsUiHarness();
+  hZhDoc.sandbox.document.documentElement.lang = 'zh-TW';
+  hZhDoc.mount('1.6.4-host-zh-doc', { modules: { i18n: false } });
+  assert.match(hZhDoc.getPaneHtml(), /模型额度（状态栏面板）/);
+  hZhDoc.cleanup();
+
+  // 4. Shared isPluginZhUi helper in 00-head.js drives all remaining runtime UI modules when modules.i18n is OFF
+  const headAndTail = ['00-head.js', '55-quota-ui.js', '65-activity-view.js', '68-usage-analytics.js', '70-prompt-suggestions.js', '90-tail.js']
+    .map((f) => fs.readFileSync(path.join(ROOT_DIR, 'core', 'runtime', f), 'utf8'))
+    .join('\n');
+  assert.match(headAndTail, /function isPluginZhUi\(/);
+  const probes = {};
+  const probeSrc = fs
+    .readFileSync(path.join(ROOT_DIR, 'core', 'runtime', '00-head.js'), 'utf8')
+    .concat('\nglobalThis.__probeZh = (flag) => isPluginZhUi(flag);\n})(__AG_BOOT_PAYLOAD__);');
+  const headEl = { appendChild() {}, insertBefore() {} };
+  const styleEl = { id: '', textContent: '', remove() {}, style: {} };
+  const probeSandbox = {
+    location: { pathname: '/', href: 'http://127.0.0.1/', search: '' },
+    navigator: { platform: 'Win32', language: 'zh-CN' },
+    chrome: { i18n: { getUILanguage: () => 'zh-CN' } },
+    document: {
+      head: headEl,
+      body: null,
+      documentElement: { lang: 'en', style: { removeProperty() {} }, setAttribute() {}, removeAttribute() {} },
+      getElementById: () => null,
+      createElement: () => styleEl,
+      getElementsByTagName: () => [headEl]
+    },
+    __AG_BOOT_PAYLOAD__: { version: '1.6.4', enabled: true, modules: { i18n: false } }
+  };
+  probeSandbox.window = probeSandbox;
+  probeSandbox.top = probeSandbox;
+  vm.createContext(probeSandbox);
+  vm.runInContext(`(() => { const __AG_BOOT_PAYLOAD__ = globalThis.__AG_BOOT_PAYLOAD__;\n${probeSrc}\n})();`, probeSandbox);
+  probes.chromeZh = probeSandbox.__probeZh();
+  probeSandbox.chrome = { i18n: { getUILanguage: () => 'en' } };
+  probes.chromeEn = probeSandbox.__probeZh();
+  probes.explicitTrue = probeSandbox.__probeZh(true);
+  probeSandbox.chrome = undefined;
+  probeSandbox.document.documentElement.lang = 'zh-CN';
+  probes.docLangZh = probeSandbox.__probeZh();
+  probeSandbox.document.documentElement.lang = 'en';
+  probes.docLangEn = probeSandbox.__probeZh();
+  assert.deepEqual(probes, {
+    chromeZh: true,
+    chromeEn: false,
+    explicitTrue: true,
+    docLangZh: true,
+    docLangEn: false
+  });
+});
+
+test('Issue #55: settings UI shows actionable proxy/TUN hint on update timeout and preserves non-network errors', async () => {
+  // 1. Zh mode: TimeoutError shows readable raw.githubusercontent.com + TUN + CLI hint and uses 32000ms RPC timeout
+  const hZh = createSettingsUiHarness();
+  hZh.mount('1.6.4-upd-timeout-zh', { modules: { i18n: true } });
+  hZh.clickInPane('#ag-s-check-update');
+  const chkCallZh = hZh.bindingCalls.find((c) => c.name === '__agCheckPluginUpdate');
+  assert.ok(chkCallZh);
+  assert.ok(
+    Array.from(hZh.activeTimers.values()).some((t) => t.ms === 32000),
+    'Check-update IPC timeout must cover multi-attempt retries'
+  );
+  hZh.sandbox.__ag_on_settings_state(chkCallZh.payload.reqId, {
+    ok: false,
+    status: 'error',
+    error: 'The operation was aborted due to timeout'
+  });
+  await Promise.resolve();
+  const zhHtml = hZh.getPaneHtml();
+  assert.match(zhHtml, /raw\.githubusercontent\.com/);
+  assert.match(zhHtml, /TUN/);
+  assert.match(zhHtml, /install\.mjs update/);
+  assert.doesNotMatch(zhHtml, /The operation was aborted due to timeout/);
+  hZh.cleanup();
+
+  // 2. En mode: fetch failed (ETIMEDOUT) shows English actionable hint; SHA-256 mismatch is preserved verbatim
+  const hEn = createSettingsUiHarness();
+  hEn.sandbox.chrome = { i18n: { getUILanguage: () => 'en' } };
+  hEn.mount('1.6.4-upd-timeout-en', { modules: { i18n: false } });
+  hEn.clickInPane('#ag-s-check-update');
+  const chkCallEn = hEn.bindingCalls.find((c) => c.name === '__agCheckPluginUpdate');
+  hEn.sandbox.__ag_on_settings_state(chkCallEn.payload.reqId, {
+    ok: false,
+    status: 'error',
+    error: 'fetch failed (ETIMEDOUT)'
+  });
+  await Promise.resolve();
+  const enTimeoutHtml = hEn.getPaneHtml();
+  assert.match(enTimeoutHtml, /raw\.githubusercontent\.com/);
+  assert.match(enTimeoutHtml, /TUN \/ Enhanced Mode/);
+  assert.match(enTimeoutHtml, /install\.mjs update/);
+
+  hEn.bindingCalls.length = 0;
+  hEn.clickInPane('#ag-s-check-update');
+  const chkCallSha = hEn.bindingCalls.find((c) => c.name === '__agCheckPluginUpdate');
+  hEn.sandbox.__ag_on_settings_state(chkCallSha.payload.reqId, {
+    ok: false,
+    status: 'error',
+    error: 'SHA-256 mismatch for core/daemon.mjs'
+  });
+  await Promise.resolve();
+  assert.match(hEn.getPaneHtml(), /SHA-256 mismatch for core\/daemon\.mjs/);
+  hEn.cleanup();
 });

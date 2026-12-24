@@ -12,7 +12,7 @@
   if (window.top !== window && !IS_SWARM_PLUGIN_FRAME) return;
   if (!boot || typeof boot !== 'object') return;
 
-  const PATCH_VERSION = boot.version || '1.6.4';
+  const PATCH_VERSION = boot.version || '1.6.5';
   const CORE_HASH = String(boot.coreHash || '');
   const DAEMON_BOOT_ID = String(boot.daemonBootId || '');
   const BUNDLE_BOOT_SEQ = (window.__ag_bundle_boot_seq = (Number(window.__ag_bundle_boot_seq) || 0) + 1);
@@ -39,6 +39,38 @@
     },
     boot.modules || {}
   );
+
+  function isHostZhLocale() {
+    try {
+      const uiLang =
+        typeof chrome !== 'undefined' &&
+        chrome &&
+        chrome.i18n &&
+        typeof chrome.i18n.getUILanguage === 'function'
+          ? chrome.i18n.getUILanguage()
+          : '';
+      if (typeof uiLang === 'string' && uiLang.trim()) {
+        return /^zh(?:[-_]|$)/i.test(uiLang.trim());
+      }
+    } catch {}
+    try {
+      const docLang =
+        typeof document !== 'undefined' &&
+        document &&
+        document.documentElement &&
+        typeof document.documentElement.lang === 'string'
+          ? document.documentElement.lang.trim()
+          : '';
+      if (docLang) {
+        return /^zh(?:[-_]|$)/i.test(docLang);
+      }
+    } catch {}
+    return false;
+  }
+
+  function isPluginZhUi(i18nEnabled) {
+    return Boolean(i18nEnabled !== undefined ? i18nEnabled : MODULES.i18n) || isHostZhLocale();
+  }
 
   const DEFAULT_PRESET = boot.preset || 'codex-pure-white';
   const DEFAULT_EXCLUDE_I18N =

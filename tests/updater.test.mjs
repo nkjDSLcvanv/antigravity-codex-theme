@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { applyPluginUpdate } from '../core/daemon/updater.mjs';
+import { applyPluginUpdate, defaultFetchBuffer, defaultFetchJson } from '../core/daemon/updater.mjs';
 
 function makeFixtureCore(tmpDir, version = '1.5.11', content = '// old core\n') {
   const coreDir = path.join(tmpDir, 'core');
@@ -145,4 +145,98 @@ test('applyPluginUpdate rolls back core/ from core.prev/ on swap failure and ret
   } finally {
     fs.rmSync(tmpBusy, { recursive: true, force: true });
   }
+});
+
+test('defaultFetchJson and defaultFetchBuffer retry transient timeout/5xx with backoff, skip 4xx, and stop on abort (Issue #55)', async () => {
+  // 1. Retries TimeoutError and HTTP 502 with linear backoff, then succeeds
+  const jsonDelays = [];
+  let jsonCalls = 0;
+  const jsonResult = await defaultFetchJson('https://raw.githubusercontent.com/example/manifest.json', {
+    maxRetries: 2,
+    retryDelayMs: 10,
+    sleepImpl: async (ms) => {
+      jsonDelays.push(ms);
+    },
+    fetchImpl: async () => {
+      jsonCalls += 1;
+      if (jsonCalls === 1) throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+      if (jsonCalls === 2) return { ok: false, status: 502 };
+      return { ok: true, status: 200, json: async () => ({ version: '1.6.5' }) };
+    }
+  });
+  assert.deepEqual(jsonResult, { version: '1.6.5' });
+  assert.equal(jsonCalls, 3);
+  assert.deepEqual(jsonDelays, [10, 20]);
+
+  // 2. Does not retry non-retryable HTTP 404
+  let notFoundCalls = 0;
+  const notFoundDelays = [];
+  await assert.rejects(
+    () =>
+      defaultFetchJson('https://raw.githubusercontent.com/example/missing.json', {
+        maxRetries: 2,
+        retryDelayMs: 10,
+        sleepImpl: async (ms) => {
+          notFoundDelays.push(ms);
+        },
+        fetchImpl: async () => {
+          notFoundCalls += 1;
+          return { ok: false, status: 404 };
+        }
+      }),
+    /HTTP 404/
+  );
+  assert.equal(notFoundCalls, 1);
+  assert.deepEqual(notFoundDelays, []);
+
+  // 3. Buffer fetch retries transient network error, and enriches cause.code when exhausted
+  let bufCalls = 0;
+  const okBuf = await defaultFetchBuffer('https://raw.githubusercontent.com/example/core.js', {
+    maxRetries: 2,
+    retryDelayMs: 5,
+    sleepImpl: async () => {},
+    fetchImpl: async () => {
+      bufCalls += 1;
+      if (bufCalls === 1) {
+        const netErr = new TypeError('fetch failed');
+        netErr.cause = { code: 'ECONNRESET' };
+        throw netErr;
+      }
+      const bytes = Buffer.from('// recovered\n', 'utf8');
+      return { ok: true, status: 200, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) };
+    }
+  });
+  assert.equal(okBuf.toString('utf8'), '// recovered\n');
+  assert.equal(bufCalls, 2);
+
+  await assert.rejects(
+    () =>
+      defaultFetchBuffer('https://raw.githubusercontent.com/example/core.js', {
+        maxRetries: 1,
+        retryDelayMs: 5,
+        sleepImpl: async () => {},
+        fetchImpl: async () => {
+          const netErr = new TypeError('fetch failed');
+          netErr.cause = { code: 'ETIMEDOUT' };
+          throw netErr;
+        }
+      }),
+    /fetch failed \(ETIMEDOUT\)/
+  );
+
+  // 4. External AbortController cancels during retry backoff immediately without another fetch
+  const ac = new AbortController();
+  let abortCalls = 0;
+  const pending = defaultFetchBuffer('https://raw.githubusercontent.com/example/slow.js', {
+    maxRetries: 2,
+    retryDelayMs: 5000,
+    signal: ac.signal,
+    fetchImpl: async () => {
+      abortCalls += 1;
+      setTimeout(() => ac.abort(new DOMException('Pool cancelled', 'AbortError')), 15);
+      throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+    }
+  });
+  await assert.rejects(() => pending, /Pool cancelled|Aborted/);
+  assert.equal(abortCalls, 1);
 });

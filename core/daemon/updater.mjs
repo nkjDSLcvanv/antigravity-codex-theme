@@ -20,6 +20,7 @@ export const UPDATE_REPO = Object.freeze({
 
 const SAFE_REL_PATH_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,180}$/;
 const TOP_LEVEL_SYNC_FILES = ['package.json', 'install.mjs', 'SKILL.md', 'README.md', 'LICENSE'];
+const DEFAULT_RETRY_DELAY_MS = 350;
 
 export function buildRawGitHubUrl(relPath, ref = UPDATE_REPO.branch) {
   const cleanRef = String(ref || UPDATE_REPO.branch).trim();
@@ -103,28 +104,139 @@ export function diffManifestFiles(localManifest, remoteManifest) {
   return { changed, added, isSparseLocal, totalDiff: changed.length + added.length };
 }
 
-async function defaultFetchJson(url, { timeoutMs = 10000, headers = {} } = {}) {
-  const res = await fetch(url, {
-    headers: Object.assign({ 'User-Agent': 'antigravity-codex-theme-updater' }, headers),
-    signal: AbortSignal.timeout(timeoutMs)
-  });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} for ${url}`);
+function isRetryableFetchError(err, externalSignal = null) {
+  if (externalSignal?.aborted) return false;
+  if (!err) return true;
+  if (typeof err.status === 'number') {
+    return err.status === 429 || (err.status >= 500 && err.status <= 599);
   }
-  return await res.json();
+  if (err instanceof SyntaxError) return false;
+  return true;
 }
 
-async function defaultFetchBuffer(url, { timeoutMs = 15000, signal = null } = {}) {
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  const reqSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
-  const res = await fetch(url, {
-    headers: { 'User-Agent': 'antigravity-codex-theme-updater' },
-    signal: reqSignal
-  });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} for ${url}`);
+function formatFetchError(err) {
+  if (!err) return new Error('Network error');
+  const msg = String(err.message || '');
+  const causeCode = err?.cause?.code;
+  if (causeCode && msg && !msg.includes(String(causeCode))) {
+    const wrapped = new Error(`${msg} (${causeCode})`);
+    wrapped.name = err.name || 'Error';
+    wrapped.cause = err.cause;
+    if (typeof err.status === 'number') wrapped.status = err.status;
+    return wrapped;
   }
-  return Buffer.from(await res.arrayBuffer());
+  return err;
+}
+
+function sleepAbortable(ms, signal = null) {
+  if (!Number.isFinite(ms) || ms <= 0) return Promise.resolve();
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
+
+async function fetchWithRetry(
+  url,
+  {
+    timeoutMs = 10000,
+    headers = {},
+    signal = null,
+    maxRetries = 2,
+    retryDelayMs = DEFAULT_RETRY_DELAY_MS,
+    fetchImpl = fetch,
+    sleepImpl = sleepAbortable,
+    parseBody
+  }
+) {
+  const totalRetries = Math.max(0, Number.isFinite(maxRetries) ? Math.floor(maxRetries) : 0);
+  let lastErr = null;
+  for (let attempt = 0; attempt <= totalRetries; attempt += 1) {
+    if (signal?.aborted) {
+      throw signal.reason || new DOMException('Aborted', 'AbortError');
+    }
+    try {
+      const timeoutSignal = AbortSignal.timeout(timeoutMs);
+      const reqSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
+      const res = await fetchImpl(url, {
+        headers: Object.assign({ 'User-Agent': 'antigravity-codex-theme-updater' }, headers),
+        signal: reqSignal
+      });
+      if (!res.ok) {
+        const httpErr = new Error(`HTTP ${res.status} for ${url}`);
+        httpErr.status = res.status;
+        throw httpErr;
+      }
+      return await parseBody(res);
+    } catch (err) {
+      lastErr = formatFetchError(err);
+      if (attempt >= totalRetries || !isRetryableFetchError(lastErr, signal)) {
+        throw lastErr;
+      }
+      await sleepImpl(retryDelayMs * (attempt + 1), signal);
+    }
+  }
+  throw lastErr;
+}
+
+export async function defaultFetchJson(
+  url,
+  {
+    timeoutMs = 10000,
+    headers = {},
+    signal = null,
+    maxRetries = 2,
+    retryDelayMs = DEFAULT_RETRY_DELAY_MS,
+    fetchImpl = fetch,
+    sleepImpl = sleepAbortable
+  } = {}
+) {
+  return await fetchWithRetry(url, {
+    timeoutMs,
+    headers,
+    signal,
+    maxRetries,
+    retryDelayMs,
+    fetchImpl,
+    sleepImpl,
+    parseBody: (res) => res.json()
+  });
+}
+
+export async function defaultFetchBuffer(
+  url,
+  {
+    timeoutMs = 15000,
+    headers = {},
+    signal = null,
+    maxRetries = 2,
+    retryDelayMs = DEFAULT_RETRY_DELAY_MS,
+    fetchImpl = fetch,
+    sleepImpl = sleepAbortable
+  } = {}
+) {
+  return await fetchWithRetry(url, {
+    timeoutMs,
+    headers,
+    signal,
+    maxRetries,
+    retryDelayMs,
+    fetchImpl,
+    sleepImpl,
+    parseBody: async (res) => Buffer.from(await res.arrayBuffer())
+  });
 }
 
 export async function checkForUpdates({
@@ -140,7 +252,8 @@ export async function checkForUpdates({
 
   try {
     remoteManifest = await fetchJson(buildRawGitHubUrl('core/manifest.json', UPDATE_REPO.branch), {
-      timeoutMs: 10000
+      timeoutMs: 8000,
+      maxRetries: 2
     });
   } catch (err) {
     return {
@@ -161,6 +274,7 @@ export async function checkForUpdates({
   try {
     const rel = await fetchJson(UPDATE_REPO.releaseApiUrl, {
       timeoutMs: 5000,
+      maxRetries: 0,
       headers: { Accept: 'application/vnd.github+json' }
     });
     if (rel && typeof rel.tag_name === 'string') {
@@ -310,7 +424,10 @@ export async function applyPluginUpdate({
   const stageDir = path.join(targetDir, `.update-stage-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`);
 
   try {
-    const remoteManifest = await fetchJson(buildRawGitHubUrl('core/manifest.json', cleanRef), { timeoutMs: 12000 });
+    const remoteManifest = await fetchJson(buildRawGitHubUrl('core/manifest.json', cleanRef), {
+      timeoutMs: 10000,
+      maxRetries: 2
+    });
     if (!remoteManifest || typeof remoteManifest !== 'object' || !remoteManifest.files || typeof remoteManifest.files !== 'object') {
       throw new Error('Invalid remote core/manifest.json');
     }
@@ -363,7 +480,8 @@ export async function applyPluginUpdate({
           throw new Error(`Missing sha256 metadata for core/${rel}`);
         }
         const rawBuf = await fetchBuffer(buildRawGitHubUrl(`core/${rel}`, cleanRef), {
-          timeoutMs: 15000,
+          timeoutMs: 12000,
+          maxRetries: 2,
           signal: poolAbort.signal
         });
         if (isAborted()) return;
@@ -388,7 +506,7 @@ export async function applyPluginUpdate({
     fsImpl.mkdirSync(stageTop, { recursive: true });
     for (const topFile of TOP_LEVEL_SYNC_FILES) {
       try {
-        const buf = await fetchBuffer(buildRawGitHubUrl(topFile, cleanRef), { timeoutMs: 10000 });
+        const buf = await fetchBuffer(buildRawGitHubUrl(topFile, cleanRef), { timeoutMs: 8000, maxRetries: 1 });
         if (topFile === 'package.json') {
           JSON.parse(buf.toString('utf8'));
         }

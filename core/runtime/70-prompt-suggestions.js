@@ -122,6 +122,10 @@
       const createdOverlays = new Set();
       const pendingRafs = new Set();
 
+      function isZhUi() {
+        return typeof isPluginZhUi === 'function' ? isPluginZhUi() : Boolean(MODULES.i18n);
+      }
+
       function isValidCascadeId(raw) {
         const s = String(raw || '').trim();
         if (!s || CASCADE_PLACEHOLDER_RE.test(s)) return false;
@@ -1405,7 +1409,7 @@
             const kbd = document.createElement('kbd');
             kbd.className = 'ag-prompt-ghost-kbd';
             kbd.textContent = 'Tab';
-            kbd.title = MODULES.i18n ? '按 Tab 或 → 填入预测输入' : 'Press Tab or → to accept suggestion';
+            kbd.title = isZhUi() ? '按 Tab 或 → 填入预测输入' : 'Press Tab or → to accept suggestion';
             kbd.addEventListener('mousedown', (ev) => {
               ev.preventDefault();
               ev.stopPropagation();
@@ -1440,6 +1444,11 @@
           const textEl = overlay.querySelector('.ag-prompt-ghost-text');
           if (textEl && textEl.textContent !== activeText) {
             textEl.textContent = activeText;
+          }
+          const kbdEl = overlay.querySelector('.ag-prompt-ghost-kbd');
+          const nextKbdTitle = isZhUi() ? '按 Tab 或 → 填入预测输入' : 'Press Tab or → to accept suggestion';
+          if (kbdEl && kbdEl.title !== nextKbdTitle) {
+            kbdEl.title = nextKbdTitle;
           }
 
           if (overlay.hidden) overlay.hidden = false;

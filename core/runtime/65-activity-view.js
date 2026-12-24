@@ -593,7 +593,7 @@
       }
 
       function isZhUi() {
-        return Boolean(MODULES.i18n);
+        return typeof isPluginZhUi === 'function' ? isPluginZhUi() : Boolean(MODULES.i18n);
       }
 
       function readJsonStorage(key, fallback) {

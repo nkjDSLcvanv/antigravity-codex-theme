@@ -1417,10 +1417,17 @@
       sidebar = modal = root = nav = pane = cachedRouter = null;
     }
 
+    const isZhUi = () => (typeof isPluginZhUi === 'function' ? isPluginZhUi() : Boolean(MODULES.i18n));
+
     function sync() {
       if (disposed) return;
       const next = document.querySelector('[data-testid="settings-sidebar"]');
       if (next && next === sidebar && root?.isConnected && nav?.isConnected) {
+        const labelSpan = nav.querySelector('span');
+        const nextLabel = isZhUi() ? '用量与分析' : 'Usage & Analytics';
+        if (labelSpan && labelSpan.textContent !== nextLabel) {
+          labelSpan.textContent = nextLabel;
+        }
         const wrap = document.getElementById('ag-settings-nav-wrap');
         if (wrap && wrap.parentElement === nav.parentElement && wrap.nextElementSibling !== nav) {
           wrap.parentElement.insertBefore(nav, wrap.nextElementSibling || null);
@@ -1442,7 +1449,7 @@
       nav.id = 'ag-analytics-nav-btn';
       nav.setAttribute('data-testid', 'settings-nav-item-UsageAnalytics');
       nav.innerHTML = '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 13h12M4 10V7m4 3V3m4 7V5"/></svg><span>' +
-        (MODULES.i18n ? '用量与分析' : 'Usage &amp; Analytics') + '</span>';
+        (isZhUi() ? '用量与分析' : 'Usage &amp; Analytics') + '</span>';
       group.insertBefore(nav, wrap?.nextSibling || null);
       root = document.createElement('div');
       root.id = 'ag-analytics-pane';
@@ -1459,7 +1466,7 @@
       pane = createUsageAnalyticsPane({
         root,
         request,
-        isZhUi: () => Boolean(MODULES.i18n),
+        isZhUi,
         openChat,
         sshHosts,
         isVisible: () => Boolean(modal && modal.getAttribute('data-ag-analytics-open') === '1')
