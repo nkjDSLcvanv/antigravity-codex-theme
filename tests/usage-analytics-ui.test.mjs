@@ -560,6 +560,19 @@ test('single-page analytics UI renders summary cards, quota strip, trend/heatmap
   // Expand error request row & check raw error + navigate to chat
   control(pane, 'data-ua-action', 'expand-log', chatId + ':2');
   assert.match(pane.innerHTML, /ERROR 429[\s\S]*RESOURCE_EXHAUSTED/);
+  control(pane, 'data-ua-action', 'refresh');
+  await reply({
+    ...result(),
+    distributions: {
+      ...result().distributions,
+      effort: [
+        { key: 'max', label: 'max', totalTok: 60, calls: 2, shareTok: 50, shareCalls: 66.67 },
+        { key: 'xhigh', label: 'xhigh', totalTok: 60, calls: 1, shareTok: 50, shareCalls: 33.33 }
+      ]
+    }
+  });
+  assert.ok(pane.innerHTML.includes('最大'), 'Effort distribution renders official Chinese label 最大 for max');
+  assert.ok(pane.innerHTML.includes('极高'), 'Effort distribution renders official Chinese label 极高 for xhigh');
   let closed = false;
   h.dialog.addEventListener('keydown', () => { closed = true; });
   control(pane, 'data-ua-action', 'open', chatId);

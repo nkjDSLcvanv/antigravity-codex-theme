@@ -333,3 +333,98 @@ test('Model retry loadingText without React provider still transitions to amber 
   assert.equal(snap.chipText, '重试连接中');
   assert.ok(snap.noteHtml.includes('Model unavailable'));
 });
+
+test('Official zh-CN model labels and Chinese effort suffixes normalize identically to English and avoid false modelSwitched', () => {
+  // 1. cleanModelLabel strips official zh-CN prefixes, warnings, and empty placeholders
+  assert.equal(
+    cleanModelLabel('选择模型，当前：Orchestrator Gemini Carbon 中. 适用于 /btw 和此轮次之后发送的消息'),
+    'Orchestrator Gemini Carbon 中'
+  );
+  assert.equal(
+    cleanModelLabel('更改“思考”的模型，当前：Gemini 4 Neon 高。该模型的可用配额即将耗尽。'),
+    'Gemini 4 Neon 高'
+  );
+  assert.equal(
+    cleanModelLabel('选择模型，当前：Gemini 4 Neon 极高。代理运行期间无法更改模型'),
+    'Gemini 4 Neon 极高'
+  );
+  assert.equal(cleanModelLabel('选择模型以发送消息'), '');
+  assert.equal(cleanModelLabel('Select Model to Send Message'), '');
+
+  // 2. getSelectedModelLabel reads Chinese React Fiber aria-label cleanly
+  const fakeTrigger = {
+    getAttribute: () => '',
+    innerText: '',
+    __reactFiber$1: {
+      memoizedProps: {
+        'aria-label': '选择模型，当前：Orchestrator Gemini Carbon 中. 适用于 /btw 和此轮次之后发送的消息'
+      },
+      return: null
+    }
+  };
+  const fakeScope = { querySelector: (sel) => (sel === '[data-testid="model-selector-trigger"]' ? fakeTrigger : null) };
+  assert.equal(getSelectedModelLabel(fakeScope), 'Orchestrator Gemini Carbon 中');
+
+  // 3. Cross-language effort key parity across all official Chinese tiers
+  assert.equal(normalizeModelMatchKey('Orchestrator Gemini Carbon 中'), normalizeModelMatchKey('Orchestrator Gemini Carbon (Medium)'));
+  assert.equal(normalizeModelMatchKey('Gemini 4 Neon 极高'), normalizeModelMatchKey('Gemini 4 Neon (Extra High)'));
+  assert.equal(normalizeModelMatchKey('Gemini 4 Neon 极高'), normalizeModelMatchKey('Gemini 4 Neon (XHigh)'));
+  assert.equal(normalizeModelMatchKey('Gemini 4 Neon 高'), normalizeModelMatchKey('Gemini 4 Neon (High)'));
+  assert.equal(normalizeModelMatchKey('Gemini 4 Hydrogen 低'), normalizeModelMatchKey('Gemini 4 Hydrogen (Low)'));
+  assert.equal(normalizeModelMatchKey('Gemini 4 Hydrogen 最低'), normalizeModelMatchKey('Gemini 4 Hydrogen (Minimal)'));
+  assert.equal(normalizeModelMatchKey('Gemini 4 Neon 最大'), normalizeModelMatchKey('Gemini 4 Neon (Max)'));
+  assert.equal(normalizeModelMatchKey('Claude Sonnet 4.6（思考）'), normalizeModelMatchKey('Claude Sonnet 4.6 (Thinking)'));
+
+  // 4. Standalone 40-status-machine.js fallback helpers match Part 30 behavior
+  const part40Only = fs.readFileSync(path.join(ROOT_DIR, 'core', 'runtime', '40-status-machine.js'), 'utf8');
+  const standaloneCtx = {};
+  vm.createContext(standaloneCtx);
+  vm.runInContext(
+    part40Only + '\nthis.__exports = { _fallbackCleanModelLabel, _fallbackNormalizeModelKey, computeStatusSnapshot };',
+    standaloneCtx
+  );
+  const s40 = standaloneCtx.__exports;
+  assert.equal(
+    s40._fallbackCleanModelLabel('选择模型，当前：Orchestrator Gemini Carbon 中. 适用于 /btw 和此轮次之后发送的消息'),
+    'Orchestrator Gemini Carbon 中'
+  );
+  assert.equal(
+    s40._fallbackNormalizeModelKey('Gemini 4 Neon 极高'),
+    s40._fallbackNormalizeModelKey('Gemini 4 Neon (Extra High)')
+  );
+
+  // 5. computeStatusSnapshot avoids false model-switch warnings during slow wait when DOM uses official Chinese and SQLite uses English
+  const snapOrch = computeStatusSnapshot({
+    now: NOW,
+    st: { pendingKind: 'llm', lastModelLabel: 'Gemini Carbon (Medium)' },
+    live: { matched: true, hasProvider: true, hasTrajectory: true, effRunStatus: 2 },
+    waitSec: 75,
+    curModel: '选择模型，当前：Orchestrator Gemini Carbon 中. 适用于 /btw 和此轮次之后发送的消息',
+    lastHb: NOW - 500
+  });
+  assert.equal(snapOrch.visualState, 'slow');
+  assert.equal(snapOrch.noteHtml.includes('模型已切换为'), false);
+
+  const snapDirect = s40.computeStatusSnapshot({
+    now: NOW,
+    st: { pendingKind: 'llm', lastModelLabel: 'Gemini 4 Neon (Extra High)' },
+    live: { matched: true, hasProvider: true, hasTrajectory: true, effRunStatus: 2 },
+    waitSec: 75,
+    curModel: '选择模型，当前：Gemini 4 Neon 极高',
+    lastHb: NOW - 500
+  });
+  assert.equal(snapDirect.visualState, 'slow');
+  assert.equal(snapDirect.noteHtml.includes('模型已切换为'), false);
+
+  // Actual effort switch (极高 vs 低) still shows model-switch warning
+  const snapChanged = computeStatusSnapshot({
+    now: NOW,
+    st: { pendingKind: 'llm', lastModelLabel: 'Gemini 4 Neon (Low)' },
+    live: { matched: true, hasProvider: true, hasTrajectory: true, effRunStatus: 2 },
+    waitSec: 75,
+    curModel: '选择模型，当前：Gemini 4 Neon 极高',
+    lastHb: NOW - 500
+  });
+  assert.equal(snapChanged.visualState, 'slow');
+  assert.equal(snapChanged.noteHtml.includes('模型已切换为'), true);
+});

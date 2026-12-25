@@ -68,6 +68,7 @@ const QUOTA_HELPER_EXPORTS = [
   'parseQuotaSummary',
   'formatShortPoolLabel',
   'formatPoolTitle',
+  'stripQuotaEffortSuffix',
   'matchActiveQuotaGroupIndex',
   'classifyQuotaLevel',
   'computeQuotaSegments',

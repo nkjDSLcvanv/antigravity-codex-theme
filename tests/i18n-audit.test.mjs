@@ -4,9 +4,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
+import { createBundleController } from '../core/daemon/paths.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -65,6 +67,8 @@ function runI18nHarness({
   attrEls = [],
   swarmFrame = false,
   bodyInitiallyNull = false,
+  uiLanguage = '',
+  hasUserI18nOverride = false,
   modules = { theme: false, i18n: true, metrics: false, promptSuggestions: false, deadlockHealer: false, zoomShortcuts: false }
 } = {}) {
   const allNodes = [...attrEls, ...nodes];
@@ -207,6 +211,7 @@ function runI18nHarness({
       }
     },
     document: fakeDoc,
+    ...(uiLanguage ? { chrome: { i18n: { getUILanguage: () => uiLanguage } } } : {}),
     NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
     MutationObserver: MockMutationObserver,
     __AG_BOOT_PAYLOAD__: {
@@ -217,6 +222,7 @@ function runI18nHarness({
       customCss: '',
       themeVars: {},
       i18nDict: I18N_DICT,
+      hasUserI18nOverride,
       modules,
       selectors: {},
       userConfig: { modules },
@@ -1487,7 +1493,7 @@ test('60-i18n-engine handles Antigravity 2.40.0 dynamic templates, split comment
       'Change Fast model, currently Gemini 4 Neon. Your quota for this model has been reached.',
       '更改 快速 模型，当前：Gemini 4 Neon（该模型的配额已用尽）'
     ],
-    ['Thinking effort for Gemini 4 Neon', 'Gemini 4 Neon 的思考强度'],
+    ['Thinking effort for Gemini 4 Neon', 'Gemini 4 Neon 的思考力度'],
     ['Review 3 comments', '查看 3 条评论'],
     ['Proceed with implementation plan and 1 comment', '继续执行实施计划并附带 1 条评论'],
     ['Proceed with implementation plan and 3 comments', '继续执行实施计划并附带 3 条评论'],
@@ -2432,5 +2438,140 @@ test('Antigravity 2.43.0: localizes permission-trigger-command, Devices & Memory
     }
   } finally {
     h.cleanup();
+  }
+});
+
+test('2.43.1 official zh-CN auto-yields main-window DOM i18n with zero overhead while retaining Swarm, overrides, and scoped effort labels', () => {
+  // 1. Official zh-CN main window without user overrides: zero TreeWalker, zero MutationObserver, unpatched Array.prototype.map
+  const mainNode = { nodeType: 3, nodeValue: 'Settings', parentElement: mkEl() };
+  const hYield = runI18nHarness({ nodes: [mainNode], uiLanguage: 'zh-CN', hasUserI18nOverride: false });
+  try {
+    assert.equal(mainNode.nodeValue, 'Settings');
+    assert.equal(hYield.getTreeWalkerCalls(), 0);
+    assert.equal(hYield.getObserveCalls(), 0);
+    assert.equal(hYield.sandbox.__ag_i18n_observer ?? null, null);
+    assert.equal(hYield.sandbox.__ag_i18n_dom_active, false);
+    assert.equal(vm.runInContext('Boolean(Array.prototype.map.__agPatchedArrayMap)', hYield.sandbox), false);
+  } finally {
+    hYield.cleanup();
+  }
+
+  // 1b. Same zero-overhead yield when injected before document.body exists (across DOMContentLoaded)
+  const lateNode = { nodeType: 3, nodeValue: 'Settings', parentElement: mkEl() };
+  const hLate = runI18nHarness({
+    nodes: [lateNode],
+    uiLanguage: 'zh-CN',
+    hasUserI18nOverride: false,
+    bodyInitiallyNull: true
+  });
+  try {
+    hLate.fakeDoc.body = hLate.bodyEl;
+    for (const fn of hLate.winListeners.get('DOMContentLoaded') || []) fn();
+    assert.equal(lateNode.nodeValue, 'Settings');
+    assert.equal(hLate.getTreeWalkerCalls(), 0);
+    assert.equal(hLate.getObserveCalls(), 0);
+  } finally {
+    hLate.cleanup();
+  }
+
+  // 2. Swarm plugin iframe still activates DOM localization under official zh-CN
+  const swarmNode = { nodeType: 3, nodeValue: 'Settings', parentElement: mkEl() };
+  const hSwarm = runI18nHarness({
+    nodes: [swarmNode],
+    uiLanguage: 'zh-CN',
+    swarmFrame: true,
+    hasUserI18nOverride: false
+  });
+  try {
+    assert.equal(swarmNode.nodeValue, '系统设置');
+    assert.equal(hSwarm.getObserveCalls(), 1);
+    assert.equal(hSwarm.sandbox.__ag_i18n_dom_active, true);
+  } finally {
+    hSwarm.cleanup();
+  }
+
+  // 3. Main window with real user override activates DOM i18n, and hot-reloading back to no override restores DOM
+  const ovNode = { nodeType: 3, nodeValue: 'Settings', parentElement: mkEl() };
+  const hOv = runI18nHarness({
+    nodes: [ovNode],
+    uiLanguage: 'zh-CN',
+    hasUserI18nOverride: true
+  });
+  try {
+    assert.equal(ovNode.nodeValue, '系统设置');
+    assert.equal(hOv.getObserveCalls(), 1);
+    assert.equal(hOv.sandbox.__ag_i18n_dom_active, true);
+
+    hOv.reinject({ version: '1.6.5-yield-back', hasUserI18nOverride: false });
+    assert.equal(ovNode.nodeValue, 'Settings');
+    assert.equal(hOv.sandbox.__ag_i18n_observer, null);
+    assert.equal(hOv.sandbox.__ag_i18n_dom_active, false);
+    assert.equal(vm.runInContext('Boolean(Array.prototype.map.__agPatchedArrayMap)', hOv.sandbox), false);
+  } finally {
+    hOv.cleanup();
+  }
+
+  // 4. Scoped model-selector-* containers translate official effort tiers; bare words outside remain English
+  const selectorEl = mkEl({ closestMatchers: ['[data-testid="model-selector-panel"]'] });
+  const triggerEl = mkEl({ closestMatchers: ['[data-testid="model-selector-trigger"]'] });
+  const scopedCases = [
+    ['Minimal', '最低', selectorEl],
+    ['Low', '低', selectorEl],
+    ['Medium', '中', triggerEl],
+    ['High', '高', selectorEl],
+    ['Extra', '极高', selectorEl],
+    ['Extra High', '极高', triggerEl],
+    ['XHigh', '极高', selectorEl],
+    ['Max', '最大', selectorEl],
+    ['Thinking effort', '思考力度', selectorEl]
+  ];
+  const bareWords = ['Minimal', 'Low', 'Medium', 'High', 'Extra', 'Extra High', 'XHigh', 'Max'];
+  const scopedNodes = scopedCases.map(([v, , el]) => ({ nodeType: 3, nodeValue: v, parentElement: el }));
+  const bareNodes = bareWords.map((v) => ({ nodeType: 3, nodeValue: v, parentElement: mkEl() }));
+  const hScoped = runI18nHarness({ nodes: [...scopedNodes, ...bareNodes] });
+  try {
+    for (let i = 0; i < scopedCases.length; i++) {
+      assert.equal(scopedNodes[i].nodeValue, scopedCases[i][1], `Scoped effort mismatch for ${scopedCases[i][0]}`);
+    }
+    for (let i = 0; i < bareWords.length; i++) {
+      assert.equal(bareNodes[i].nodeValue, bareWords[i], `Bare effort word outside model-selector must stay English: ${bareWords[i]}`);
+    }
+  } finally {
+    hScoped.cleanup();
+  }
+
+  // 5. paths.mjs createBundleController ignores legacy identity overrides and flags genuine overrides
+  const tmpUserDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-i18n-override-'));
+  try {
+    const hasOverrideFlag = (expected) => {
+      const ctrl = createBundleController({ userDir: tmpUserDir, safeMode: false });
+      ctrl.rebuildBundleIfNeeded(true);
+      const { cachedInjectScript } = ctrl.getState();
+      return (
+        cachedInjectScript.includes(`"hasUserI18nOverride":${expected}`) &&
+        !cachedInjectScript.includes(`"hasUserI18nOverride":${!expected}`)
+      );
+    };
+
+    // Empty override -> false
+    fs.writeFileSync(path.join(tmpUserDir, 'i18n.override.json'), JSON.stringify({ _comment: 'empty' }));
+    assert.equal(hasOverrideFlag(false), true);
+
+    // Legacy identity-only template -> false
+    fs.writeFileSync(
+      path.join(tmpUserDir, 'i18n.override.json'),
+      JSON.stringify({ Minimal: 'Minimal', Low: 'Low', Medium: 'Medium', High: 'High', XHigh: 'XHigh', Max: 'Max' })
+    );
+    assert.equal(hasOverrideFlag(false), true);
+
+    // Custom translation -> true
+    fs.writeFileSync(path.join(tmpUserDir, 'i18n.override.json'), JSON.stringify({ 'Custom Label': '自定义标签' }));
+    assert.equal(hasOverrideFlag(true), true);
+
+    // Explicit override of existing core/i18n.json entry back to English -> true
+    fs.writeFileSync(path.join(tmpUserDir, 'i18n.override.json'), JSON.stringify({ Settings: 'Settings' }));
+    assert.equal(hasOverrideFlag(true), true);
+  } finally {
+    fs.rmSync(tmpUserDir, { recursive: true, force: true });
   }
 });

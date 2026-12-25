@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { setImmediate as yieldToDaemon } from 'node:timers/promises';
 import { extractStepStartMs, parseGenMetadataRow, parseProto } from './protobuf.mjs';
 
-export const CACHE_SCHEMA_VERSION = 6;
+export const CACHE_SCHEMA_VERSION = 7;
 export const REQUEST_RETENTION_DAYS = 182;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TOKEN_FIELDS = ['inTok', 'cacheRead', 'cacheWrite', 'outTok'];
@@ -34,7 +34,7 @@ export function formatLocalDayKey(ms) {
 
 function baseModelName(model) {
   return String(model || 'Unknown')
-    .replace(/\s*\((?:Extra High|XHigh|High|Medium|Low|Minimal)\)\s*$/i, '')
+    .replace(/\s*\((?:Extra High|XHigh|Extra|High|Medium|Low|Minimal|Max)\)\s*$/i, '')
     .trim() || 'Unknown';
 }
 
@@ -213,8 +213,8 @@ function readRollup({ trajectoryType, metadata, referenceBlobs, stepsAfter, gene
     const dayKey = formatLocalDayKey(ms);
     const day = dayAt(ms);
     const model = p.modelName || 'Unknown';
-    const tag = model.match(/\((Extra High|XHigh|High|Medium|Low|Minimal)\)\s*$/i)?.[1]?.toLowerCase();
-    const effort = tag === 'extra high' ? 'xhigh' : tag || 'standard';
+    const tag = model.match(/\((Extra High|XHigh|Extra|High|Medium|Low|Minimal|Max)\)\s*$/i)?.[1]?.toLowerCase();
+    const effort = tag === 'extra high' || tag === 'extra' ? 'xhigh' : tag || 'standard';
     const validStream = p.stream >= 0.5 && p.outTok > 0 && p.outTok / p.stream <= 1000;
     const data = { ...p, calls: 1, totalTok: p.ctx + p.outTok, effectiveTok: p.inTok + p.cacheWrite + p.outTok,
       durSec: p.totDur, errCount: Number(Boolean(p.errMsg || p.errCode)), ttftSum: p.ttft, ttftCount: Number(p.ttft > 0),

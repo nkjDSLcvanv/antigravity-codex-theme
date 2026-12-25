@@ -121,15 +121,29 @@
     }
     return String(label || '')
       .toLowerCase()
+      .replace(
+        /(?:\s+[（(]?\s*|\s*[（(]\s*)(极高|超高|最大|极低|最低|最小|中等|思考|高|中|低)\s*[）)]?\s*$/,
+        (_, tag) => {
+          if (tag === '极高' || tag === '超高') return ' extrahigh';
+          if (tag === '最大') return ' max';
+          if (tag === '极低' || tag === '最低' || tag === '最小') return ' minimal';
+          if (tag === '高') return ' high';
+          if (tag === '中' || tag === '中等') return ' medium';
+          if (tag === '低') return ' low';
+          if (tag === '思考') return ' thinking';
+          return ' ' + tag;
+        }
+      )
       .replace(/\(\s*extra[\s_-]*high\s*\)|\bextra[\s_-]*high\b/g, 'extrahigh')
       .replace(/\(\s*x[\s_-]*high\s*\)|\bx[\s_-]*high\b/g, 'extrahigh')
+      .replace(/\(\s*extra\s*\)|\bextra\b/g, 'extrahigh')
       .replace(/[^a-z0-9]+/g, '');
   }
 
   function stripQuotaEffortSuffix(label) {
     return String(label || '')
       .replace(
-        /(?:\s*[（(]?\s*(?:extra[\s_-]*high|x[\s_-]*high|minimal|low|medium|high|max|thinking)\s*[）)]?\s*)+$/i,
+        /(?:(?:\s+[（(]?\s*|\s*[（(]\s*)(?:extra[\s_-]*high|x[\s_-]*high|extra|minimal|low|medium|high|max|thinking|极高|超高|最大|极低|最低|最小|中等|思考|高|中|低)\s*[）)]?\s*)+$/i,
         ''
       )
       .trim();

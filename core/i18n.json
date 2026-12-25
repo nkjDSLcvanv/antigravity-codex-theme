@@ -2146,7 +2146,7 @@
   "Context Window": "上下文窗口",
   "Instructions and tools": "指令与工具",
   "Compacted since the last response; counts update after the next one.": "上次回复后已执行压缩；计数将在下一次回复后更新。",
-  "Thinking effort": "思考强度",
+  "Thinking effort": "思考力度",
   "Controls how much time and quota the model spends reasoning before responding. Higher effort improves accuracy on hard problems, at the cost of slower responses and higher quota use.": "控制模型在回复前用于推理的时间与额度。更高的强度可提升难题准确度，但响应更慢且消耗更多额度。",
   "Using your Gemini API key": "正在使用您的 Gemini API 密钥",
   "Manage API Key": "管理 API 密钥",

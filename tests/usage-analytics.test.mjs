@@ -912,4 +912,19 @@ test('24h rolling window includes current hour, subagent log IDs do not collide,
   const logIds = res.logs.items.map((item) => item.id);
   assert.equal(new Set(logIds).size, logIds.length);
   assert.ok(res.logs.items.every((item) => item.chatId === id(1)));
+
+  // Max and Extra effort suffixes strip cleanly into baseModelName and effort buckets
+  const maxDir = tempDir(t);
+  createDb(maxDir, id(3), {
+    created: curHourMs,
+    project: 'proj-max',
+    steps: [[1, 15, curHourMs], [2, 15, curHourMs + 500]],
+    rows: [
+      generation(1, 'Gemini 4 Neon (Max)', 1),
+      generation(2, 'Gemini 4 Hydrogen (Extra)', 1)
+    ]
+  });
+  const maxRes = await reader().getUsageAnalytics(maxDir, { nowMs: queryNowMs, range: '24h' });
+  assert.deepEqual(new Set(maxRes.filterOptions.models), new Set(['Gemini 4 Neon', 'Gemini 4 Hydrogen']));
+  assert.deepEqual(new Set(maxRes.distributions.effort.map((e) => e.key)), new Set(['max', 'xhigh']));
 });

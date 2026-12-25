@@ -47,7 +47,15 @@
     }
   };
 
-  if (MODULES.i18n) {
+  const shouldActivateDomI18n = Boolean(
+    MODULES.i18n &&
+      (IS_SWARM_PLUGIN_FRAME ||
+        Boolean(boot.hasUserI18nOverride) ||
+        (typeof isHostZhLocale === 'function' ? !isHostZhLocale() : true))
+  );
+
+  if (shouldActivateDomI18n) {
+    window.__ag_i18n_dom_active = true;
     function splitTopLevelSelectors(selStr) {
       const parts = [];
       let cur = '';
@@ -830,7 +838,7 @@
       'Command:', 'Devices', 'Memory', 'subagent', 'Enabled', 'Amber', 'Red', 'Subtle',
       'Disconnected', 'Revert', 'Authorize', 'Deprecated', 'Experimental', 'Unavailable',
       'Enterprise', 'Policy', 'Synced', 'Remove', 'Permanently delete', 'this workspace',
-      'this project'
+      'this project', 'Minimal', 'Low', 'Medium', 'High', 'Extra', 'Extra High', 'XHigh', 'Max'
     ]);
     const COST_POPOVER_LABEL_MAP = {
       'Input:': '输入：',
@@ -1328,13 +1336,21 @@
       }
       if (
         baseVal === undefined &&
-        contextEl.closest('[data-testid="model-selector-panel"], [data-testid="model-selector-item"], [data-testid="model-selector-mode-pill"]')
+        contextEl.closest(
+          '[data-testid="model-selector-panel"], [data-testid="model-selector-item"], [data-testid="model-selector-mode-pill"], [data-testid="model-selector-trigger"], [data-testid^="model-selector-effort"]'
+        )
       ) {
         if (trimmed === 'Deprecated') return '已弃用';
         if (trimmed === 'Experimental') return '实验性';
         if (trimmed === 'Unavailable') return '不可用';
         if (trimmed === 'Enterprise') return '企业';
         if (trimmed === 'Policy') return '策略';
+        if (trimmed === 'Minimal') return '最低';
+        if (trimmed === 'Low') return '低';
+        if (trimmed === 'Medium') return '中';
+        if (trimmed === 'High') return '高';
+        if (trimmed === 'Extra' || trimmed === 'Extra High' || trimmed === 'XHigh') return '极高';
+        if (trimmed === 'Max') return '最大';
       }
       if (
         baseVal === undefined &&
@@ -2069,7 +2085,7 @@
         const mCostSecT = trimmed.match(RE_COST_SECTION_HEADER);
         if (mCostSecT) return replaceTrimmed(raw, trimmed, '本轮（' + mCostSecT[2] + '）');
         const mEffortFor = trimmed.match(RE_THINKING_EFFORT_FOR);
-        if (mEffortFor) return replaceTrimmed(raw, trimmed, mEffortFor[1].trim() + ' 的思考强度');
+        if (mEffortFor) return replaceTrimmed(raw, trimmed, mEffortFor[1].trim() + ' 的思考力度');
         const mTakeCtrl = trimmed.match(RE_TAKE_CONTROL_OF);
         if (mTakeCtrl) return replaceTrimmed(raw, trimmed, '接管控制：' + mTakeCtrl[1].trim());
         const mFileExceed = trimmed.match(RE_FILE_EXCEEDS_UPLOAD);
@@ -3282,8 +3298,12 @@
     }
   } else {
     restoreNativeArrayMap();
-    if (document.body) {
-      // 若用户在配置中关闭了 i18n 模块，实时将已翻译的文本与属性还原为原始英文
+    const needDomRestore = !MODULES.i18n || Boolean(window.__ag_i18n_dom_active);
+    window.__ag_i18n_dom_active = false;
+    if (!needDomRestore) {
+      i18nInitialScanDone = true;
+    } else if (document.body) {
+      // 若用户在配置中关闭了 i18n 模块，或移除了自定义覆写并退回官方中文让路态，实时还原插件曾改写过的文本与属性
       restoreAllTranslations(document.body);
       i18nInitialScanDone = true;
     }

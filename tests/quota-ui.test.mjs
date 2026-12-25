@@ -806,3 +806,29 @@ for (const tc of [
     h.cleanup();
   });
 }
+
+test('stripQuotaEffortSuffix, formatQuotaModelShort, and pool matching support official zh-CN efforts without truncating MiniMax', () => {
+  const h = loadQuotaHelpers();
+  const groups = h.parseQuotaSummary(SAMPLE_QUOTA_RESPONSE);
+
+  assert.equal(h.stripQuotaEffortSuffix('Orchestrator Gemini Carbon 中'), 'Orchestrator Gemini Carbon');
+  assert.equal(h.stripQuotaEffortSuffix('Gemini 4 Neon 极高'), 'Gemini 4 Neon');
+  assert.equal(h.stripQuotaEffortSuffix('Gemini 4 Neon 最大'), 'Gemini 4 Neon');
+  assert.equal(h.stripQuotaEffortSuffix('Gemini 4 Hydrogen 最低'), 'Gemini 4 Hydrogen');
+  assert.equal(h.stripQuotaEffortSuffix('Gemini 4 Hydrogen Extra'), 'Gemini 4 Hydrogen');
+  assert.equal(h.stripQuotaEffortSuffix('Claude Opus 4.6（思考）'), 'Claude Opus 4.6');
+  assert.equal(h.stripQuotaEffortSuffix('MiniMax'), 'MiniMax');
+  assert.equal(h.stripQuotaEffortSuffix('MiniMax M2.5'), 'MiniMax M2.5');
+
+  assert.equal(
+    h.formatQuotaModelShort('选择模型，当前：Orchestrator Gemini Carbon 中. 适用于 /btw 和此轮次之后发送的消息'),
+    'Orch·Carbon'
+  );
+  assert.equal(h.formatQuotaModelShort('Gemini 4 Neon 极高'), '4 Neon');
+  assert.equal(h.formatQuotaModelShort('Claude Opus 4.6（思考）'), 'Opus 4.6');
+  assert.equal(h.formatQuotaModelShort('MiniMax'), 'MiniMax');
+
+  assert.equal(h.matchActiveQuotaGroupIndex(groups, 'Orchestrator Gemini Carbon 中'), 0);
+  assert.equal(h.matchActiveQuotaGroupIndex(groups, 'Gemini 3.8 Flash 高'), 0);
+  assert.equal(h.matchActiveQuotaGroupIndex(groups, 'Claude Opus 4.6（思考）'), 1);
+});

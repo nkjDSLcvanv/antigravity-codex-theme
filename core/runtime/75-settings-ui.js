@@ -401,7 +401,7 @@
             modTheme: 'Codex 昼夜主题',
             modThemeDesc: '浅色纯白与中性炭灰深色配色，随 IDE 外观自动切换',
             modI18n: '中文界面汉化',
-            modI18nDesc: '内置 2,000+ 界面与原生右键菜单词条，原地更新不影响交互，关闭即恢复英文',
+            modI18nDesc: '内置 2,900+ 界面与原生右键菜单词条；官方简体中文生效时主界面自动零开销让路，仅保留 Swarm 看板与自定义覆写',
             modFonts: '自定义字体',
             modFontsDesc: '独立于主题，按全局或分区指定 UI、对话正文与代码等宽字体',
             fontsDefaultSummary: '默认字体',
@@ -465,10 +465,10 @@
             agyRetryBtn: '重试',
             suggestModelLbl: '预测模型',
             suggestModelDescPre: '由 ',
-            suggestModelDescPost: ' 自动分组，推荐 Gemini 4 Hydrogen Low',
+            suggestModelDescPost: ' 自动分组，推荐 Gemini 4 Hydrogen 低',
             refreshModelsTitle: '重新拉取 agy models',
             menuModelsHdr: '模型',
-            menuEffortHdr: '思考强度',
+            menuEffortHdr: '思考力度',
             recommendedBadge: '推荐',
             modSsh: 'SSH Remote 远端只读统计',
             modSshDesc: '通过远端只读 Python 提取脱敏数值元数据，不在本地拷贝 .db 文件',
@@ -547,7 +547,7 @@
           modTheme: 'Codex Light & Dark Theme',
           modThemeDesc: 'Pure white light and charcoal dark palettes that follow IDE appearance automatically',
           modI18n: 'Chinese UI Localization',
-          modI18nDesc: '2,000+ built-in UI & native context menu entries applied in place; disable to restore English immediately',
+          modI18nDesc: '2,900+ UI & context menu entries; yields automatically with zero overhead when official Chinese is active (retaining Swarm Board & custom overrides)',
           modFonts: 'Custom Typography',
           modFontsDesc: 'Independent of theme; override UI, chat messages, and monospace code fonts globally or per area',
           fontsDefaultSummary: 'Default',
@@ -699,6 +699,19 @@
           family: { key: '', name: modelId || 'Gemini 3.8 Flash', efforts: [] },
           effortLabel: ''
         };
+      }
+
+      function formatSettingsEffortLabel(rawLabel) {
+        const s = String(rawLabel || '').trim();
+        if (!s || !isZhUi()) return s;
+        const low = s.toLowerCase().replace(/[\s_-]+/g, ' ');
+        if (low === 'minimal') return '最低';
+        if (low === 'low') return '低';
+        if (low === 'medium') return '中';
+        if (low === 'high') return '高';
+        if (low === 'extra' || low === 'extra high' || low === 'xhigh' || low === 'x high') return '极高';
+        if (low === 'max') return '最大';
+        return s;
       }
 
       function callDaemonBinding(bindingName, payloadObj, timeoutMs = 15000) {
@@ -1256,7 +1269,7 @@
                 escHtml(ef.id) +
                 '">' +
                 '<span>' +
-                escHtml(ef.label) +
+                escHtml(formatSettingsEffortLabel(ef.label)) +
                 '</span>' +
                 (isSel
                   ? '<svg class="ag-s-menu-row-check" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5l3 3 6-6.5"/></svg>'
@@ -1322,7 +1335,7 @@
             const isSelectedFam = selInfo.family.key === fam.key;
             const isHovered = hoveredFamilyKey === fam.key;
             const hasSub = Array.isArray(fam.efforts) && fam.efforts.length > 0;
-            const displayEffort = isSelectedFam ? selInfo.effortLabel : fam.defaultEffort || '';
+            const displayEffort = formatSettingsEffortLabel(isSelectedFam ? selInfo.effortLabel : fam.defaultEffort || '');
             const roleAttr = hasSub
               ? SUPPORTS_FOCUSGROUP
                 ? ''
@@ -2661,7 +2674,9 @@
           '<span>' +
           escHtml(selInfo.family.name) +
           '</span>' +
-          (selInfo.effortLabel ? '<span class="ag-s-trigger-effort">' + escHtml(selInfo.effortLabel) + '</span>' : '') +
+          (selInfo.effortLabel
+            ? '<span class="ag-s-trigger-effort">' + escHtml(formatSettingsEffortLabel(selInfo.effortLabel)) + '</span>'
+            : '') +
           '</span>' +
           '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="opacity:0.6;flex-shrink:0"><path d="M4 6l4 4 4-4"/></svg>' +
           '</button>' +

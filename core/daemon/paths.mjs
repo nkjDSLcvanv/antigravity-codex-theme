@@ -15,7 +15,7 @@ export const CORE_DIR = path.join(ROOT_DIR, 'core');
 export const STYLES_DIR = path.join(CORE_DIR, 'styles');
 export const RUNTIME_DIR = path.join(CORE_DIR, 'runtime');
 export const USER_DIR = path.join(ROOT_DIR, 'user');
-export const BASE_VERSION = '1.6.5';
+export const BASE_VERSION = '1.6.6';
 export const DAEMON_BOOT_ID = `${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
 
 export function parseDaemonCliArgs(argv = process.argv.slice(2)) {
@@ -515,7 +515,11 @@ export function createBundleController({
     }
     const rawOverrideDict =
       modules.i18n && !safeMode ? readJsonSafe(path.join(effectiveUserDir, 'i18n.override.json'), {}) : {};
-    const mergedDict = modules.i18n ? Object.assign({}, baseDict, normalizeOverrideDict(rawOverrideDict)) : {};
+    const normalizedOverride = modules.i18n && !safeMode ? normalizeOverrideDict(rawOverrideDict) : {};
+    const hasUserI18nOverride = Object.entries(normalizedOverride).some(([k, v]) =>
+      Object.prototype.hasOwnProperty.call(baseDict, k) ? baseDict[k] !== v : v !== k
+    );
+    const mergedDict = modules.i18n ? Object.assign({}, baseDict, normalizedOverride) : {};
     const customJs = !safeMode && modules.customJs ? readTextSafe(path.join(effectiveUserDir, 'custom.js'), '') : '';
     const runtimeTemplate = runtimeFiles.map((f) => readTextSafe(f, '')).join('\n');
 
@@ -542,6 +546,7 @@ export function createBundleController({
       .update(baseCss)
       .update(customCss)
       .update(JSON.stringify(mergedDict))
+      .update(String(hasUserI18nOverride))
       .update(customJs)
       .update(
         JSON.stringify({
@@ -582,6 +587,7 @@ export function createBundleController({
       customCss,
       themeVars,
       i18nDict: mergedDict,
+      hasUserI18nOverride,
       modules,
       selectors: activeConfig.selectors,
       userConfig: {

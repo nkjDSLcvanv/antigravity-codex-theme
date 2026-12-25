@@ -43,22 +43,48 @@
       .replace(/'/g, '&#39;');
   }
 
+  function _fallbackReplaceChineseEffortSuffix(s) {
+    return String(s || '').replace(
+      /(?:\s+[（(]?\s*|\s*[（(]\s*)(极高|超高|最大|极低|最低|最小|中等|思考|高|中|低)\s*[）)]?\s*$/,
+      (_, tag) => {
+        if (tag === '极高' || tag === '超高') return ' extrahigh';
+        if (tag === '最大') return ' max';
+        if (tag === '极低' || tag === '最低' || tag === '最小') return ' minimal';
+        if (tag === '高') return ' high';
+        if (tag === '中' || tag === '中等') return ' medium';
+        if (tag === '低') return ' low';
+        if (tag === '思考') return ' thinking';
+        return ' ' + tag;
+      }
+    );
+  }
+
   function _fallbackCleanModelLabel(raw) {
-    return String(raw || '')
-      .trim()
+    let s = String(raw || '').trim();
+    if (!s) return '';
+    s = s
       .replace(/^(?:Select model|Model(?:\s+selector)?)(?:,\s*current)?:\s*/i, '')
-      .replace(/^模型(?:选择器)?(?:[，,]\s*当前)?[：:]\s*/, '')
+      .replace(/^Change\s+.+?\s+model,\s*currently:?\s*/i, '')
+      .replace(/^(?:选择模型|模型(?:选择器)?|更改.+?模型)(?:[，,]\s*当前)?[：:]\s*/, '')
+      .trim();
+    s = s
+      .replace(/\.\s+(?:Applies\s+to|Model\s+cannot|Cannot\s+be|Disabled|Locked|Your\s+quota)[\s\S]*$/i, '')
+      .replace(/[。.]\s*(?:适用于|智能体运行期间|代理运行期间|运行期间无法|会话中途无法|该模型的)[\s\S]*$/, '')
       .replace(/,\s*(?:Model\s+cannot\s+be\s+changed|Cannot\s+be\s+changed|Disabled|Locked)[\s\S]*$/i, '')
       .replace(
-        /\s*[（(]\s*(?:Model\s+cannot\s+be\s+changed|Cannot\s+be\s+changed|智能体运行期间无法切换模型|会话中途无法更改)[^）)]*[）)]\s*$/i,
+        /\s*[（(]\s*(?:Model\s+cannot\s+be\s+changed|Cannot\s+be\s+changed|智能体运行期间无法切换模型|代理运行期间无法更改模型|运行期间无法(?:切换|更改)模型|会话中途无法更改|该模型的[^）)]*)[^）)]*[）)]\s*$/i,
         ''
       )
+      .replace(/\s*[，,]\s*[^，,]+$/i, (m) =>
+        /(?:cannot|while|running|disabled|locked|unavailable|无法|运行期间)/i.test(m) ? '' : m
+      )
       .trim();
+    if (/^(?:Select model(?:\s+to\s+send\s+message)?|选择模型(?:以发送消息)?)$/i.test(s)) return '';
+    return s;
   }
 
   function _fallbackNormalizeModelKey(label) {
-    return _fallbackCleanModelLabel(label)
-      .toLowerCase()
+    return _fallbackReplaceChineseEffortSuffix(_fallbackCleanModelLabel(label).toLowerCase())
       .replace(/\(\s*extra[\s_-]*high\s*\)|\bextra[\s_-]*high\b/g, 'extrahigh')
       .replace(/\(\s*x[\s_-]*high\s*\)|\bx[\s_-]*high\b/g, 'extrahigh')
       .replace(/\(\s*extra\s*\)|\bextra\b/g, 'extrahigh')

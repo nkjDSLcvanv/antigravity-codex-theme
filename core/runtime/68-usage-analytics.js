@@ -184,6 +184,7 @@
     }
     function effortLabel(key) {
       const map = {
+        max: t('Max', '最大'),
         xhigh: t('Extra High', '极高'),
         high: t('High', '高'),
         medium: t('Medium', '中'),

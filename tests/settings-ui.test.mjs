@@ -457,6 +457,33 @@ function createSettingsUiHarness({ initialCache, existingBootSeq = 0 } = {}) {
         if (sel === '.ag-s-nav-ver') return navVerStub;
         if (sel === '[data-testid^="settings-nav-item-"]') return existingNavItem;
         if (sel === '.relative.flex.w-full.h-full') return splitRow;
+        if (sel === '.ag-s-menu-hdr') {
+          const stack = [...el.children];
+          while (stack.length) {
+            const c = stack.shift();
+            if (c.className === 'ag-s-menu-hdr') return c;
+            if (Array.isArray(c.children)) stack.push(...c.children);
+          }
+          return null;
+        }
+        if (sel === '.ag-s-menu-list') {
+          if (el.id === 'ag-settings-effort-menu') return effortListStub;
+          const stack = [...el.children];
+          while (stack.length) {
+            const c = stack.shift();
+            if (c.id === 'ag-settings-effort-menu') continue;
+            if (c.className === 'ag-s-menu-list') return c;
+            if (Array.isArray(c.children)) stack.push(...c.children);
+          }
+          return null;
+        }
+        if (sel === '[focusgroup], [role="menu"]') {
+          return el.children.find((c) => c.getAttribute('focusgroup') || c.getAttribute('role') === 'menu') || null;
+        }
+        if (sel === '.ag-s-menu-hdr > span') {
+          if (el.id === 'ag-settings-effort-menu') return effortHdrSpanStub;
+          return null;
+        }
         return null;
       },
       querySelectorAll: () => [],
@@ -467,6 +494,9 @@ function createSettingsUiHarness({ initialCache, existingBootSeq = 0 } = {}) {
 
   const navLabelStub = { textContent: '' };
   const navVerStub = { textContent: '' };
+  const effortHdrSpanStub = { textContent: '' };
+  const effortListStub = mkEl('div');
+  effortListStub.className = 'ag-s-menu-list';
   const existingNavItem = mkEl('button');
   const firstNavGroup = mkEl('div');
   firstNavGroup.appendChild(existingNavItem);
@@ -567,11 +597,16 @@ function createSettingsUiHarness({ initialCache, existingBootSeq = 0 } = {}) {
   const clickInPane = (selector) => {
     const pane = elementsById.get('ag-settings-pane');
     assert.ok(pane, 'settings pane must be mounted');
+    const stubTarget = {
+      getBoundingClientRect: () => ({ left: 10, right: 180, top: 20, bottom: 48, width: 170, height: 28 }),
+      setAttribute() {},
+      focus() {}
+    };
     pane.dispatch('click', {
       preventDefault() {},
       stopPropagation() {},
       detail: 1,
-      target: { closest: (sel) => (sel === selector ? {} : null) }
+      target: { closest: (sel) => (sel === selector ? stubTarget : null) }
     });
   };
 
@@ -591,6 +626,9 @@ function createSettingsUiHarness({ initialCache, existingBootSeq = 0 } = {}) {
     clickInPane,
     cleanup,
     getPaneHtml,
+    getElById: (id) => elementsById.get(id) || null,
+    effortHdrSpanStub,
+    effortListStub,
     getNavVersion: () => navVerStub.textContent,
     activeTimers,
     clearedTimers,
@@ -1899,4 +1937,104 @@ test('Issue #55: settings UI shows actionable proxy/TUN hint on update timeout a
   await Promise.resolve();
   assert.match(hEn.getPaneHtml(), /SHA-256 mismatch for core\/daemon\.mjs/);
   hEn.cleanup();
+});
+
+test('75-settings-ui aligns effort header and tier display to official zh-CN while preserving canonical English model IDs', async () => {
+  const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
+  const runCase = async ({ zh }) => {
+    const h = createSettingsUiHarness();
+    h.sandbox.chrome = { i18n: { getUILanguage: () => (zh ? 'zh-CN' : 'en') } };
+    h.sandbox.__agUpdateSettings = (raw) => {
+      h.bindingCalls.push({ name: '__agUpdateSettings', payload: JSON.parse(raw) });
+    };
+    h.mount('1.6.5-effort-i18n', {
+      modules: { i18n: zh, promptSuggestions: true }
+    });
+    const initReq = h.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+    h.sandbox.__ag_on_settings_state(initReq.payload.reqId, {
+      ok: true,
+      config: {
+        promptSuggestionModel: 'gemini-4-hydrogen-low',
+        modules: { i18n: zh, promptSuggestions: true }
+      },
+      modelsInfo: {
+        families: [
+          {
+            key: 'gemini-4-hydrogen',
+            name: 'Gemini 4 Hydrogen',
+            recommended: true,
+            defaultEffort: 'Low',
+            efforts: [
+              { label: 'Minimal', id: 'gemini-4-hydrogen-minimal' },
+              { label: 'Low', id: 'gemini-4-hydrogen-low' },
+              { label: 'Medium', id: 'gemini-4-hydrogen-medium' },
+              { label: 'High', id: 'gemini-4-hydrogen-high' },
+              { label: 'Extra High', id: 'gemini-4-hydrogen-xhigh' },
+              { label: 'Max', id: 'gemini-4-hydrogen-max' }
+            ]
+          }
+        ]
+      }
+    });
+    await flushMicrotasks();
+
+    // Open level-1 model menu and level-2 effort submenu
+    h.clickInPane('#ag-s-model-trigger');
+    const modelMenu = h.getElById('ag-settings-model-menu');
+    assert.ok(modelMenu, '#ag-settings-model-menu must be mounted');
+    const modelList = modelMenu.querySelector('.ag-s-menu-list');
+    assert.ok(modelList, 'level-1 model menu list must exist');
+
+    const fakeRow = {
+      getAttribute: (k) => (k === 'data-fam-key' ? 'gemini-4-hydrogen' : null),
+      getBoundingClientRect: () => ({ left: 10, right: 180, top: 20, bottom: 48, width: 170, height: 28 }),
+      hasAttribute: () => false,
+      setAttribute() {}
+    };
+    modelList.dispatch('click', {
+      detail: 1,
+      target: { closest: (sel) => (sel === '[data-fam-key]' ? fakeRow : null) }
+    });
+
+    const paneHtml = h.getPaneHtml();
+    const listHtml = modelList.innerHTML;
+    const effortHdr = h.effortHdrSpanStub.textContent;
+    const effortHtml = h.effortListStub.innerHTML;
+
+    // Pick XHigh via canonical English ID
+    const subMenu = h.getElById('ag-settings-effort-menu');
+    assert.ok(subMenu, '#ag-settings-effort-menu must exist');
+    subMenu.dispatch('click', {
+      detail: 1,
+      target: {
+        closest: (sel) =>
+          sel === '[data-pick-effort]' ? { getAttribute: () => 'gemini-4-hydrogen-xhigh' } : null
+      }
+    });
+    const updCall = h.bindingCalls.find((c) => c.name === '__agUpdateSettings');
+    h.cleanup();
+    return { paneHtml, listHtml, effortHdr, effortHtml, updCall };
+  };
+
+  const zhRes = await runCase({ zh: true });
+  assert.match(zhRes.paneHtml, /推荐 Gemini 4 Hydrogen 低/);
+  assert.match(zhRes.paneHtml, /class="ag-s-trigger-effort">低<\/span>/);
+  assert.match(zhRes.listHtml, /class="ag-s-menu-row-effort">低<\/span>/);
+  assert.equal(zhRes.effortHdr, '思考力度');
+  assert.match(zhRes.effortHtml, /data-pick-effort="gemini-4-hydrogen-minimal"><span>最低<\/span>/);
+  assert.match(zhRes.effortHtml, /data-pick-effort="gemini-4-hydrogen-low"><span>低<\/span>/);
+  assert.match(zhRes.effortHtml, /data-pick-effort="gemini-4-hydrogen-medium"><span>中<\/span>/);
+  assert.match(zhRes.effortHtml, /data-pick-effort="gemini-4-hydrogen-high"><span>高<\/span>/);
+  assert.match(zhRes.effortHtml, /data-pick-effort="gemini-4-hydrogen-xhigh"><span>极高<\/span>/);
+  assert.match(zhRes.effortHtml, /data-pick-effort="gemini-4-hydrogen-max"><span>最大<\/span>/);
+  assert.equal(zhRes.updCall?.payload?.patch?.promptSuggestionModel, 'gemini-4-hydrogen-xhigh');
+
+  const enRes = await runCase({ zh: false });
+  assert.match(enRes.paneHtml, /Gemini 4 Hydrogen Low recommended/);
+  assert.match(enRes.paneHtml, /class="ag-s-trigger-effort">Low<\/span>/);
+  assert.match(enRes.listHtml, /class="ag-s-menu-row-effort">Low<\/span>/);
+  assert.equal(enRes.effortHdr, 'Thinking effort');
+  assert.match(enRes.effortHtml, /data-pick-effort="gemini-4-hydrogen-xhigh"><span>Extra High<\/span>/);
+  assert.match(enRes.effortHtml, /data-pick-effort="gemini-4-hydrogen-max"><span>Max<\/span>/);
+  assert.equal(enRes.updCall?.payload?.patch?.promptSuggestionModel, 'gemini-4-hydrogen-xhigh');
 });
