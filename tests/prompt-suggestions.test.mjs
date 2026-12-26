@@ -3135,7 +3135,7 @@ test('frontend skips historical idle sessions & virtual-scroll changes, triggeri
   for (const fn of h.window.__ag_cleanup_fns) fn();
 });
 
-test('acceptSuggestion restores ghost text when Lexical rejects synthetic insertion, and dismisses when inserted', () => {
+test('acceptSuggestion restores ghost text immediately on rejected insertion, restores after delay when cleared without re-predicting, and dismisses permanently on Escape', () => {
   const h = createPromptSuggestionsHarness();
   const pane = h.makePane({
     cascadeId: 'conv-accept-restore',
@@ -3153,15 +3153,15 @@ test('acceptSuggestion restores ghost text when Lexical rejects synthetic insert
   });
   assert.equal(h.getVisibleOverlayText(pane.host), '提交并推送代码');
 
-  // 1. Lexical rejects both beforeinput & paste (editor stays empty) -> suggestion MUST be restored!
+  // 1. Lexical rejects both beforeinput & paste (editor stays empty) -> suggestion MUST be restored immediately
   pane.editor.focus();
   const tab1 = h.document.dispatchEvent('keydown', { key: 'Tab' });
   assert.equal(tab1.defaultPrevented, true);
   assert.equal(h.getVisibleOverlayText(pane.host), '', 'temporarily hidden while insertion runs');
   h.flushRafs();
-  assert.equal(h.getVisibleOverlayText(pane.host), '提交并推送代码', 'failed insertion must restore suggestion');
+  assert.equal(h.getVisibleOverlayText(pane.host), '提交并推送代码', 'failed insertion must restore suggestion immediately');
 
-  // 2. Lexical accepts insertion (editor becomes non-empty) -> suggestion dismissed and stays hidden even if cleared
+  // 2. Lexical accepts insertion -> deleting text keeps ghost hidden briefly, then restores cached text without re-requesting
   const origDispatch = pane.editor.dispatchEvent.bind(pane.editor);
   pane.editor.dispatchEvent = (ev) => {
     if (ev && ev.type === 'beforeinput' && ev.data) {
@@ -3173,11 +3173,150 @@ test('acceptSuggestion restores ghost text when Lexical rejects synthetic insert
   assert.equal(tab2.defaultPrevented, true);
   h.flushRafs();
   assert.equal(pane.editor.textContent, '提交并推送代码');
+  assert.equal(h.getVisibleOverlayText(pane.host), '', 'ghost text must stay hidden while editor has content');
+
   pane.editor.textContent = '';
   h.document.dispatchEvent('input');
-  assert.equal(h.getVisibleOverlayText(pane.host), '', 'successful insertion must mark fingerprint dismissed');
+  assert.equal(h.getVisibleOverlayText(pane.host), '', 'ghost text must not flash back immediately on clear');
+  assert.equal(
+    h.document.dispatchEvent('keydown', { key: 'Tab' }).defaultPrevented,
+    false,
+    'Tab must not accept an invisible suggestion during restore cooldown'
+  );
+  assert.equal(
+    h.document.dispatchEvent('keydown', { key: 'ArrowRight' }).defaultPrevented,
+    false,
+    'ArrowRight must not accept an invisible suggestion during restore cooldown'
+  );
+
+  h.advanceTime(300);
+  assert.equal(h.getVisibleOverlayText(pane.host), '', 'ghost text must remain hidden before restore delay elapses');
+  h.advanceTime(300);
+  assert.equal(h.getVisibleOverlayText(pane.host), '提交并推送代码', 'cached ghost text must reappear after short delay');
+  assert.equal(h.requests.length, 1, 'restoring after clear must reuse cached suggestion without re-predicting');
+
+  // 3. Typing during restore cooldown cancels & resets the timer; editing non-empty accepted text skips discoverPanes/layout
+  const tab3 = h.document.dispatchEvent('keydown', { key: 'Tab' });
+  assert.equal(tab3.defaultPrevented, true);
+  h.flushRafs();
+  assert.equal(pane.editor.textContent, '提交并推送代码');
+
+  let editorRectReads = 0;
+  const origEditorRect = pane.editor.getBoundingClientRect.bind(pane.editor);
+  pane.editor.getBoundingClientRect = () => {
+    editorRectReads += 1;
+    return origEditorRect();
+  };
+  pane.editor.textContent = '提交并推送代码，顺便检查 CI';
+  h.document.dispatchEvent('input', { target: pane.editor });
+  pane.editor.textContent = '提交并推送';
+  h.document.dispatchEvent('input', { target: pane.editor });
+  assert.equal(editorRectReads, 0, 'editing non-empty accepted text must skip synchronous discoverPanes/layout reads');
+
+  pane.editor.textContent = '';
+  h.document.dispatchEvent('input', { target: pane.editor });
+  h.advanceTime(300);
+  pane.editor.textContent = 'a';
+  h.document.dispatchEvent('input', { target: pane.editor });
+  pane.editor.textContent = '';
+  h.document.dispatchEvent('input', { target: pane.editor });
+  h.advanceTime(300);
+  assert.equal(h.getVisibleOverlayText(pane.host), '', 'typing and clearing again must reset the restore delay');
+  h.advanceTime(300);
+  assert.equal(h.getVisibleOverlayText(pane.host), '提交并推送代码', 'ghost text restores after the refreshed delay');
+  assert.equal(h.requests.length, 1);
+
+  // 4. Pressing Escape while visible permanently dismisses for this turn (does not restore after waiting or re-clearing)
+  h.document.dispatchEvent('keydown', { key: 'Escape' });
+  assert.equal(h.getVisibleOverlayText(pane.host), '');
+  h.advanceTime(1000);
+  assert.equal(h.getVisibleOverlayText(pane.host), '', 'Escape-dismissed suggestion must not reappear');
+  pane.editor.textContent = '临时输入';
+  h.document.dispatchEvent('input');
+  pane.editor.textContent = '';
+  h.document.dispatchEvent('input');
+  h.advanceTime(1000);
+  assert.equal(h.getVisibleOverlayText(pane.host), '', 'typing and clearing after Escape must not resurrect dismissed suggestion');
+  assert.equal(h.requests.length, 1);
 
   for (const fn of h.window.__ag_cleanup_fns) fn();
+});
+
+test('Escape during restore cooldown, submit/generation start, and cleanup all cancel pending restore timer cleanly', () => {
+  const h = createPromptSuggestionsHarness();
+  const pane = h.makePane({
+    cascadeId: 'conv-restore-cancel',
+    userText: '检查构建状态',
+    assistantText: '构建已完成，所有产物体积正常。'
+  });
+  h.body.appendChild(pane.view);
+  const origDispatch = pane.editor.dispatchEvent.bind(pane.editor);
+  pane.editor.dispatchEvent = (ev) => {
+    if (ev && ev.type === 'beforeinput' && ev.data) {
+      pane.editor.textContent = ev.data;
+    }
+    return origDispatch(ev);
+  };
+
+  // 1) Escape while waiting on restore delay cancels timer and permanently dismisses
+  h.finishGeneration(pane);
+  assert.equal(h.requests.length, 1);
+  h.window.__ag_on_prompt_suggestion(h.requests[0].reqId, {
+    ok: true,
+    completed: true,
+    suggestion: '发布新版本'
+  });
+  pane.editor.focus();
+  h.document.dispatchEvent('keydown', { key: 'Tab' });
+  h.flushRafs();
+  pane.editor.textContent = '';
+  h.document.dispatchEvent('input');
+  h.advanceTime(200);
+  assert.equal(h.getVisibleOverlayText(pane.host), '');
+  h.document.dispatchEvent('keydown', { key: 'Escape' });
+  h.advanceTime(1000);
+  assert.equal(h.getVisibleOverlayText(pane.host), '', 'Escape during restore delay must permanently dismiss');
+
+  // 2) Starting a new generation (e.g. submitting accepted text) cancels pending restore timer so ghost never flashes
+  pane.assistantEl.textContent = '第二轮构建结果已归档。';
+  h.finishGeneration(pane);
+  assert.equal(h.requests.length, 2);
+  h.window.__ag_on_prompt_suggestion(h.requests[1].reqId, {
+    ok: true,
+    completed: true,
+    suggestion: '清理旧归档'
+  });
+  assert.equal(h.getVisibleOverlayText(pane.host), '清理旧归档');
+  h.document.dispatchEvent('keydown', { key: 'Tab' });
+  h.flushRafs();
+  pane.editor.textContent = '';
+  h.document.dispatchEvent('input');
+  const cancelBtn = h.document.createElement('BUTTON');
+  cancelBtn.setAttribute('data-testid', 'input-cancel-button');
+  pane.composer.appendChild(cancelBtn);
+  h.observers[0].trigger([{ type: 'childList', target: pane.composer, addedNodes: [cancelBtn], removedNodes: [] }]);
+  h.advanceTime(1000);
+  assert.equal(h.getVisibleOverlayText(pane.host), '', 'submitting and starting generation must cancel restore timer');
+
+  // 3) Cleanup while a restore timer is pending leaves zero leaked timers
+  pane.composer.removeChild(cancelBtn);
+  pane.assistantEl.textContent = '第三轮验证全部通过。';
+  h.observers[0].trigger([{ type: 'childList', target: pane.composer, addedNodes: [], removedNodes: [cancelBtn] }]);
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 3);
+  h.window.__ag_on_prompt_suggestion(h.requests[2].reqId, {
+    ok: true,
+    completed: true,
+    suggestion: '更新变更日志'
+  });
+  h.document.dispatchEvent('keydown', { key: 'Tab' });
+  h.flushRafs();
+  pane.editor.textContent = '';
+  h.document.dispatchEvent('input');
+  assert.ok(h.timers.size > 0, 'restore timer should be scheduled');
+
+  for (const fn of h.window.__ag_cleanup_fns) fn();
+  assert.equal(h.timers.size, 0, 'cleanup must cancel pending restore timers');
 });
 
 test('backend suggestion cache is keyed by model so switching promptSuggestionModel never serves stale results', async () => {
@@ -3406,7 +3545,7 @@ test('frontend preserves cached and in-flight suggestions across session switche
   });
   assert.equal(h.getVisibleOverlayText(paneE.host), '运行缓存回归测试', 'in-flight response renders immediately after round-trip');
 
-  // 9) Tab accept clears cached suggestion across switch
+  // 9) Tab accept preserves cached suggestion across switch when not submitted, while Escape dismisses it permanently
   const origDispatch = paneE.editor.dispatchEvent.bind(paneE.editor);
   paneE.editor.dispatchEvent = (ev) => {
     if (ev && ev.type === 'beforeinput' && ev.data) paneE.editor.textContent = ev.data;
@@ -3420,7 +3559,19 @@ test('frontend preserves cached and in-flight suggestions across session switche
   triggerBody(paneE.view);
   paneE.view.setAttribute('data-cascade-id', 'conv-inflight-echo');
   triggerBody(paneE.view);
-  assert.equal(h.getVisibleOverlayText(paneE.host), '', 'accepted suggestion must remain cleared after switching back');
+  assert.equal(
+    h.getVisibleOverlayText(paneE.host),
+    '运行缓存回归测试',
+    'Tab-accepted but unsent suggestion remains cached across session switch without re-predicting'
+  );
+  assert.equal(h.requests.length, beforeEcho + 1);
+
+  h.document.dispatchEvent('keydown', { key: 'Escape' });
+  paneE.view.setAttribute('data-cascade-id', 'conv-inflight-other');
+  triggerBody(paneE.view);
+  paneE.view.setAttribute('data-cascade-id', 'conv-inflight-echo');
+  triggerBody(paneE.view);
+  assert.equal(h.getVisibleOverlayText(paneE.host), '', 'Escape-dismissed suggestion must remain cleared after switching back');
 
   for (const fn of h.window.__ag_cleanup_fns) fn();
 });

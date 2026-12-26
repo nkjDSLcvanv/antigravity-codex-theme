@@ -121,8 +121,8 @@
       "bytes": 81870
     },
     "runtime/70-prompt-suggestions.js": {
-      "sha256": "ed2f3f94543dc8757dfc58bc07683f581e890357cca9e516abcf96b3b24404c1",
-      "bytes": 78900
+      "sha256": "44f2e47f887a382c9fd012e6157995e448736abe880afb49283ccad2f4cc8f89",
+      "bytes": 80836
     },
     "runtime/75-settings-ui.js": {
       "sha256": "47563402b367342276921e2502d73ca77800991e4f43e37209bc1662de24b037",

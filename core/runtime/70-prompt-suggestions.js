@@ -88,6 +88,7 @@
       const INFLIGHT_TIMEOUT_MS = 90000;
       const RETRY_BACKOFF_MS = 2500;
       const MAX_TICK_WAIT_MS = 600;
+      const RESTORE_DELAY_MS = 600;
       const CANCEL_SETTLE_DELAY_MS = 50;
       const SUBMIT_PROBE_DELAY_MS = 30;
       const WARMUP_EDGE_COOLDOWN_MS = 5000;
@@ -340,7 +341,9 @@
           wasGenerating: false,
           seenIdleFingerprint: '',
           awaitingReply: false,
-          armedFingerprint: ''
+          armedFingerprint: '',
+          editorHadContent: false,
+          restoreTimer: null
         };
       }
 
@@ -374,6 +377,26 @@
         state.retryCount = 0;
       }
 
+      function clearRestoreState(state) {
+        if (!state) return;
+        if (state.restoreTimer) {
+          clearTimeout(state.restoreTimer);
+          state.restoreTimer = null;
+        }
+      }
+
+      function isRestorePending(state) {
+        return Boolean(state && state.restoreTimer !== null);
+      }
+
+      function scheduleSuggestionRestore(state) {
+        if (!state || disposed || state.restoreTimer !== null) return;
+        state.restoreTimer = setTimeout(() => {
+          state.restoreTimer = null;
+          if (!disposed) syncOverlays();
+        }, RESTORE_DELAY_MS);
+      }
+
       function scheduleRetryAfterBackoff(state, fp, delayMs = RETRY_BACKOFF_MS) {
         if (!state || !fp || disposed) return;
         const nextCount = state.retryFingerprint === fp ? state.retryCount + 1 : 1;
@@ -400,6 +423,8 @@
         if (!state) return;
         state.currentSuggestion = '';
         state.currentFingerprint = '';
+        state.editorHadContent = false;
+        clearRestoreState(state);
         clearRetryState(state);
         if (clearInflight) {
           clearInflightState(state);
@@ -433,6 +458,7 @@
             const st = paneStates.get(editor);
             clearInflightState(st);
             clearRetryState(st);
+            clearRestoreState(st);
             paneStates.delete(editor);
           }
         }
@@ -1367,25 +1393,42 @@
           let overlay = host.querySelector('.' + OVERLAY_CLASS);
           let activeText = '';
 
-          if (
+          const hasValidSuggestion = Boolean(
             state &&
-            state.currentSuggestion &&
-            state.currentFingerprint &&
-            !dismissedFingerprints.has(state.currentFingerprint) &&
-            !isEditorImeComposing(editor) &&
-            !hasNativeSuggestedInput(editor, pane.inputBox) &&
-            isEditorEmpty(editor)
-          ) {
-            if (pane.turn === undefined || pane.generating === undefined) {
-              evaluatePane(pane);
+              state.currentSuggestion &&
+              state.currentFingerprint &&
+              !dismissedFingerprints.has(state.currentFingerprint)
+          );
+          if (hasValidSuggestion) {
+            const editorEmpty = isEditorEmpty(editor);
+            if (!editorEmpty) {
+              state.editorHadContent = true;
+              clearRestoreState(state);
+            } else if (state.editorHadContent) {
+              state.editorHadContent = false;
+              scheduleSuggestionRestore(state);
             }
-            const scopeMatches = !state.scopeKey || state.scopeKey === pane.scopeKey;
-            const fpMatches = Boolean(pane.turn && pane.turn.fingerprint === state.currentFingerprint);
-            if (!pane.generating && scopeMatches && fpMatches) {
-              activeText = state.currentSuggestion;
-            } else {
-              reconcilePaneState(pane, state);
+
+            if (
+              editorEmpty &&
+              !isRestorePending(state) &&
+              !isEditorImeComposing(editor) &&
+              !hasNativeSuggestedInput(editor, pane.inputBox)
+            ) {
+              if (pane.turn === undefined || pane.generating === undefined) {
+                evaluatePane(pane);
+              }
+              const scopeMatches = !state.scopeKey || state.scopeKey === pane.scopeKey;
+              const fpMatches = Boolean(pane.turn && pane.turn.fingerprint === state.currentFingerprint);
+              if (!pane.generating && scopeMatches && fpMatches) {
+                activeText = state.currentSuggestion;
+              } else {
+                reconcilePaneState(pane, state);
+              }
             }
+          } else if (state) {
+            state.editorHadContent = false;
+            clearRestoreState(state);
           }
 
           if (!activeText) {
@@ -1482,6 +1525,7 @@
         const state = paneStates.get(editor);
         if (!state || !state.currentSuggestion || !state.currentFingerprint) return false;
         if (dismissedFingerprints.has(state.currentFingerprint)) return false;
+        if (isRestorePending(state) || state.editorHadContent) return false;
 
         evaluatePane(pane);
         if (
@@ -1496,22 +1540,22 @@
         }
 
         const fp = state.currentFingerprint;
-        const scopeKey = pane.scopeKey;
-        const assistantTailHash = pane.turn.assistantTailHash;
-        const hasValidScope = Boolean(getBackgroundGeneratingKey(pane));
         const text = state.currentSuggestion;
+        clearRestoreState(state);
         state.currentSuggestion = '';
         syncOverlays(panes);
         const started = insertTextIntoLexical(editor, text, (inserted) => {
           if (disposed) return;
-          if (inserted) {
-            markDismissed(fp, scopeKey, assistantTailHash, hasValidScope);
-          } else if (
+          if (
             paneStates.get(editor) === state &&
             state.currentFingerprint === fp &&
-            !state.currentSuggestion
+            !state.currentSuggestion &&
+            !dismissedFingerprints.has(fp)
           ) {
             state.currentSuggestion = text;
+            if (inserted) {
+              state.editorHadContent = true;
+            }
           }
           syncOverlays();
         });
@@ -1727,6 +1771,9 @@
         ) {
           return;
         }
+        if (isAcceptKey && (isRestorePending(cachedState) || cachedState.editorHadContent)) {
+          return;
+        }
 
         const panes = discoverPanes();
         prunePaneStates(panes);
@@ -1759,7 +1806,7 @@
         }
 
         if (isAcceptKey) {
-          if (hasOpenPopupMenu()) return;
+          if (isRestorePending(state) || state.editorHadContent || hasOpenPopupMenu()) return;
           e.preventDefault();
           e.stopPropagation();
           acceptSuggestion(editor);
@@ -1773,6 +1820,8 @@
             pane.turn.assistantTailHash,
             Boolean(getBackgroundGeneratingKey(pane))
           );
+          clearRestoreState(state);
+          state.editorHadContent = false;
           state.currentSuggestion = '';
           syncOverlays(panes);
         }
@@ -1810,8 +1859,15 @@
         scheduleTick(60);
       }
 
-      function onInput() {
+      function onInput(e) {
         if (disposed || !hasAnyRenderableSuggestion()) return;
+        const editor = resolveEventEditor(e);
+        if (editor) {
+          const state = paneStates.get(editor);
+          if (state && state.editorHadContent && !isRestorePending(state) && !isEditorEmpty(editor)) {
+            return;
+          }
+        }
         syncOverlays();
       }
 
@@ -2074,6 +2130,7 @@
         for (const st of paneStates.values()) {
           clearInflightState(st);
           clearRetryState(st);
+          clearRestoreState(st);
         }
         cancelInflightRequests(() => true);
         armedFingerprints.clear();
