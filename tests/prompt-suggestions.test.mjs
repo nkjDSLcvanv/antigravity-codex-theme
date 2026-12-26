@@ -3195,19 +3195,31 @@ test('acceptSuggestion restores ghost text immediately on rejected insertion, re
   assert.equal(h.getVisibleOverlayText(pane.host), '提交并推送代码', 'cached ghost text must reappear after short delay');
   assert.equal(h.requests.length, 1, 'restoring after clear must reuse cached suggestion without re-predicting');
 
-  // 3. Typing during restore cooldown cancels & resets the timer; accepting again still works cleanly
+  // 3. Typing during restore cooldown cancels & resets the timer; editing non-empty accepted text skips discoverPanes/layout
   const tab3 = h.document.dispatchEvent('keydown', { key: 'Tab' });
   assert.equal(tab3.defaultPrevented, true);
   h.flushRafs();
   assert.equal(pane.editor.textContent, '提交并推送代码');
 
+  let editorRectReads = 0;
+  const origEditorRect = pane.editor.getBoundingClientRect.bind(pane.editor);
+  pane.editor.getBoundingClientRect = () => {
+    editorRectReads += 1;
+    return origEditorRect();
+  };
+  pane.editor.textContent = '提交并推送代码，顺便检查 CI';
+  h.document.dispatchEvent('input', { target: pane.editor });
+  pane.editor.textContent = '提交并推送';
+  h.document.dispatchEvent('input', { target: pane.editor });
+  assert.equal(editorRectReads, 0, 'editing non-empty accepted text must skip synchronous discoverPanes/layout reads');
+
   pane.editor.textContent = '';
-  h.document.dispatchEvent('input');
+  h.document.dispatchEvent('input', { target: pane.editor });
   h.advanceTime(300);
   pane.editor.textContent = 'a';
-  h.document.dispatchEvent('input');
+  h.document.dispatchEvent('input', { target: pane.editor });
   pane.editor.textContent = '';
-  h.document.dispatchEvent('input');
+  h.document.dispatchEvent('input', { target: pane.editor });
   h.advanceTime(300);
   assert.equal(h.getVisibleOverlayText(pane.host), '', 'typing and clearing again must reset the restore delay');
   h.advanceTime(300);

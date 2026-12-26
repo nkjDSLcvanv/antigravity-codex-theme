@@ -1859,8 +1859,15 @@
         scheduleTick(60);
       }
 
-      function onInput() {
+      function onInput(e) {
         if (disposed || !hasAnyRenderableSuggestion()) return;
+        const editor = resolveEventEditor(e);
+        if (editor) {
+          const state = paneStates.get(editor);
+          if (state && state.editorHadContent && !isRestorePending(state) && !isEditorEmpty(editor)) {
+            return;
+          }
+        }
         syncOverlays();
       }
 
