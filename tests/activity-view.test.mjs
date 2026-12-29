@@ -2288,21 +2288,134 @@ test('Hot re-injection preserves active inline Rename draft without dispatching 
   assertProjectRestoresAfterGrace(f, toggles, 500);
 });
 
-test('A hidden settings font menu returned by querySelectorAll does not delay restoration', t => {
+test('Disabling the theme deletes pending reveal and rename handoffs without restoring on later re-enable', t => {
+  const { f, row, toggles } = revealProjectRow(t);
+  const inp = f.makeEl('input');
+  inp.value = 'Draft';
+  inp.dispatchEvent = () => true;
+  row.renameInput = inp;
+  f.overlays.add('[data-testid="confirm-delete-conversation"]');
+  f.sandbox.__ag_pending_rename_handoff = {
+    bootSeq: f.sandbox.__ag_bundle_boot_seq,
+    savedAt: Date.now(),
+    cid: f.cid,
+    nativeRow: row,
+    value: 'Draft'
+  };
+  f.sandbox.__AG_BOOT_PAYLOAD__.enabled = false;
+  vm.runInContext(activityBundle, f.sandbox);
+  assert.equal(f.sandbox.__ag_pending_reveal_restore, undefined);
+  assert.equal(f.sandbox.__ag_pending_rename_handoff, undefined);
+  // Re-enabling later must NOT adopt any stale reveal restore.
+  f.overlays.clear();
+  f.sandbox.__AG_BOOT_PAYLOAD__.enabled = true;
+  vm.runInContext(activityBundle, f.sandbox);
+  f.tick(2000);
+  assert.deepEqual(toggles, ['app']);
+  assert.equal(f.listEl.scrollTop, 420);
+});
+
+for (const reason of ['mismatched bootSeq', 'expired TTL']) {
+  test('Pending reveal and rename handoffs with ' + reason + ' are discarded on mount', t => {
+    const { f, row, toggles } = revealProjectRow(t);
+    const inp = f.makeEl('input');
+    inp.value = 'Stale Draft';
+    inp.dispatchEvent = () => true;
+    row.renameInput = inp;
+    f.overlays.add('[data-testid="confirm-delete-conversation"]');
+    f.cleanup();
+    assert.ok(f.sandbox.__ag_pending_reveal_restore);
+    f.sandbox.__ag_pending_rename_handoff = {
+      bootSeq: f.sandbox.__ag_pending_reveal_restore.bootSeq,
+      savedAt: f.sandbox.__ag_pending_reveal_restore.savedAt,
+      cid: f.cid,
+      nativeRow: row,
+      value: 'Stale Draft'
+    };
+    if (reason === 'mismatched bootSeq') {
+      f.sandbox.__ag_bundle_boot_seq += 1;
+    } else {
+      f.tick(15000);
+    }
+    const top = f.makeEl('div');
+    const title = top.appendChild(f.makeEl('span'));
+    title.textContent = 'Older Conversation';
+    const card = f.makeEl('div');
+    card.setAttribute('data-cascade-id', f.cid);
+    card.appendChild(top);
+    card.querySelector = sel => (sel === '.ag-av-title' ? title : null);
+    const origGetById = f.sandbox.document.getElementById;
+    f.sandbox.document.getElementById = id => {
+      const el = origGetById(id);
+      if (id === 'ag-activity-view' && el) {
+        el.querySelectorAll = sel => (sel === '.ag-av-card[data-cascade-id]' ? [card] : []);
+      }
+      return el;
+    };
+    f.overlays.clear();
+    vm.runInContext(activityBundle, f.sandbox);
+    assert.equal(f.sandbox.__ag_pending_reveal_restore, undefined);
+    assert.equal(f.sandbox.__ag_pending_rename_handoff, undefined);
+    assert.equal(top.children.find(c => c.tagName === 'INPUT'), undefined, 'Stale rename handoff must not mount proxy input');
+    f.tick(2000);
+    assert.deepEqual(toggles, ['app'], 'Stale handoff (' + reason + ') must not restore old collapsed state');
+    assert.equal(f.listEl.scrollTop, 420);
+  });
+}
+
+for (const settingsMenuId of ['ag-settings-font-menu', 'ag-settings-model-menu', 'ag-settings-effort-menu']) {
+  for (const popoverOpen of [false, true]) {
+    test(
+      'Settings popover container #' +
+        settingsMenuId +
+        ' (popover="auto", open=' +
+        popoverOpen +
+        ', flex child) does not delay restoration',
+      t => {
+        const { f, toggles } = revealProjectRow(t);
+        const menu = f.makeEl('div', settingsMenuId);
+        menu.setAttribute('popover', 'auto');
+        menu.matches = sel => (sel === ':popover-open' ? popoverOpen : false);
+        const list = menu.appendChild(f.makeEl('div'));
+        list.className = 'ag-s-menu-list';
+        list.setAttribute('role', 'menu');
+        list.nodeType = 1;
+        f.sandbox.getComputedStyle = el =>
+          el === list ? { display: 'flex', visibility: 'visible' } : { display: 'none', visibility: 'visible' };
+        const doc = f.sandbox.document;
+        const queryAll = doc.querySelectorAll;
+        doc.querySelectorAll = sel => (sel.includes('[role="menu"]') ? [list] : queryAll(sel));
+        f.tick(1000);
+        assert.deepEqual(toggles, ['app', 'app']);
+        assert.equal(f.listEl.scrollTop, 173);
+      }
+    );
+  }
+}
+
+test('Generic [popover="auto"] ancestor ignores closed popovers and holds open popovers until closed', t => {
   const { f, toggles } = revealProjectRow(t);
-  const menu = f.makeEl('div');
-  menu.className = 'ag-s-menu';
-  menu.hidden = true;
-  const list = menu.appendChild(f.makeEl('div'));
-  list.className = 'ag-s-menu-list';
-  list.setAttribute('role', 'menu');
-  list.closest = sel => sel === '.ag-s-menu' ? menu : null;
+  let popoverOpen = false;
+  const pop = f.makeEl('div', 'host-popover-menu');
+  pop.setAttribute('popover', 'auto');
+  pop.matches = sel => (sel === ':popover-open' ? popoverOpen : false);
+  const innerMenu = pop.appendChild(f.makeEl('div'));
+  innerMenu.setAttribute('role', 'menu');
+  innerMenu.nodeType = 1;
+  f.sandbox.getComputedStyle = el => (el === innerMenu ? { display: 'flex', visibility: 'visible' } : { display: 'none', visibility: 'visible' });
   const doc = f.sandbox.document;
   const queryAll = doc.querySelectorAll;
-  doc.querySelectorAll = sel => sel.includes('[role="menu"]') ? [list] : queryAll(sel);
-  f.tick(1000);
-  assert.deepEqual(toggles, ['app', 'app']);
-  assert.equal(f.listEl.scrollTop, 173);
+  doc.querySelectorAll = sel => (sel.includes('[role="menu"]') ? [innerMenu] : queryAll(sel));
+
+  // Open generic popover keeps revealed row open until it closes.
+  popoverOpen = true;
+  f.tick(2000);
+  assert.deepEqual(toggles, ['app']);
+  assert.equal(f.listEl.scrollTop, 420);
+
+  // Closing the popover (without setting hidden, while inner [role="menu"] stays display: flex) lets restoration finish.
+  popoverOpen = false;
+  assertProjectRestoresAfterGrace(f, toggles, 500);
 });
 
 test('Priority dismissal records preserve concurrent signals and normalize persisted fields', () => {
@@ -2316,23 +2429,29 @@ test('Priority dismissal records preserve concurrent signals and normalize persi
     wasActive: true, wasUnread: true, previewLoaded: false, attentionState: 'waiting'
   });
   const map = normalizeDismissedPriorityMap({
-    ' chat ': rec, ' ': rec, invalid: null, legacy: { dismissedAt: '17.9', modSec: -1, waitingSig: '2.7' }
+    ' chat ': rec,
+    ' ': rec,
+    invalid: null,
+    settledLoaded: createPriorityDismissalRecord({ previewLoaded: true }, 999),
+    settledPending: createPriorityDismissalRecord({ previewLoaded: false }, 998),
+    legacy: { dismissedAt: '17.9', modSec: -1, waitingSig: '2.7' }
   });
-  assert.deepEqual(Object.keys(map), ['chat', 'legacy']);
+  assert.deepEqual(Object.keys(map), ['chat', 'settledPending', 'legacy']);
   assert.deepEqual(map.chat, rec);
+  assert.equal(map.settledLoaded, undefined, 'Settled idle records with loaded preview must be dropped on normalize');
   assert.deepEqual({ ...map.legacy }, {
     dismissedAt: 17, modSec: 0, waitingSig: 2, hasError: false,
     wasActive: false, wasUnread: false, previewLoaded: true, attentionState: 'idle'
   });
 });
 
-test('The 300-dismissal cap evicts settled chats first, then the oldest remaining dismissal', () => {
+test('The 300-dismissal cap evicts settled pending-preview chats first, then the oldest remaining dismissal', () => {
   const { createPriorityDismissalRecord, normalizeDismissedPriorityMap } = loadActivityPureHelpers();
-  const raw = { idle: createPriorityDismissalRecord({}, 500) };
+  const raw = { idlePending: createPriorityDismissalRecord({ previewLoaded: false }, 500) };
   for (let i = 1; i <= 300; i++) raw[i] = createPriorityDismissalRecord({ isActive: true }, i);
   const capped = normalizeDismissedPriorityMap(raw);
   assert.equal(Object.keys(capped).length, 300);
-  assert.equal(capped.idle, undefined);
+  assert.equal(capped.idlePending, undefined);
   assert.deepEqual(capped[1], raw[1]);
   raw.waiting = createPriorityDismissalRecord({ hasWaiting: true }, 501);
   const next = normalizeDismissedPriorityMap(raw);
@@ -2387,11 +2506,17 @@ test('Unread timestamps retain millisecond precision while streaming stays dismi
   const stream = evaluatePriorityDismissal({ ...item, isActive: true, modSec: 900 }, running);
   assert.equal(stream.status, 'dismissed');
   assert.equal(stream.record.modSec, 100);
-  const viewed = { isActive: false, isUnread: false, modSec: 901 };
+  const viewed = { isActive: false, isUnread: false, modSec: 901, previewLoaded: true };
   const done = evaluatePriorityDismissal(viewed, stream.record);
-  assert.equal(done.status, 'update');
-  assert.deepEqual(done.record, createPriorityDismissalRecord(viewed, 500));
-  assert.equal(evaluatePriorityDismissal(viewed, done.record).status, 'dismissed');
+  assert.deepEqual({ ...done }, { status: 'clear', record: null });
+  // When preview has not loaded yet, settling to idle lowers baseline until preview confirms no error.
+  const pendingRunning = createPriorityDismissalRecord({ ...item, isActive: true, previewLoaded: false }, 500);
+  const pendingDone = evaluatePriorityDismissal({ isActive: false, isUnread: false, modSec: 901, previewLoaded: false }, pendingRunning);
+  assert.equal(pendingDone.status, 'update');
+  assert.equal(pendingDone.record.attentionState, 'idle');
+  assert.equal(pendingDone.record.previewLoaded, false);
+  const confirmedIdle = evaluatePriorityDismissal(viewed, pendingDone.record);
+  assert.deepEqual({ ...confirmedIdle }, { status: 'clear', record: null });
 });
 
 test('Lazy previews retain known errors and absorb only historical errors on first load', () => {
@@ -2443,18 +2568,18 @@ function cardHtml(h, id) {
   return cards[0].split('<div class="ag-av-secondary">')[0];
 }
 
-function clickRenderedButton(h, container, html, selector, attribute) {
+function clickRenderedButton(h, container, html, selector, attribute, evInit = {}) {
   const button = html.match(/<button [^>]+>/g)?.find(tag => tag.includes(attribute));
   assert.ok(button, attribute);
   const target = h.makeEl('button');
   for (const [, key, value] of button.matchAll(/(data-av-[\w-]+)="([^"]*)"/g)) target.setAttribute(key, value);
   target.closest = sel => sel === selector ? target : null;
-  container.dispatch('click', { target });
+  container.dispatch('click', { target, ...evInit });
 }
 
-function clickCardAction(h, id, action = 'dismiss-priority') {
+function clickCardAction(h, id, action = 'dismiss-priority', evInit = {}) {
   const attr = 'data-av-' + action;
-  clickRenderedButton(h, h.getPanel(), cardHtml(h, id), '[' + attr + ']', attr + '="' + id + '"');
+  clickRenderedButton(h, h.getPanel(), cardHtml(h, id), '[' + attr + ']', attr + '="' + id + '"', evInit);
 }
 
 function openPriorityOptions(h) {
@@ -2464,44 +2589,36 @@ function openPriorityOptions(h) {
   return menu;
 }
 
-function clickMenuAction(h, action) {
+function clickMenuAction(h, action, evInit = {}) {
   const menu = h.getOptionsMenu();
-  clickRenderedButton(h, menu, menu.innerHTML, 'button[data-av-act]', 'data-av-act="' + action + '"');
+  clickRenderedButton(h, menu, menu.innerHTML, 'button[data-av-act]', 'data-av-act="' + action + '"', evInit);
 }
 
 for (const [state, fields] of [
   ['active', { status: 2 }], ['waiting', { waitingSteps: [{}] }], ['error', { interrupted: true }],
-  ['unread', {}], ['held-read', {}]
+  ['unread', {}]
 ]) {
-  test('Dismissing ' + state + ' moves only the Priority card, preserves focus and survives reopen and reload', t => {
+  test('Dismissing live ' + state + ' moves only the Priority card and survives reopen and reload', t => {
     const summaries = { [chatA]: fields };
-    const indexes = { serverUnread: { [chatA]: state === 'unread' || state === 'held-read' } };
+    const indexes = { serverUnread: { [chatA]: state === 'unread' } };
     const h = openPriorityView(t, summaries, { indexes });
-    if (state === 'held-read') clickCardAction(h, chatA, 'toggle-unread');
     const before = cardHtml(h, chatA);
-    const attention = state === 'held-read' ? 'idle' : state;
     assert.match(before, /data-section-key="priority"/);
-    assert.ok(before.includes('data-attention="' + attention + '"'));
+    assert.ok(before.includes('data-attention="' + state + '"'));
     assert.equal(before.includes('data-av-toggle-unread='), state !== 'active');
     assert.equal(before.match(/<button /g).length, state === 'active' ? 1 : 2);
-    const panel = h.getPanel();
-    h.document.activeElement = panel.appendChild(h.makeEl('button'));
-    const moved = h.makeEl('div');
-    moved.setAttribute('data-cascade-id', chatA);
-    panel.querySelectorAll = sel => sel === '.ag-av-card[data-cascade-id]' ? [moved] : [];
     const readTimes = h.storageMap.get(READ_KEY);
-    clickCardAction(h, chatA);
-    assert.equal(moved.focused, true);
+    clickCardAction(h, chatA, 'dismiss-priority', { detail: 1 });
     assert.deepEqual(h.navigated, []);
     assert.equal(h.storageMap.get(READ_KEY), readTimes);
     assert.equal(h.storageMap.has(MANUAL_UNREAD_KEY), false);
     const saved = JSON.parse(h.storageMap.get(DISMISS_KEY));
-    assert.equal(saved[chatA].attentionState, attention);
+    assert.equal(saved[chatA].attentionState, state);
     const checkMoved = view => {
       const card = cardHtml(view, chatA);
       assert.match(card, /data-section-key="recent:day:2026-12-04"/);
       assert.doesNotMatch(card, /data-av-dismiss-priority/);
-      assert.ok(card.includes('data-attention="' + attention + '"'));
+      assert.ok(card.includes('data-attention="' + state + '"'));
       assert.deepEqual(JSON.parse(view.storageMap.get(DISMISS_KEY)), saved);
     };
     checkMoved(h);
@@ -2512,6 +2629,197 @@ for (const [state, fields] of [
     checkMoved(openPriorityView(t, summaries, { indexes, localStorage: h.storageMap }));
   });
 }
+
+test('Dismissing held-read stays session-only without persisting dead idle records across reopen or reload', t => {
+  const summaries = { [chatA]: {} };
+  const indexes = { serverUnread: { [chatA]: true } };
+  const h = openPriorityView(t, summaries, { indexes });
+  clickCardAction(h, chatA, 'toggle-unread');
+  const before = cardHtml(h, chatA);
+  assert.match(before, /data-section-key="priority"/);
+  assert.match(before, /data-attention="idle"/);
+  const readTimes = h.storageMap.get(READ_KEY);
+  clickCardAction(h, chatA, 'dismiss-priority', { detail: 1 });
+  assert.deepEqual(h.navigated, []);
+  assert.equal(h.storageMap.get(READ_KEY), readTimes);
+  assert.equal(h.storageMap.has(DISMISS_KEY), false, 'held-read dismissal must not persist to localStorage');
+  assert.equal(h.storageMap.has('ag-activity-dismissed-sync-meta-v1'), false);
+  assert.match(cardHtml(h, chatA), /data-section-key="recent:day:2026-12-04"/);
+
+  // Same open session offers Restore dismissed priority and recovers the held-read card.
+  const menu = openPriorityOptions(h);
+  assert.match(menu.innerHTML, /data-av-act="restore-dismissed-priority"/);
+  assert.match(menu.innerHTML, /data-av-act="restore-defaults"/);
+  clickMenuAction(h, 'restore-dismissed-priority');
+  assert.match(cardHtml(h, chatA), /data-section-key="priority"/);
+
+  // Dismiss again, then close & reopen (and reload): no dead restore item or reset icon remains.
+  clickCardAction(h, chatA, 'dismiss-priority', { detail: 1 });
+  h.sandbox.__ag_set_activity_view_open(false);
+  h.sandbox.__ag_set_activity_view_open(true);
+  assert.match(cardHtml(h, chatA), /data-section-key="recent:day:2026-12-04"/);
+  const reopenedMenu = openPriorityOptions(h);
+  assert.doesNotMatch(reopenedMenu.innerHTML, /restore-dismissed-priority/);
+  assert.doesNotMatch(reopenedMenu.innerHTML, /restore-defaults/);
+
+  const reloaded = openPriorityView(t, summaries, { indexes, localStorage: h.storageMap });
+  assert.match(cardHtml(reloaded, chatA), /data-section-key="recent:day:2026-12-04"/);
+  const reloadedMenu = openPriorityOptions(reloaded);
+  assert.doesNotMatch(reloadedMenu.innerHTML, /restore-dismissed-priority/);
+  assert.doesNotMatch(reloadedMenu.innerHTML, /restore-defaults/);
+});
+
+test('Priority dismiss focuses next Priority card with preventScroll only on keyboard trigger and never focuses moved card', t => {
+  const h = openPriorityView(t, { [chatA]: { status: 2 }, [chatB]: { interrupted: true } });
+  const panel = h.getPanel();
+  const cardA = h.makeEl('div');
+  cardA.setAttribute('data-cascade-id', chatA);
+  const cardB = h.makeEl('div');
+  cardB.setAttribute('data-cascade-id', chatB);
+  panel.querySelectorAll = sel => (sel === '.ag-av-card[data-cascade-id]' ? [cardA, cardB] : []);
+  const activeBtn = panel.appendChild(h.makeEl('button'));
+  activeBtn.matches = () => false;
+  h.document.activeElement = activeBtn;
+
+  // 1. Mouse click (detail: 1) must NOT focus remaining Priority card (avoids stuck :focus-within actions).
+  clickCardAction(h, chatA, 'dismiss-priority', { detail: 1 });
+  assert.equal(cardB.focused, false);
+  assert.equal(cardA.focused, false);
+
+  // Restore both cards so Priority has [chatB (error), chatA (active)].
+  openPriorityOptions(h);
+  clickMenuAction(h, 'restore-dismissed-priority');
+  cardA.focused = false;
+  cardB.focused = false;
+  cardA.focusOptions = null;
+  cardB.focusOptions = null;
+
+  // 2. Keyboard activation (detail: 0) moves focus to the remaining Priority card with preventScroll: true.
+  clickCardAction(h, chatB, 'dismiss-priority', { detail: 0 });
+  assert.equal(cardA.focused, true);
+  assert.deepEqual({ ...cardA.focusOptions }, { preventScroll: true });
+
+  // 3. Keyboard activation on the LAST Priority card must NOT fall back to focusing the moved card in Today.
+  cardA.focused = false;
+  cardB.focused = false;
+  clickCardAction(h, chatA, 'dismiss-priority', { detail: 0 });
+  assert.equal(cardA.focused, false);
+  assert.equal(cardB.focused, false);
+
+  // 4. :focus-visible fallback without detail also focuses the remaining Priority card with preventScroll: true.
+  openPriorityOptions(h);
+  clickMenuAction(h, 'restore-dismissed-priority');
+  cardA.focused = false;
+  cardA.focusOptions = null;
+  activeBtn.matches = sel => sel === ':focus-visible';
+  clickCardAction(h, chatB, 'dismiss-priority');
+  assert.equal(cardA.focused, true);
+  assert.deepEqual({ ...cardA.focusOptions }, { preventScroll: true });
+});
+
+test('Settling a dismissed live chat to idle prunes localStorage once preview loads and hides dead restore menu items', t => {
+  const h = openPriorityView(t, { [chatA]: { status: 2 } });
+  clickCardAction(h, chatA, 'dismiss-priority', { detail: 1 });
+  const menu = openPriorityOptions(h);
+  assert.match(menu.innerHTML, /restore-dismissed-priority/);
+  assert.match(menu.innerHTML, /restore-defaults/);
+
+  // Chat finishes & is already read while preview has not loaded yet: menu must not show a dead restore item.
+  const ts = h.storeState.trajectorySummaries;
+  h.storeState.trajectorySummaries = {
+    ...ts,
+    summaries: { [chatA]: { ...ts.summaries[chatA], status: 1 } }
+  };
+  h.notifyStore();
+  assert.doesNotMatch(menu.innerHTML, /restore-dismissed-priority/);
+  assert.doesNotMatch(menu.innerHTML, /restore-defaults/);
+
+  // Once daemon preview loads with no error, the settled idle record is deleted from localStorage.
+  assert.ok(h.previewRequests.length >= 1);
+  h.sandbox.__ag_on_activity_previews(h.previewRequests[0].reqId, {
+    ok: true,
+    previews: { [chatA]: { text: 'All done', hasError: false, sig: 'done-1' } }
+  });
+  assert.deepEqual(JSON.parse(h.storageMap.get(DISMISS_KEY)), {});
+  assert.match(cardHtml(h, chatA), /data-section-key="recent:day:2026-12-04"/);
+});
+
+test('hasDismissedPriority hides restore action when prefs make dismissed chats non-restorable to Priority', t => {
+  const h = openPriorityView(t, { [chatA]: { status: 2, annotations: { pinned: true } } });
+  clickCardAction(h, chatA, 'dismiss-priority', { detail: 1 });
+  const menu = openPriorityOptions(h);
+  assert.match(menu.innerHTML, /restore-dismissed-priority/);
+
+  // Enabling showPinned puts chatA into Pinned -> restoring would not move any card to Priority.
+  h.sandbox.__ag_on_activity_prefs_sync({ showPriority: true, showPinned: true });
+  assert.doesNotMatch(menu.innerHTML, /restore-dismissed-priority/);
+
+  // Enabling unreadOnly with showPinned=false hides active chatA from Priority -> still not restorable.
+  h.sandbox.__ag_on_activity_prefs_sync({ showPriority: true, showPinned: false, unreadOnly: true });
+  assert.doesNotMatch(menu.innerHTML, /restore-dismissed-priority/);
+
+  // Returning to default prefs makes active chatA restorable again.
+  h.sandbox.__ag_on_activity_prefs_sync({ showPriority: true, showPinned: false, unreadOnly: false });
+  assert.match(menu.innerHTML, /restore-dismissed-priority/);
+});
+
+test('Dismissed active chat stays dismissed when serverUnread flips true mid-run and resurfaces on completion', t => {
+  // 1. Open Activity View (collectConversations)
+  {
+    const h = openPriorityView(t, { [chatA]: { status: 2 } }, { indexes: { serverUnread: { [chatA]: false } } });
+    clickCardAction(h, chatA, 'dismiss-priority', { detail: 1 });
+    assert.match(cardHtml(h, chatA), /data-section-key="recent:day:/);
+
+    // Host flips serverUnread=true while status=2 is still running: must NOT bounce back mid-run.
+    const ts = h.storeState.trajectorySummaries;
+    h.storeState.trajectorySummaries = {
+      ...ts,
+      indexes: { ...ts.indexes, serverUnread: { [chatA]: true } },
+      summaries: { [chatA]: { ...ts.summaries[chatA], status: 2, lastModifiedTime: modSec + 5 } }
+    };
+    h.notifyStore();
+    assert.match(cardHtml(h, chatA), /data-section-key="recent:day:/, 'Active dismissed chat must stay dismissed mid-run');
+    assert.equal(Object.keys(JSON.parse(h.storageMap.get(DISMISS_KEY))).includes(chatA), true);
+
+    // Once the run completes (status=1) with serverUnread still true, Rule 5 resurfaces it to Priority.
+    h.storeState.trajectorySummaries = {
+      ...h.storeState.trajectorySummaries,
+      summaries: { [chatA]: { ...h.storeState.trajectorySummaries.summaries[chatA], status: 1 } }
+    };
+    h.notifyStore();
+    assert.match(cardHtml(h, chatA), /data-section-key="priority"/);
+    assert.match(cardHtml(h, chatA), /data-attention="unread"/);
+    assert.deepEqual(JSON.parse(h.storageMap.get(DISMISS_KEY)), {});
+  }
+
+  // 2. Closed Activity View (computeClosedAttentionFast)
+  {
+    const h = openPriorityView(t, { [chatA]: { status: 2 } }, { indexes: { serverUnread: { [chatA]: false } } });
+    clickCardAction(h, chatA, 'dismiss-priority', { detail: 1 });
+    h.sandbox.__ag_set_activity_view_open(false);
+    assert.doesNotMatch(h.getToggleBtn().innerHTML, /ag-av-toggle-dot/);
+
+    const ts = h.storeState.trajectorySummaries;
+    h.storeState.trajectorySummaries = {
+      ...ts,
+      indexes: { ...ts.indexes, serverUnread: { [chatA]: true } },
+      summaries: { [chatA]: { ...ts.summaries[chatA], status: 2, lastModifiedTime: modSec + 5 } }
+    };
+    h.notifyStore();
+    assert.doesNotMatch(h.getToggleBtn().innerHTML, /ag-av-toggle-dot/, 'Mid-run serverUnread must not trigger toggle dot');
+    assert.equal(Object.keys(JSON.parse(h.storageMap.get(DISMISS_KEY))).includes(chatA), true);
+
+    h.storeState.trajectorySummaries = {
+      ...h.storeState.trajectorySummaries,
+      summaries: { [chatA]: { ...h.storeState.trajectorySummaries.summaries[chatA], status: 1 } }
+    };
+    h.notifyStore();
+    assert.match(h.getToggleBtn().innerHTML, /ag-av-toggle-dot/, 'Finished unread reply must resurface toggle dot');
+    assert.deepEqual(JSON.parse(h.storageMap.get(DISMISS_KEY)), {});
+    h.sandbox.__ag_set_activity_view_open(true);
+    assert.match(cardHtml(h, chatA), /data-section-key="priority"/);
+  }
+});
 
 test('A dismissed pinned chat moves from its date to Pinned when showPinned is enabled', t => {
   const h = openPriorityView(t, { [chatA]: { interrupted: true, annotations: { pinned: true } } });
@@ -2537,22 +2845,43 @@ test('A new unread reply resurfaces and removes the last restore action from the
 });
 
 for (const source of ['manual', 'native']) {
-  test(source + ' Mark Unread overrides a dismissal without a timestamp change', t => {
-    const h = openPriorityView(t, { [chatA]: {} }, { indexes: { serverUnread: { [chatA]: true } } });
-    clickCardAction(h, chatA, 'toggle-unread');
-    const ts = h.storeState.trajectorySummaries;
-    const setUnread = value => {
-      h.storeState.trajectorySummaries = { ...ts, indexes: { ...ts.indexes, serverUnread: { [chatA]: value } } };
+  test(source + ' Mark Unread overrides both persisted and session-only dismissals without a timestamp change', t => {
+    // 1. Persisted dismissal (dismissed error chat -> Mark Unread resurfaces and clears DISMISS_KEY)
+    {
+      const h = openPriorityView(t, { [chatA]: { interrupted: true } }, { indexes: { serverUnread: { [chatA]: false } } });
+      const ts = h.storeState.trajectorySummaries;
+      clickCardAction(h, chatA);
+      assert.match(cardHtml(h, chatA), /data-section-key="recent:day:/);
+      assert.equal(Object.keys(JSON.parse(h.storageMap.get(DISMISS_KEY))).includes(chatA), true);
+      if (source === 'manual') clickCardAction(h, chatA, 'toggle-unread');
+      else {
+        h.storeState.trajectorySummaries = { ...ts, indexes: { ...ts.indexes, serverUnread: { [chatA]: true } } };
+        h.notifyStore();
+      }
+      assert.match(cardHtml(h, chatA), /data-section-key="priority"/);
+      assert.deepEqual(JSON.parse(h.storageMap.get(DISMISS_KEY)), {});
+    }
+    // 2. Session-only held-read dismissal -> Mark Unread resurfaces as unread without touching DISMISS_KEY
+    {
+      const h = openPriorityView(t, { [chatA]: {} }, { indexes: { serverUnread: { [chatA]: true } } });
+      clickCardAction(h, chatA, 'toggle-unread');
+      const ts = h.storeState.trajectorySummaries;
+      h.storeState.trajectorySummaries = { ...ts, indexes: { ...ts.indexes, serverUnread: { [chatA]: false } } };
       h.notifyStore();
-    };
-    setUnread(false);
-    clickCardAction(h, chatA);
-    assert.match(cardHtml(h, chatA), /data-section-key="recent:day:/);
-    if (source === 'manual') clickCardAction(h, chatA, 'toggle-unread');
-    else setUnread(true);
-    assert.match(cardHtml(h, chatA), /data-section-key="priority"/);
-    assert.match(cardHtml(h, chatA), /data-unread="true"/);
-    assert.deepEqual(JSON.parse(h.storageMap.get(DISMISS_KEY)), {});
+      clickCardAction(h, chatA);
+      assert.match(cardHtml(h, chatA), /data-section-key="recent:day:/);
+      assert.equal(h.storageMap.has(DISMISS_KEY), false);
+      if (source === 'manual') clickCardAction(h, chatA, 'toggle-unread');
+      else {
+        h.storeState.trajectorySummaries = { ...ts, indexes: { ...ts.indexes, serverUnread: { [chatA]: true } } };
+        h.notifyStore();
+      }
+      assert.match(cardHtml(h, chatA), /data-section-key="priority"/);
+      assert.match(cardHtml(h, chatA), /data-unread="true"/);
+      assert.equal(h.storageMap.has(DISMISS_KEY), false);
+      const menu = openPriorityOptions(h);
+      assert.doesNotMatch(menu.innerHTML, /restore-dismissed-priority/);
+    }
   });
 }
 
@@ -2709,113 +3038,29 @@ test('Cross-window preview mismatch does not loop localStorage writes on storage
   assert.equal(JSON.parse(a.storageMap.get(DISMISS_KEY))[chatA].attentionState, 'error');
 });
 
-test('Cross-window restore recovers same-session held-read cards without falsely restoring on restore-defaults', t => {
+test('Cross-window restore recovers persisted live dismissals without syncing session-only held-read across windows', t => {
   const summaries = { [chatA]: {}, [chatB]: { status: 2 } };
   const indexes = { serverUnread: { [chatA]: true } };
   const a = openPriorityView(t, summaries, { indexes });
   const b = openPriorityView(t, summaries, { indexes });
   b.sandbox.localStorage = a.sandbox.localStorage;
 
-  // Window A reads chatA (held-read) and dismisses it.
+  // Window A dismisses live chatB (persisted) and held-read chatA (session-only).
   clickCardAction(a, chatA, 'toggle-unread');
   clickCardAction(a, chatA);
-  assert.match(cardHtml(a, chatA), /data-section-key="recent:day:/);
-
-  // Sync Window B, then Window B explicitly clicks "Restore dismissed priority".
-  for (const fn of b.winListeners.get('storage')) fn({ key: DISMISS_KEY, newValue: a.storageMap.get(DISMISS_KEY) });
-  openPriorityOptions(b);
-  clickMenuAction(b, 'restore-dismissed-priority');
-  for (const fn of a.winListeners.get('storage')) fn({ key: DISMISS_KEY, newValue: a.storageMap.get(DISMISS_KEY) });
-  assert.match(cardHtml(a, chatA), /data-section-key="priority"/, 'Window A must restore its same-session held-read card');
-  assert.match(cardHtml(a, chatA), /data-attention="idle"/);
-
-  // Dismiss chatA again in Window A; if Window B runs "Restore defaults", Window A must NOT restore held-read.
-  clickCardAction(a, chatA);
-  for (const fn of b.winListeners.get('storage')) fn({ key: DISMISS_KEY, newValue: a.storageMap.get(DISMISS_KEY) });
-  openPriorityOptions(b);
-  clickMenuAction(b, 'restore-defaults');
-  for (const fn of a.winListeners.get('storage')) fn({ key: DISMISS_KEY, newValue: a.storageMap.get(DISMISS_KEY) });
-  assert.match(cardHtml(a, chatA), /data-section-key="recent:day:/, 'Restore defaults must not resurrect held-read cards');
-});
-
-test('Queued async storage events (restore then immediate dismiss of another chat) still restore peer held-read card', t => {
-  const summaries = { [chatA]: {}, [chatB]: { status: 2 } };
-  const indexes = { serverUnread: { [chatA]: true } };
-  const a = openPriorityView(t, summaries, { indexes });
-  const b = openPriorityView(t, summaries, { indexes });
-  b.sandbox.localStorage = a.sandbox.localStorage;
-
-  // Window A reads chatA (held-read) and dismisses it; Window B sees it.
-  clickCardAction(a, chatA, 'toggle-unread');
-  clickCardAction(a, chatA);
-  for (const fn of b.winListeners.get('storage')) fn({ key: DISMISS_KEY, newValue: a.storageMap.get(DISMISS_KEY) });
-
-  // Window B restores all dismissed chats AND immediately dismisses chatB before Window A processes queued events.
-  openPriorityOptions(b);
-  clickMenuAction(b, 'restore-dismissed-priority');
-  clickCardAction(b, chatB);
+  clickCardAction(a, chatB);
   assert.deepEqual(Object.keys(JSON.parse(a.storageMap.get(DISMISS_KEY))), [chatB]);
+  assert.equal(a.storageMap.has('ag-activity-dismissed-sync-meta-v1'), false);
 
-  // Now Window A processes the queued storage event while localStorage already holds { chatB }.
-  for (const fn of a.winListeners.get('storage')) fn({ key: DISMISS_KEY, newValue: '{}' });
+  // Sync Window B, then Window B clicks Restore dismissed priority -> chatB restores in both windows,
+  // while Window A's local session-only held-read chatA stays untouched by cross-window storage sync.
+  for (const fn of b.winListeners.get('storage')) fn({ key: DISMISS_KEY, newValue: a.storageMap.get(DISMISS_KEY) });
+  openPriorityOptions(b);
+  clickMenuAction(b, 'restore-dismissed-priority');
   for (const fn of a.winListeners.get('storage')) fn({ key: DISMISS_KEY, newValue: a.storageMap.get(DISMISS_KEY) });
-  assert.match(cardHtml(a, chatA), /data-section-key="priority"/, 'Queued restore epoch must still recover chatA');
-  assert.match(cardHtml(a, chatB), /data-section-key="recent:day:/, 'Newly dismissed chatB must remain dismissed');
-});
-
-test('FIFO two-key storage arrival and queued restore-defaults + later restore handle held-read accurately', t => {
-  const SYNC_META_KEY = 'ag-activity-dismissed-sync-meta-v1';
-  const summaries = { [chatA]: {}, [chatB]: { status: 2 } };
-  const indexes = { serverUnread: { [chatA]: true } };
-  const a = openPriorityView(t, summaries, { indexes });
-  const b = openPriorityView(t, summaries, { indexes });
-  // Simulate independent per-renderer replicated storage snapshots arriving in FIFO key order.
-  const replicaA = new Map(a.storageMap);
-  const replicaB = new Map(a.storageMap);
-  const fifoLog = [];
-  a.sandbox.localStorage = {
-    getItem: k => (replicaA.has(k) ? replicaA.get(k) : null),
-    setItem: (k, v) => {
-      replicaA.set(k, String(v));
-      replicaB.set(k, String(v));
-    }
-  };
-  b.sandbox.localStorage = {
-    getItem: k => (replicaB.has(k) ? replicaB.get(k) : null),
-    setItem: (k, v) => {
-      replicaB.set(k, String(v));
-      fifoLog.push([k, String(v)]);
-    }
-  };
-
-  // 1. Window A dismisses held-read chatA; Window B clicks restore-dismissed-priority.
-  clickCardAction(a, chatA, 'toggle-unread');
-  clickCardAction(a, chatA);
-  for (const fn of b.winListeners.get('storage')) fn({ key: DISMISS_KEY, newValue: replicaB.get(DISMISS_KEY) });
-  fifoLog.length = 0;
-  openPriorityOptions(b);
-  clickMenuAction(b, 'restore-dismissed-priority');
-  // Deliver each key mutation to Window A one-by-one in FIFO write order (DISMISS_KEY arrives before SYNC_META_KEY).
-  assert.ok(fifoLog.length >= 2);
-  for (const [k, v] of fifoLog) {
-    replicaA.set(k, v);
-    for (const fn of a.winListeners.get('storage')) fn({ key: k, newValue: v });
-  }
-  assert.match(cardHtml(a, chatA), /data-section-key="priority"/, 'FIFO delivery must restore chatA');
-
-  // 2. Dismiss chatA again; Window B runs restore-defaults, then dismisses chatB and runs restore-dismissed-priority
-  // before Window A drains its queued events: chatA (pre-reset) must NOT be resurrected!
-  clickCardAction(a, chatA);
-  for (const fn of b.winListeners.get('storage')) fn({ key: DISMISS_KEY, newValue: replicaB.get(DISMISS_KEY) });
-  fifoLog.length = 0;
-  openPriorityOptions(b);
-  clickMenuAction(b, 'restore-defaults');
-  clickCardAction(b, chatB);
-  if (b.getOptionsMenu().hidden) openPriorityOptions(b);
-  clickMenuAction(b, 'restore-dismissed-priority');
-  for (const [k, v] of fifoLog) replicaA.set(k, v);
-  for (const fn of a.winListeners.get('storage')) fn({ key: SYNC_META_KEY, newValue: replicaA.get(SYNC_META_KEY) });
-  assert.match(cardHtml(a, chatA), /data-section-key="recent:day:/, 'Pre-reset held-read chatA must stay cleared');
+  assert.match(cardHtml(b, chatB), /data-section-key="priority"/);
+  assert.match(cardHtml(a, chatB), /data-section-key="priority"/);
+  assert.match(cardHtml(a, chatA), /data-section-key="recent:day:/);
 });
 
 test('Without a store, dismissed manual unread stays quiet and synthetic DOM timestamps cannot change records', t => {

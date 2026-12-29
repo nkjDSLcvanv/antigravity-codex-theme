@@ -315,19 +315,19 @@
     for (const [k, v] of Object.entries(raw)) {
       const cid = String(k || '').trim();
       if (!cid || !v || typeof v !== 'object') continue;
-      entries.push([
-        cid,
-        {
-          dismissedAt: Number(v.dismissedAt) > 0 ? Math.floor(Number(v.dismissedAt)) : 0,
-          modSec: Number(v.modSec) > 0 ? Number(v.modSec) : 0,
-          waitingSig: Number(v.waitingSig) > 0 ? Math.floor(Number(v.waitingSig)) : 0,
-          hasError: Boolean(v.hasError),
-          wasActive: Boolean(v.wasActive),
-          wasUnread: Boolean(v.wasUnread),
-          previewLoaded: Object.prototype.hasOwnProperty.call(v, 'previewLoaded') ? Boolean(v.previewLoaded) : true,
-          attentionState: typeof v.attentionState === 'string' ? v.attentionState : 'idle'
-        }
-      ]);
+      const rec = {
+        dismissedAt: Number(v.dismissedAt) > 0 ? Math.floor(Number(v.dismissedAt)) : 0,
+        modSec: Number(v.modSec) > 0 ? Number(v.modSec) : 0,
+        waitingSig: Number(v.waitingSig) > 0 ? Math.floor(Number(v.waitingSig)) : 0,
+        hasError: Boolean(v.hasError),
+        wasActive: Boolean(v.wasActive),
+        wasUnread: Boolean(v.wasUnread),
+        previewLoaded: Object.prototype.hasOwnProperty.call(v, 'previewLoaded') ? Boolean(v.previewLoaded) : true,
+        attentionState: typeof v.attentionState === 'string' ? v.attentionState : 'idle'
+      };
+      // Settled idle records with preview already loaded carry no remaining suppression signal.
+      if (isSettledDismissalRecord(rec) && rec.previewLoaded) continue;
+      entries.push([cid, rec]);
     }
     if (entries.length > 300) {
       // Evict settled idle records before still-active dismissals, then oldest dismissedAt first.
@@ -415,6 +415,9 @@
     const nextWasUnread = Boolean(rec.wasUnread && curIsUnread);
     const nextPreviewLoaded = Boolean(recPreviewLoaded || curPreviewLoaded);
     const nextSettled = nextWaitingSig === 0 && !nextHasError && !nextWasActive && !nextWasUnread;
+    if (nextSettled && nextPreviewLoaded) {
+      return { status: 'clear', record: null };
+    }
     const finishedActiveRun = Boolean(rec.wasActive && !curIsActive);
     const nextModSec =
       nextSettled || finishedActiveRun ? Math.max(baseModSec, curModSec) : baseModSec;
@@ -736,7 +739,11 @@
       const MANUAL_UNREAD_STORAGE_KEY = 'ag-activity-manual-unread-v1';
       const SECTION_ORDER_STORAGE_KEY = 'ag-activity-section-order-v1';
       const DISMISSED_PRIORITY_STORAGE_KEY = 'ag-activity-dismissed-priority-v1';
-      const DISMISSED_SYNC_META_KEY = 'ag-activity-dismissed-sync-meta-v1';
+      const HANDOFF_TTL_MS = 10000;
+      const currentBootSeq =
+        typeof BUNDLE_BOOT_SEQ === 'number'
+          ? BUNDLE_BOOT_SEQ
+          : Number(window.__ag_bundle_boot_seq) || 0;
       const AG_ACTIVITY_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
       const PAGE_STEP = 10;
 
@@ -751,7 +758,8 @@
       let visibleLimit = PAGE_STEP;
       let heldPriorityIds = new Set();
       let clearedReadIds = new Set();
-      let sessionDismissedHeldMap = new Map();
+      let sessionDismissedHeldIds = new Set();
+      let lastCollectedSnapshot = null;
       let previewCache = new Map();
       let previewInFlight = new Set();
       let previewsUnavailable = false;
@@ -769,6 +777,17 @@
       let lastOptionsMenuSig = '';
       let pendingRenameHandoff = null;
 
+      function isFreshHandoff(handoff) {
+        if (!handoff || typeof handoff !== 'object') return false;
+        const fromBootSeq = Number(handoff.bootSeq);
+        const savedAt = Number(handoff.savedAt);
+        if (!Number.isFinite(fromBootSeq) || fromBootSeq <= 0) return false;
+        if (!Number.isFinite(savedAt) || savedAt <= 0) return false;
+        if (currentBootSeq > 0 && fromBootSeq !== currentBootSeq - 1) return false;
+        const ageMs = Date.now() - savedAt;
+        return ageMs >= -1000 && ageMs <= HANDOFF_TTL_MS;
+      }
+
       if (window.__ag_pending_reveal_restore && typeof window.__ag_pending_reveal_restore === 'object') {
         const handoff = window.__ag_pending_reveal_restore;
         try {
@@ -776,17 +795,20 @@
         } catch {
           window.__ag_pending_reveal_restore = undefined;
         }
-        if (handoff.revealRestoreState) {
+        if (isFreshHandoff(handoff) && handoff.revealRestoreState) {
           revealRestoreState = handoff.revealRestoreState;
           revealedContextCid = String(handoff.revealedContextCid || '');
         }
       }
       if (window.__ag_pending_rename_handoff && typeof window.__ag_pending_rename_handoff === 'object') {
-        pendingRenameHandoff = window.__ag_pending_rename_handoff;
+        const renameHandoff = window.__ag_pending_rename_handoff;
         try {
           delete window.__ag_pending_rename_handoff;
         } catch {
           window.__ag_pending_rename_handoff = undefined;
+        }
+        if (isFreshHandoff(renameHandoff)) {
+          pendingRenameHandoff = renameHandoff;
         }
       }
 
@@ -896,33 +918,6 @@
         return Object.keys(sectionOrderMap || {}).length > 0;
       }
 
-      function readDismissedSyncMeta() {
-        const raw = readJsonStorage(DISMISSED_SYNC_META_KEY, null);
-        const restoreEpoch = Number(raw && raw.restoreEpoch);
-        const resetEpoch = Number(raw && raw.resetEpoch);
-        return {
-          restoreEpoch: Number.isFinite(restoreEpoch) && restoreEpoch > 0 ? Math.floor(restoreEpoch) : 0,
-          resetEpoch: Number.isFinite(resetEpoch) && resetEpoch > 0 ? Math.floor(resetEpoch) : 0
-        };
-      }
-
-      const initialSyncMeta = readDismissedSyncMeta();
-      let lastAppliedRestoreEpoch = initialSyncMeta.restoreEpoch;
-      let lastAppliedResetEpoch = initialSyncMeta.resetEpoch;
-
-      function bumpDismissedSyncMeta(kind) {
-        const cur = readDismissedSyncMeta();
-        const nextEpoch = Math.max(Date.now(), cur.restoreEpoch + 1, cur.resetEpoch + 1);
-        const next = {
-          restoreEpoch: kind === 'restore' ? nextEpoch : cur.restoreEpoch,
-          resetEpoch: kind === 'reset' ? nextEpoch : cur.resetEpoch
-        };
-        if (kind === 'restore') lastAppliedRestoreEpoch = nextEpoch;
-        if (kind === 'reset') lastAppliedResetEpoch = nextEpoch;
-        writeJsonStorage(DISMISSED_SYNC_META_KEY, next);
-        return nextEpoch;
-      }
-
       function readLatestDismissedPriorityMap() {
         return normalizeDismissedPriorityMap(readJsonStorage(DISMISSED_PRIORITY_STORAGE_KEY, {}));
       }
@@ -947,12 +942,60 @@
         writeJsonStorage(DISMISSED_PRIORITY_STORAGE_KEY, dismissedPriorityMap);
       }
 
-      function hasDismissedPriority() {
-        return Object.keys(dismissedPriorityMap || {}).length > 0;
+      function isItemRestorableToPriority(item, isSessionHeld = false) {
+        if (!item || !item.id || item.isArchived) return false;
+        if (!prefs.showPriority) return false;
+        if (item.isScheduled && !prefs.showScheduled) return false;
+        if (prefs.showPinned && item.isPinned) return false;
+        const st = classifyConversationAttention(item);
+        if (prefs.unreadOnly) {
+          return st === 'waiting' || st === 'error' || st === 'unread';
+        }
+        return st !== 'idle' || isSessionHeld;
+      }
+
+      function hasDismissedPriority(snapshot = null) {
+        const persistedKeys = Object.keys(dismissedPriorityMap || {});
+        if (persistedKeys.length === 0 && sessionDismissedHeldIds.size === 0) return false;
+        if (!prefs.showPriority) return false;
+
+        const info = snapshot || lastCollectedSnapshot || collectConversations();
+        const items = Array.isArray(info && info.items) ? info.items : [];
+        const fromStore = Boolean(info && info.fromStore);
+        const storeReady = Boolean(info && info.storeReady);
+        const storeLoading = Boolean(info && info.storeLoading);
+        const byId = new Map();
+        for (let i = 0; i < items.length; i++) {
+          if (items[i] && items[i].id) byId.set(items[i].id, items[i]);
+        }
+
+        for (const heldCid of sessionDismissedHeldIds) {
+          if (heldPriorityIds.has(heldCid) && !clearedReadIds.has(heldCid)) continue;
+          const item = byId.get(heldCid);
+          if (item && isItemRestorableToPriority(item, true)) return true;
+        }
+
+        for (let i = 0; i < persistedKeys.length; i++) {
+          const cid = persistedKeys[i];
+          const rec = dismissedPriorityMap[cid];
+          const item = byId.get(cid);
+          if (item) {
+            if (isItemRestorableToPriority(item, false)) return true;
+            continue;
+          }
+          if ((!fromStore || storeLoading || !storeReady) && !isSettledDismissalRecord(rec)) {
+            if (!prefs.unreadOnly || rec.waitingSig > 0 || rec.hasError || rec.wasUnread) {
+              return true;
+            }
+          }
+        }
+        return false;
       }
 
       function clearDismissedPriorityForId(cid) {
-        if (!cid || !Object.prototype.hasOwnProperty.call(dismissedPriorityMap, cid)) return false;
+        if (!cid) return false;
+        const hadSession = sessionDismissedHeldIds.delete(cid);
+        if (!Object.prototype.hasOwnProperty.call(dismissedPriorityMap, cid)) return hadSession;
         saveDismissedPriorityMap(null, { remove: [cid] });
         return true;
       }
@@ -991,7 +1034,13 @@
           const result = evaluatePriorityDismissal(item, rec);
           if (result.status === 'resurface') {
             removedIds.push(cid);
-            sessionDismissedHeldMap.delete(cid);
+            sessionDismissedHeldIds.delete(cid);
+            dirty = true;
+          } else if (result.status === 'clear') {
+            removedIds.push(cid);
+            heldPriorityIds.delete(cid);
+            clearedReadIds.add(cid);
+            sessionDismissedHeldIds.delete(cid);
             dirty = true;
           } else if (result.status === 'update' && result.record) {
             updatedRecs[cid] = result.record;
@@ -1007,16 +1056,26 @@
         return activeDismissed;
       }
 
-      function dismissFromPriority(cid) {
+      function dismissFromPriority(cid, ev = null) {
         if (disposed || !cid) return;
         const panel = document.getElementById('ag-activity-view');
+        const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
         const hadFocusInPanel = Boolean(
           panel &&
-          typeof document !== 'undefined' &&
-          document.activeElement &&
+          activeEl &&
           typeof panel.contains === 'function' &&
-          panel.contains(document.activeElement)
+          panel.contains(activeEl)
         );
+        const hasPointerDetail = Boolean(ev && typeof ev.detail === 'number' && ev.detail > 0);
+        let activeFocusVisible = false;
+        if (activeEl && typeof activeEl.matches === 'function') {
+          try {
+            activeFocusVisible = Boolean(activeEl.matches(':focus-visible'));
+          } catch {}
+        }
+        const shouldMoveFocus =
+          !hasPointerDetail &&
+          Boolean((ev && ev.detail === 0) || (hadFocusInPanel && activeFocusVisible));
         const prevPriorityIds =
           (lastGroupedState &&
             lastGroupedState.fullSectionIdsByKey &&
@@ -1024,19 +1083,24 @@
           [];
         const prevIdx = prevPriorityIds.indexOf(cid);
         const { items } = collectConversations();
-        const item = items.find((it) => it && it.id === cid) || { id: cid, previewLoaded: previewCache.has(cid) };
-        const syncMeta = readDismissedSyncMeta();
-        const dismissedAt = Math.max(Date.now(), syncMeta.restoreEpoch + 1, syncMeta.resetEpoch + 1);
-        if (heldPriorityIds.has(cid) && !clearedReadIds.has(cid)) {
-          sessionDismissedHeldMap.set(cid, dismissedAt);
+        const item =
+          items.find((it) => it && it.id === cid) || { id: cid, previewLoaded: previewsUnavailable || previewCache.has(cid) };
+        const attentionState = classifyConversationAttention(item);
+        if (attentionState === 'idle') {
+          // Held-read cards exist only for the current open Activity View session; keep dismissal session-only.
+          if (heldPriorityIds.has(cid) && !clearedReadIds.has(cid)) {
+            sessionDismissedHeldIds.add(cid);
+          }
+        } else {
+          const rec = createPriorityDismissalRecord(item, Date.now());
+          saveDismissedPriorityMap(null, { set: { [cid]: rec } });
+          sessionDismissedHeldIds.delete(cid);
         }
-        const rec = createPriorityDismissalRecord(item, dismissedAt);
-        saveDismissedPriorityMap(null, { set: { [cid]: rec } });
         heldPriorityIds.delete(cid);
         clearedReadIds.add(cid);
         lastRenderSig = '';
         renderNow();
-        if (hadFocusInPanel) {
+        if (shouldMoveFocus) {
           try {
             const nextPanel = document.getElementById('ag-activity-view');
             const nextPriorityIds =
@@ -1044,24 +1108,32 @@
                 lastGroupedState.fullSectionIdsByKey &&
                 lastGroupedState.fullSectionIdsByKey.priority) ||
               [];
-            const nextCid = nextPriorityIds[prevIdx] || nextPriorityIds[prevIdx - 1] || cid;
+            const nextCid = nextPriorityIds[prevIdx] || nextPriorityIds[prevIdx - 1] || '';
             const nextCard = nextPanel && nextCid ? findActivityCard(nextPanel, nextCid) : null;
-            if (nextCard && typeof nextCard.focus === 'function') nextCard.focus();
+            if (nextCard && typeof nextCard.focus === 'function') {
+              try {
+                nextCard.focus({ preventScroll: true });
+              } catch {
+                nextCard.focus();
+              }
+            }
           } catch {}
         }
       }
 
       function restoreDismissedPriority() {
         if (disposed) return;
-        // Write empty dismissed map BEFORE bumping sync meta so peer windows observing FIFO storage events
-        // see the cleared map by the time the restoreEpoch event arrives.
-        saveDismissedPriorityMap({}, { clearAll: true });
-        bumpDismissedSyncMeta('restore');
+        if (
+          Object.keys(dismissedPriorityMap || {}).length > 0 ||
+          Object.keys(readLatestDismissedPriorityMap()).length > 0
+        ) {
+          saveDismissedPriorityMap({}, { clearAll: true });
+        }
         clearedReadIds.clear();
-        for (const heldCid of sessionDismissedHeldMap.keys()) {
+        for (const heldCid of sessionDismissedHeldIds) {
           heldPriorityIds.add(heldCid);
         }
-        sessionDismissedHeldMap.clear();
+        sessionDismissedHeldIds.clear();
         const { items } = collectConversations();
         for (let i = 0; i < items.length; i++) {
           const st = classifyConversationAttention(items[i]);
@@ -1347,18 +1419,33 @@
               const s = summaries[id];
               if (!s || typeof s !== 'object') continue;
               knownIds.add(id);
+              const backgroundTaskCount = Number(s.backgroundTaskCount || 0);
+              const isAgentRunning = Boolean(
+                Number(s.status) === 2 || s.hasActiveChildren || s.hasRunningSubagents
+              );
+              const isActive = Boolean(
+                isAgentRunning ||
+                  s.notFullyIdle ||
+                  s.hasActivity ||
+                  backgroundTaskCount > 0 ||
+                  activeMap[id]
+              );
               const curSrvUnread = Boolean(serverUnreadMap[id]);
               if (!storeLoading && prevServerUnread.has(id)) {
                 const wasSrvUnread = prevServerUnread.get(id);
                 if (!wasSrvUnread && curSrvUnread) {
-                  // User explicitly triggered native "Mark Unread" -> clear local read & priority dismissal
+                  // User explicitly triggered native "Mark Unread" (or host marked unread).
+                  // While a dismissed conversation is still actively running, let evaluatePriorityDismissal
+                  // handle resurfacing on completion instead of bouncing mid-run.
                   if (Object.prototype.hasOwnProperty.call(localReadTimes, id)) {
                     delete localReadTimes[id];
                     readTimesDirty = true;
                   }
-                  if (Object.prototype.hasOwnProperty.call(dismissedPriorityMap, id)) {
-                    dismissedRemovedIds.push(id);
-                    sessionDismissedHeldMap.delete(id);
+                  if (!isActive) {
+                    if (Object.prototype.hasOwnProperty.call(dismissedPriorityMap, id)) {
+                      dismissedRemovedIds.push(id);
+                    }
+                    sessionDismissedHeldIds.delete(id);
                   }
                 } else if (wasSrvUnread && !curSrvUnread && Object.prototype.hasOwnProperty.call(manualUnreadMap, id)) {
                   // User explicitly triggered native "Mark Read" -> clear local manual unread
@@ -1383,17 +1470,6 @@
               const computedUnread =
                 manualUnread || (!isSelected && (serverUnreadActive || timestampUnread));
 
-              const backgroundTaskCount = Number(s.backgroundTaskCount || 0);
-              const isAgentRunning = Boolean(
-                Number(s.status) === 2 || s.hasActiveChildren || s.hasRunningSubagents
-              );
-              const isActive = Boolean(
-                isAgentRunning ||
-                  s.notFullyIdle ||
-                  s.hasActivity ||
-                  backgroundTaskCount > 0 ||
-                  activeMap[id]
-              );
               const activeKind = isActive
                 ? !isAgentRunning && backgroundTaskCount > 0
                   ? 'task'
@@ -1401,8 +1477,8 @@
                 : '';
               const waitingCount = Array.isArray(s.waitingSteps) ? s.waitingSteps.length : 0;
               const openCardCount = Number(s.openCardCount || 0);
-              const previewLoaded = previewCache.has(id);
-              const previewRec = previewLoaded ? previewCache.get(id) : null;
+              const previewLoaded = previewsUnavailable || previewCache.has(id);
+              const previewRec = previewCache.has(id) ? previewCache.get(id) : null;
               const hasError = Boolean(s.interrupted || (previewRec && previewRec.hasError));
               const isPinned = Boolean(pinnedMap[id] || (s.annotations && s.annotations.pinned));
               const isArchived = Boolean(archivedMap[id]);
@@ -1469,8 +1545,8 @@
             .trim()
             .split('\n')[0]
             .trim();
-          const previewLoaded = previewCache.has(cid);
-          const previewRec = previewLoaded ? previewCache.get(cid) : null;
+          const previewLoaded = previewsUnavailable || previewCache.has(cid);
+          const previewRec = previewCache.has(cid) ? previewCache.get(cid) : null;
           fallbackList.push({
             id: cid,
             title: title || strings.untitled,
@@ -2456,6 +2532,8 @@
       const HARD_NATIVE_OVERLAY_SELECTOR =
         '[role="dialog"], [role="alertdialog"], [data-modal-shell]:not([data-closed]), [data-testid="confirm-delete-conversation"], [data-testid="confirm-archive-conversation"]';
       const SOFT_NATIVE_OVERLAY_SELECTOR = '[role="menu"], [data-child-overlay-open]';
+      const PLUGIN_SETTINGS_MENU_SELECTOR =
+        '#ag-settings-model-menu, #ag-settings-effort-menu, #ag-settings-font-menu';
 
       function isOverlayElementVisible(el) {
         if (!el || typeof el !== 'object') return false;
@@ -2471,18 +2549,34 @@
         }
         if (typeof el.closest === 'function') {
           try {
-            const sMenu = el.closest('.ag-s-menu');
-            if (sMenu) {
-              let isPopoverOpen = false;
-              try {
-                if (typeof sMenu.matches === 'function' && sMenu.matches(':popover-open')) {
-                  isPopoverOpen = true;
-                }
-              } catch {}
-              if (sMenu.hidden || !isPopoverOpen) return false;
+            if (el.closest(PLUGIN_SETTINGS_MENU_SELECTOR)) {
+              return false;
             }
             if (el.closest('[hidden], [aria-hidden="true"], [data-closed]')) {
               return false;
+            }
+            let pop = el.closest('[popover]');
+            while (pop) {
+              let isPopoverOpen = null;
+              if (typeof pop.matches === 'function') {
+                try {
+                  isPopoverOpen = Boolean(pop.matches(':popover-open'));
+                } catch {}
+              }
+              if (isPopoverOpen === false) return false;
+              if (isPopoverOpen === null) {
+                if (pop.hidden === true) return false;
+                try {
+                  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function' && pop.nodeType === 1) {
+                    const pcs = window.getComputedStyle(pop);
+                    if (pcs && (pcs.display === 'none' || pcs.visibility === 'hidden')) return false;
+                  }
+                } catch {}
+              }
+              pop =
+                pop.parentElement && typeof pop.parentElement.closest === 'function'
+                  ? pop.parentElement.closest('[popover]')
+                  : null;
             }
           } catch {}
         }
@@ -2948,8 +3042,7 @@
               savePrefs(AG_ACTIVITY_DEFAULT_PREFS);
               saveSectionOrderMap({});
               saveDismissedPriorityMap({}, { clearAll: true });
-              bumpDismissedSyncMeta('reset');
-              sessionDismissedHeldMap.clear();
+              sessionDismissedHeldIds.clear();
               clearReadChatsInPriority();
             } else if (act === 'reset-order') {
               saveSectionOrderMap({});
@@ -2970,7 +3063,7 @@
             } else if (act === 'ctx-dismiss-priority') {
               const cid = target.getAttribute('data-av-cid');
               closeOptionsMenu();
-              dismissFromPriority(cid);
+              dismissFromPriority(cid, ev);
               return;
             } else if (act === 'ctx-toggle-unread') {
               const cid = target.getAttribute('data-av-cid');
@@ -3112,7 +3205,7 @@
           }
         }
         heldPriorityIds = nextHeld;
-        sessionDismissedHeldMap.clear();
+        sessionDismissedHeldIds.clear();
         lastRenderSig = '';
         renderNow();
       }
@@ -3188,7 +3281,7 @@
             visibleLimit = PAGE_STEP;
             clearedReadIds = new Set();
             heldPriorityIds = new Set();
-            sessionDismissedHeldMap = new Map();
+            sessionDismissedHeldIds = new Set();
           }
           const { items, knownIds, fromStore, storeReady, storeLoading } = collectConversations();
           const activeDismissedIds = reconcileDismissedPriority(items, knownIds, { fromStore, storeReady, storeLoading });
@@ -3225,8 +3318,9 @@
             pendingRenderAfterRename = false;
             heldPriorityIds = new Set();
             clearedReadIds = new Set();
-            sessionDismissedHeldMap = new Map();
+            sessionDismissedHeldIds = new Set();
           }
+          lastCollectedSnapshot = null;
         }
 
         if (document.documentElement) {
@@ -3372,7 +3466,7 @@
               ev.stopPropagation();
               hideTooltip();
               const cid = dismissPriorityBtn.getAttribute('data-av-dismiss-priority');
-              dismissFromPriority(cid);
+              dismissFromPriority(cid, ev);
               return;
             }
             const toggleUnreadBtn =
@@ -3602,6 +3696,15 @@
               const id = topLevelKeys[i];
               const s = summaries[id];
               if (!s || typeof s !== 'object') continue;
+              const isActive = Boolean(
+                Number(s.status) === 2 ||
+                  s.hasActiveChildren ||
+                  s.hasRunningSubagents ||
+                  s.notFullyIdle ||
+                  s.hasActivity ||
+                  Number(s.backgroundTaskCount || 0) > 0 ||
+                  activeMap[id]
+              );
               const curSrvUnread = Boolean(serverUnreadMap[id]);
               if (!storeLoading && prevServerUnread.has(id)) {
                 const wasSrvUnread = prevServerUnread.get(id);
@@ -3610,10 +3713,12 @@
                     delete localReadTimes[id];
                     readTimesDirty = true;
                   }
-                  if (Object.prototype.hasOwnProperty.call(dismissedPriorityMap, id)) {
-                    dismissedRemovedIds.push(id);
-                    sessionDismissedHeldMap.delete(id);
-                    dismissedDirty = true;
+                  if (!isActive) {
+                    if (Object.prototype.hasOwnProperty.call(dismissedPriorityMap, id)) {
+                      dismissedRemovedIds.push(id);
+                      dismissedDirty = true;
+                    }
+                    sessionDismissedHeldIds.delete(id);
                   }
                 } else if (wasSrvUnread && !curSrvUnread && Object.prototype.hasOwnProperty.call(manualUnreadMap, id)) {
                   delete manualUnreadMap[id];
@@ -3639,18 +3744,9 @@
               const waitingCount = Array.isArray(s.waitingSteps) ? s.waitingSteps.length : 0;
               const openCardCount = Number(s.openCardCount || 0);
               const hasWaiting = Boolean(waitingMap[id] || waitingCount > 0 || openCardCount > 0);
-              const previewLoaded = previewCache.has(id);
-              const previewRec = previewLoaded ? previewCache.get(id) : null;
+              const previewLoaded = previewsUnavailable || previewCache.has(id);
+              const previewRec = previewCache.has(id) ? previewCache.get(id) : null;
               const hasError = Boolean(s.interrupted || (previewRec && previewRec.hasError));
-              const isActive = Boolean(
-                Number(s.status) === 2 ||
-                  s.hasActiveChildren ||
-                  s.hasRunningSubagents ||
-                  s.notFullyIdle ||
-                  s.hasActivity ||
-                  Number(s.backgroundTaskCount || 0) > 0 ||
-                  activeMap[id]
-              );
               const manualUnreadAt = Number(manualUnreadMap[id] || 0);
               const modMs = parseActivityTimestampMs(s.lastModifiedTime) || parseActivityTimestampMs(s.createdTime);
               const modSec = modMs / 1000;
@@ -3687,8 +3783,9 @@
                   continue;
                 }
                 dismissedRemovedIds.push(id);
-                sessionDismissedHeldMap.delete(id);
+                sessionDismissedHeldIds.delete(id);
                 dismissedDirty = true;
+                if (result.status === 'clear') continue;
               }
 
               if (foundAttention) continue;
@@ -3754,6 +3851,7 @@
         }
 
         const { items, knownIds, fromStore, storeReady, storeLoading } = collectConversations();
+        lastCollectedSnapshot = { items, knownIds, fromStore, storeReady, storeLoading };
         const activeDismissedIds = reconcileDismissedPriority(items, knownIds, { fromStore, storeReady, storeLoading });
 
         // Merge newly arriving non-idle items into heldPriorityIds while open
@@ -3766,6 +3864,7 @@
           if (st !== 'idle') {
             heldPriorityIds.add(items[i].id);
             clearedReadIds.delete(items[i].id);
+            sessionDismissedHeldIds.delete(items[i].id);
           }
         }
 
@@ -3802,7 +3901,7 @@
         }
 
         const optionsMenuOpen = Boolean(optionsOpen && menuMode === 'options');
-        const hasDismissed = hasDismissedPriority();
+        const hasDismissed = hasDismissedPriority(lastCollectedSnapshot);
         if (optionsMenuOpen) {
           const nextOptSig = `${isZh}|${JSON.stringify(prefs)}|${hasCustomSectionOrder()}|${hasDismissed}|${grouped.eligibleUnreadCount}`;
           if (nextOptSig !== lastOptionsMenuSig) {
@@ -4116,38 +4215,10 @@
       }
 
       function onStorageSync(ev) {
-        if (
-          disposed ||
-          !ev ||
-          (ev.key !== DISMISSED_PRIORITY_STORAGE_KEY && ev.key !== DISMISSED_SYNC_META_KEY)
-        ) {
+        if (disposed || !ev || ev.key !== DISMISSED_PRIORITY_STORAGE_KEY) {
           return;
         }
         dismissedPriorityMap = readLatestDismissedPriorityMap();
-        const syncMeta = readDismissedSyncMeta();
-        // Apply resetEpoch first so a queued restore-defaults followed by a later restore-dismissed-priority
-        // cannot resurrect held-read entries dismissed prior to the reset.
-        if (syncMeta.resetEpoch > lastAppliedResetEpoch) {
-          lastAppliedResetEpoch = syncMeta.resetEpoch;
-          for (const [heldCid, dismissedAt] of Array.from(sessionDismissedHeldMap.entries())) {
-            if (dismissedAt <= syncMeta.resetEpoch) {
-              sessionDismissedHeldMap.delete(heldCid);
-            }
-          }
-        }
-        if (syncMeta.restoreEpoch > lastAppliedRestoreEpoch) {
-          lastAppliedRestoreEpoch = syncMeta.restoreEpoch;
-          for (const [heldCid, dismissedAt] of Array.from(sessionDismissedHeldMap.entries())) {
-            if (
-              dismissedAt <= syncMeta.restoreEpoch &&
-              !Object.prototype.hasOwnProperty.call(dismissedPriorityMap, heldCid)
-            ) {
-              heldPriorityIds.add(heldCid);
-              clearedReadIds.delete(heldCid);
-              sessionDismissedHeldMap.delete(heldCid);
-            }
-          }
-        }
         lastRenderSig = '';
         lastToggleSig = '';
         scheduleRender();
@@ -4289,6 +4360,10 @@
           disposed = true;
           revealSeq++;
           cancelRevealFrames();
+          const handoffMeta = {
+            bootSeq: currentBootSeq,
+            savedAt: Date.now()
+          };
           let savedRenameHandoff = null;
           if (isNativeRenameInProgress && activeRenameHandoff) {
             try {
@@ -4297,6 +4372,8 @@
                   ? activeRenameHandoff.getSelection()
                   : null;
               savedRenameHandoff = {
+                bootSeq: handoffMeta.bootSeq,
+                savedAt: handoffMeta.savedAt,
                 cid: activeRenameHandoff.cid || revealedContextCid || '',
                 nativeRow: activeRenameHandoff.nativeRow || null,
                 value: typeof activeRenameHandoff.getValue === 'function' ? activeRenameHandoff.getValue() : '',
@@ -4317,6 +4394,8 @@
             clearRevealRestoreTimer();
             try {
               window.__ag_pending_reveal_restore = {
+                bootSeq: handoffMeta.bootSeq,
+                savedAt: handoffMeta.savedAt,
                 revealRestoreState,
                 revealedContextCid
               };
