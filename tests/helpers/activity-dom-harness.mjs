@@ -27,6 +27,9 @@ const PURE_HELPER_EXPORTS = [
   'getActivitySectionKey',
   'applyActivitySectionOrder',
   'reorderActivitySectionIds',
+  'createPriorityDismissalRecord',
+  'normalizeDismissedPriorityMap',
+  'evaluatePriorityDismissal',
   'groupActivitySections',
   'formatActivityDayLabel'
 ].join(', ');
