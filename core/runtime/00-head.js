@@ -414,6 +414,13 @@
     window.__ag_set_host_theme_mode = null;
     window.__ag_on_route_change = null;
     window.__ag_activity_open = false;
+    try {
+      delete window.__ag_pending_reveal_restore;
+      delete window.__ag_pending_rename_handoff;
+    } catch (e) {
+      window.__ag_pending_reveal_restore = undefined;
+      window.__ag_pending_rename_handoff = undefined;
+    }
     window.__ag_body_ready = false;
     applyThemeVars({});
     for (const attr of ['data-ag-preset', 'data-ag-theme-mode', 'data-ag-page-type', 'data-ag-os', 'data-ag-custom-font-size', 'data-ag-activity-open']) {

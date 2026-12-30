@@ -429,11 +429,17 @@ html[data-ag-activity-open="true"] #ag-activity-view {
   background: transparent;
   color: var(--ag-sidebar-muted-fg, #676767);
   cursor: pointer;
+  outline: none;
+  transition: background-color 110ms ease, color 110ms ease;
 }
 
 #ag-activity-view .ag-av-card-action-btn:hover {
   background-color: rgba(0, 0, 0, 0.08);
   color: #0D0D0D;
+}
+
+#ag-activity-view .ag-av-card-action-btn:focus-visible {
+  box-shadow: 0 0 0 1.5px rgba(43, 127, 255, 0.55);
 }
 
 :is(html[data-ag-theme-mode="dark"], body.dark, body.theme-dark) #ag-activity-view .ag-av-card-action-btn {
@@ -443,6 +449,10 @@ html[data-ag-activity-open="true"] #ag-activity-view {
 :is(html[data-ag-theme-mode="dark"], body.dark, body.theme-dark) #ag-activity-view .ag-av-card-action-btn:hover {
   background-color: rgba(255, 255, 255, 0.12);
   color: #FFFFFF;
+}
+
+:is(html[data-ag-theme-mode="dark"], body.dark, body.theme-dark) #ag-activity-view .ag-av-card-action-btn:focus-visible {
+  box-shadow: 0 0 0 1.5px rgba(94, 163, 255, 0.65);
 }
 
 /* Card secondary content: 2-line preview or folder fallback (min-height 32px preserves rhythm) */

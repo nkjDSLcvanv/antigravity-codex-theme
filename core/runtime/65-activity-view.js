@@ -2,7 +2,8 @@
  * Part 65: Codex-Style Activity View (Sidebar Overlay, Priority/Recent Grouping & Opt+Cmd+U Shortcut)
  * Pure helpers (normalizeActivityPrefs, isDefaultActivityPrefs, parseActivityTimestampMs,
  * isToggleActivityShortcut, extractActivityWorkspaceLabel, classifyConversationAttention,
- * sortActivityPriorityItems, groupActivitySections, formatActivityDayLabel)
+ * sortActivityPriorityItems, createPriorityDismissalRecord, normalizeDismissedPriorityMap,
+ * evaluatePriorityDismissal, groupActivitySections, formatActivityDayLabel)
  * have zero DOM dependencies so unit tests can evaluate this file directly.
  */
   const AG_ACTIVITY_ATTENTION_RANK = Object.freeze({
@@ -273,10 +274,199 @@
     return changed ? next : null;
   }
 
+  function getActivityWaitingSig(item) {
+    if (!item || typeof item !== 'object') return 0;
+    const cnt = Number(item.waitingCount || 0) + Number(item.openCardCount || 0);
+    if (cnt > 0) return cnt;
+    return item.hasWaiting ? 1 : 0;
+  }
+
+  function createPriorityDismissalRecord(item, nowMs = Date.now()) {
+    const attentionState = classifyConversationAttention(item);
+    const previewLoaded =
+      item && Object.prototype.hasOwnProperty.call(item, 'previewLoaded')
+        ? Boolean(item.previewLoaded)
+        : true;
+    return {
+      dismissedAt: Number.isFinite(nowMs) ? Math.floor(nowMs) : Date.now(),
+      modSec: Number(item && item.modSec) > 0 ? Number(item.modSec) : 0,
+      waitingSig: getActivityWaitingSig(item),
+      hasError: Boolean(item && (item.hasError || item.interrupted)),
+      wasActive: Boolean(item && item.isActive),
+      wasUnread: Boolean(item && item.isUnread),
+      previewLoaded,
+      attentionState
+    };
+  }
+
+  function isSettledDismissalRecord(rec) {
+    return Boolean(
+      rec &&
+      rec.waitingSig === 0 &&
+      !rec.hasError &&
+      !rec.wasActive &&
+      !rec.wasUnread
+    );
+  }
+
+  function normalizeDismissedPriorityMap(raw) {
+    if (!raw || typeof raw !== 'object') return {};
+    const entries = [];
+    for (const [k, v] of Object.entries(raw)) {
+      const cid = String(k || '').trim();
+      if (!cid || !v || typeof v !== 'object') continue;
+      const rec = {
+        dismissedAt: Number(v.dismissedAt) > 0 ? Math.floor(Number(v.dismissedAt)) : 0,
+        modSec: Number(v.modSec) > 0 ? Number(v.modSec) : 0,
+        waitingSig: Number(v.waitingSig) > 0 ? Math.floor(Number(v.waitingSig)) : 0,
+        hasError: Boolean(v.hasError),
+        wasActive: Boolean(v.wasActive),
+        wasUnread: Boolean(v.wasUnread),
+        previewLoaded: Object.prototype.hasOwnProperty.call(v, 'previewLoaded') ? Boolean(v.previewLoaded) : true,
+        attentionState: typeof v.attentionState === 'string' ? v.attentionState : 'idle'
+      };
+      // Settled idle records with preview already loaded carry no remaining suppression signal.
+      if (isSettledDismissalRecord(rec) && rec.previewLoaded) continue;
+      entries.push([cid, rec]);
+    }
+    if (entries.length > 300) {
+      // Evict settled idle records before still-active dismissals, then oldest dismissedAt first.
+      entries.sort((a, b) => {
+        const aSettled = isSettledDismissalRecord(a[1]) ? 1 : 0;
+        const bSettled = isSettledDismissalRecord(b[1]) ? 1 : 0;
+        if (aSettled !== bSettled) return aSettled - bSettled;
+        return b[1].dismissedAt - a[1].dismissedAt;
+      });
+      entries.length = 300;
+    }
+    const out = {};
+    for (let i = 0; i < entries.length; i++) {
+      out[entries[i][0]] = entries[i][1];
+    }
+    return out;
+  }
+
+  function evaluatePriorityDismissal(item, rec) {
+    if (!item || !rec || typeof rec !== 'object') {
+      return { status: 'resurface', record: null };
+    }
+    const attentionState = classifyConversationAttention(item);
+    const curWaitingSig = getActivityWaitingSig(item);
+    const curInterrupted = Boolean(item.interrupted);
+    const curHasError = Boolean(item.hasError || curInterrupted);
+    const curIsActive = Boolean(item.isActive);
+    const curIsUnread = Boolean(item.isUnread);
+    const curPreviewLoaded = Object.prototype.hasOwnProperty.call(item, 'previewLoaded')
+      ? Boolean(item.previewLoaded)
+      : true;
+    const recPreviewLoaded = Object.prototype.hasOwnProperty.call(rec, 'previewLoaded')
+      ? Boolean(rec.previewLoaded)
+      : true;
+    const curModSec = Number(item.modSec || 0);
+    const baseModSec = Number(rec.modSec || 0);
+    const modAdvanced = curModSec > 0 && (baseModSec <= 0 ? true : curModSec > baseModSec + 0.001);
+
+    // 1. Explicit manual "Mark Unread" after dismissal always resurfaces.
+    if (Number(item.manualUnreadAt || 0) > Number(rec.dismissedAt || 0)) {
+      return { status: 'resurface', record: null };
+    }
+
+    // 2. Waiting / approval escalation (checked independently so multi-state sessions never mask each other).
+    if (curWaitingSig > Number(rec.waitingSig || 0)) {
+      return { status: 'resurface', record: null };
+    }
+    if (curWaitingSig > 0 && !curIsActive && !rec.wasActive && modAdvanced) {
+      return { status: 'resurface', record: null };
+    }
+
+    // 3. Error escalation (do not bounce when lazy SQLite preview loads a pre-existing error without new activity).
+    const absorbingInitialPreviewError =
+      curHasError && !rec.hasError && !recPreviewLoaded && curPreviewLoaded && !curInterrupted && !modAdvanced;
+    if (curHasError && !rec.hasError && !absorbingInitialPreviewError) {
+      return { status: 'resurface', record: null };
+    }
+    if (curHasError && rec.hasError && !curIsActive && !rec.wasActive && modAdvanced) {
+      return { status: 'resurface', record: null };
+    }
+
+    // 4. Newly started run on a conversation that was not active at dismissal.
+    if (curIsActive && !rec.wasActive) {
+      return { status: 'resurface', record: null };
+    }
+
+    // 5. Dismissed running session finished with an unread reply.
+    if (rec.wasActive && !curIsActive && curIsUnread && (modAdvanced || !rec.wasUnread)) {
+      return { status: 'resurface', record: null };
+    }
+
+    // 6. Non-active unread conversation received a new message.
+    if (!curIsActive && curIsUnread && modAdvanced) {
+      return { status: 'resurface', record: null };
+    }
+
+    // Monotonically lower baseline flags as partial states clear so subsequent re-occurrences resurface.
+    const nextWaitingSig = Math.min(Number(rec.waitingSig || 0), curWaitingSig);
+    const nextHasError = absorbingInitialPreviewError
+      ? true
+      : rec.hasError && !curHasError && curPreviewLoaded
+      ? false
+      : Boolean(rec.hasError);
+    const nextWasActive = Boolean(rec.wasActive && curIsActive);
+    const nextWasUnread = Boolean(rec.wasUnread && curIsUnread);
+    const nextPreviewLoaded = Boolean(recPreviewLoaded || curPreviewLoaded);
+    const nextSettled = nextWaitingSig === 0 && !nextHasError && !nextWasActive && !nextWasUnread;
+    if (nextSettled && nextPreviewLoaded) {
+      return { status: 'clear', record: null };
+    }
+    const finishedActiveRun = Boolean(rec.wasActive && !curIsActive);
+    const nextModSec =
+      nextSettled || finishedActiveRun ? Math.max(baseModSec, curModSec) : baseModSec;
+    // Derive nextAttentionState from persisted baseline fields so a window whose SQLite preview
+    // has not loaded yet keeps hasError/attentionState='error' without triggering cross-window writes.
+    const nextAttentionState =
+      nextWaitingSig > 0
+        ? 'waiting'
+        : nextHasError
+        ? 'error'
+        : nextWasActive
+        ? 'active'
+        : nextWasUnread
+        ? 'unread'
+        : 'idle';
+
+    const changed =
+      nextWaitingSig !== Number(rec.waitingSig || 0) ||
+      nextHasError !== Boolean(rec.hasError) ||
+      nextWasActive !== Boolean(rec.wasActive) ||
+      nextWasUnread !== Boolean(rec.wasUnread) ||
+      nextPreviewLoaded !== recPreviewLoaded ||
+      nextModSec !== baseModSec ||
+      nextAttentionState !== (typeof rec.attentionState === 'string' ? rec.attentionState : 'idle');
+
+    if (changed) {
+      return {
+        status: 'update',
+        record: {
+          dismissedAt: Number(rec.dismissedAt || 0),
+          modSec: nextModSec,
+          waitingSig: nextWaitingSig,
+          hasError: nextHasError,
+          wasActive: nextWasActive,
+          wasUnread: nextWasUnread,
+          previewLoaded: nextPreviewLoaded,
+          attentionState: nextAttentionState
+        }
+      };
+    }
+
+    return { status: 'dismissed', record: rec };
+  }
+
   function groupActivitySections({
     items = [],
     heldPriorityIds = null,
     clearedReadIds = null,
+    dismissedPriorityIds = null,
     sectionOrderMap = null,
     prefs = AG_ACTIVITY_DEFAULT_PREFS,
     nowMs = Date.now(),
@@ -285,6 +475,8 @@
     const p = normalizeActivityPrefs(prefs);
     const heldSet = heldPriorityIds && typeof heldPriorityIds.has === 'function' ? heldPriorityIds : new Set();
     const clearedSet = clearedReadIds && typeof clearedReadIds.has === 'function' ? clearedReadIds : new Set();
+    const dismissedSet =
+      dismissedPriorityIds && typeof dismissedPriorityIds.has === 'function' ? dismissedPriorityIds : new Set();
     const limit = Number.isFinite(visibleLimit) && visibleLimit > 0 ? Math.floor(visibleLimit) : 10;
 
     const eligible = [];
@@ -298,6 +490,7 @@
 
     let hasAnyAttention = false;
     for (let i = 0; i < eligible.length; i++) {
+      if (dismissedSet.has(eligible[i].id)) continue;
       const st = eligible[i].attentionState;
       if (st === 'waiting' || st === 'error' || st === 'unread') {
         hasAnyAttention = true;
@@ -319,6 +512,7 @@
     if (p.showPriority) {
       for (let i = 0; i < eligible.length; i++) {
         const it = eligible[i];
+        if (dismissedSet.has(it.id)) continue;
         if (p.showPinned && pinnedSet.has(it.id)) continue;
         const isLivePriority = it.attentionState !== 'idle';
         const isHeldRead = !isLivePriority && heldSet.has(it.id) && !clearedSet.has(it.id);
@@ -526,6 +720,13 @@
   function mountActivityView() {
     if (IS_SWARM_PLUGIN_FRAME || !ENABLED || !MODULES.activityView) {
       window.__ag_activity_open = false;
+      try {
+        delete window.__ag_pending_reveal_restore;
+        delete window.__ag_pending_rename_handoff;
+      } catch {
+        window.__ag_pending_reveal_restore = undefined;
+        window.__ag_pending_rename_handoff = undefined;
+      }
       clearActivityViewGlobals();
       cleanupActivityViewDom();
       return;
@@ -537,6 +738,12 @@
       const READ_TIMES_STORAGE_KEY = 'ag-activity-read-times-v1';
       const MANUAL_UNREAD_STORAGE_KEY = 'ag-activity-manual-unread-v1';
       const SECTION_ORDER_STORAGE_KEY = 'ag-activity-section-order-v1';
+      const DISMISSED_PRIORITY_STORAGE_KEY = 'ag-activity-dismissed-priority-v1';
+      const HANDOFF_TTL_MS = 10000;
+      const currentBootSeq =
+        typeof BUNDLE_BOOT_SEQ === 'number'
+          ? BUNDLE_BOOT_SEQ
+          : Number(window.__ag_bundle_boot_seq) || 0;
       const AG_ACTIVITY_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
       const PAGE_STEP = 10;
 
@@ -551,6 +758,8 @@
       let visibleLimit = PAGE_STEP;
       let heldPriorityIds = new Set();
       let clearedReadIds = new Set();
+      let sessionDismissedHeldIds = new Set();
+      let lastCollectedSnapshot = null;
       let previewCache = new Map();
       let previewInFlight = new Set();
       let previewsUnavailable = false;
@@ -559,11 +768,49 @@
       const prevServerUnread = new Map();
       let renameWatchCleanup = null;
       let isNativeRenameInProgress = false;
+      let activeRenameHandoff = null;
       let revealedContextCid = '';
       let revealSeq = 0;
       let revealRestoreState = null;
       let revealRestoreTimer = null;
       const revealFrames = new Set();
+      let lastOptionsMenuSig = '';
+      let pendingRenameHandoff = null;
+
+      function isFreshHandoff(handoff) {
+        if (!handoff || typeof handoff !== 'object') return false;
+        const fromBootSeq = Number(handoff.bootSeq);
+        const savedAt = Number(handoff.savedAt);
+        if (!Number.isFinite(fromBootSeq) || fromBootSeq <= 0) return false;
+        if (!Number.isFinite(savedAt) || savedAt <= 0) return false;
+        if (currentBootSeq > 0 && fromBootSeq !== currentBootSeq - 1) return false;
+        const ageMs = Date.now() - savedAt;
+        return ageMs >= -1000 && ageMs <= HANDOFF_TTL_MS;
+      }
+
+      if (window.__ag_pending_reveal_restore && typeof window.__ag_pending_reveal_restore === 'object') {
+        const handoff = window.__ag_pending_reveal_restore;
+        try {
+          delete window.__ag_pending_reveal_restore;
+        } catch {
+          window.__ag_pending_reveal_restore = undefined;
+        }
+        if (isFreshHandoff(handoff) && handoff.revealRestoreState) {
+          revealRestoreState = handoff.revealRestoreState;
+          revealedContextCid = String(handoff.revealedContextCid || '');
+        }
+      }
+      if (window.__ag_pending_rename_handoff && typeof window.__ag_pending_rename_handoff === 'object') {
+        const renameHandoff = window.__ag_pending_rename_handoff;
+        try {
+          delete window.__ag_pending_rename_handoff;
+        } catch {
+          window.__ag_pending_rename_handoff = undefined;
+        }
+        if (isFreshHandoff(renameHandoff)) {
+          pendingRenameHandoff = renameHandoff;
+        }
+      }
 
       let cachedStore = null;
       let storeUnsub = null;
@@ -658,6 +905,9 @@
       }
 
       let sectionOrderMap = normalizeSectionOrderMap(readJsonStorage(SECTION_ORDER_STORAGE_KEY, {}));
+      let dismissedPriorityMap = normalizeDismissedPriorityMap(
+        readJsonStorage(DISMISSED_PRIORITY_STORAGE_KEY, {})
+      );
 
       function saveSectionOrderMap(nextMap) {
         sectionOrderMap = normalizeSectionOrderMap(nextMap);
@@ -666,6 +916,231 @@
 
       function hasCustomSectionOrder() {
         return Object.keys(sectionOrderMap || {}).length > 0;
+      }
+
+      function readLatestDismissedPriorityMap() {
+        return normalizeDismissedPriorityMap(readJsonStorage(DISMISSED_PRIORITY_STORAGE_KEY, {}));
+      }
+
+      function saveDismissedPriorityMap(nextMap, delta = null) {
+        if (delta && typeof delta === 'object' && !delta.clearAll) {
+          const merged = readLatestDismissedPriorityMap();
+          if (Array.isArray(delta.remove)) {
+            for (let i = 0; i < delta.remove.length; i++) {
+              delete merged[delta.remove[i]];
+            }
+          }
+          if (delta.set && typeof delta.set === 'object') {
+            for (const [k, v] of Object.entries(delta.set)) {
+              merged[k] = v;
+            }
+          }
+          dismissedPriorityMap = normalizeDismissedPriorityMap(merged);
+        } else {
+          dismissedPriorityMap = normalizeDismissedPriorityMap(nextMap);
+        }
+        writeJsonStorage(DISMISSED_PRIORITY_STORAGE_KEY, dismissedPriorityMap);
+      }
+
+      function isItemRestorableToPriority(item, isSessionHeld = false) {
+        if (!item || !item.id || item.isArchived) return false;
+        if (!prefs.showPriority) return false;
+        if (item.isScheduled && !prefs.showScheduled) return false;
+        if (prefs.showPinned && item.isPinned) return false;
+        const st = classifyConversationAttention(item);
+        if (prefs.unreadOnly) {
+          return st === 'waiting' || st === 'error' || st === 'unread';
+        }
+        return st !== 'idle' || isSessionHeld;
+      }
+
+      function hasDismissedPriority(snapshot = null) {
+        const persistedKeys = Object.keys(dismissedPriorityMap || {});
+        if (persistedKeys.length === 0 && sessionDismissedHeldIds.size === 0) return false;
+        if (!prefs.showPriority) return false;
+
+        const info = snapshot || lastCollectedSnapshot || collectConversations();
+        const items = Array.isArray(info && info.items) ? info.items : [];
+        const fromStore = Boolean(info && info.fromStore);
+        const storeReady = Boolean(info && info.storeReady);
+        const storeLoading = Boolean(info && info.storeLoading);
+        const byId = new Map();
+        for (let i = 0; i < items.length; i++) {
+          if (items[i] && items[i].id) byId.set(items[i].id, items[i]);
+        }
+
+        for (const heldCid of sessionDismissedHeldIds) {
+          if (heldPriorityIds.has(heldCid) && !clearedReadIds.has(heldCid)) continue;
+          const item = byId.get(heldCid);
+          if (item && isItemRestorableToPriority(item, true)) return true;
+        }
+
+        for (let i = 0; i < persistedKeys.length; i++) {
+          const cid = persistedKeys[i];
+          const rec = dismissedPriorityMap[cid];
+          const item = byId.get(cid);
+          if (item) {
+            if (isItemRestorableToPriority(item, false)) return true;
+            continue;
+          }
+          if ((!fromStore || storeLoading || !storeReady) && !isSettledDismissalRecord(rec)) {
+            if (!prefs.unreadOnly || rec.waitingSig > 0 || rec.hasError || rec.wasUnread) {
+              return true;
+            }
+          }
+        }
+        return false;
+      }
+
+      function clearDismissedPriorityForId(cid) {
+        if (!cid) return false;
+        const hadSession = sessionDismissedHeldIds.delete(cid);
+        if (!Object.prototype.hasOwnProperty.call(dismissedPriorityMap, cid)) return hadSession;
+        saveDismissedPriorityMap(null, { remove: [cid] });
+        return true;
+      }
+
+      function reconcileDismissedPriority(items, knownIds = null, opts = null) {
+        const keys = Object.keys(dismissedPriorityMap || {});
+        if (keys.length === 0) return new Set();
+        const fromStore = opts ? Boolean(opts.fromStore) : true;
+        const storeLoading = Boolean(opts && opts.storeLoading);
+        const storeReady = opts ? Boolean(opts.storeReady) : Boolean(knownIds && knownIds.size > 0);
+        // Never prune or mutate dismissals against synthetic DOM fallback timestamps or a store still hydrating.
+        if (!fromStore || storeLoading) {
+          return new Set(keys);
+        }
+        const activeDismissed = new Set();
+        const removedIds = [];
+        const updatedRecs = {};
+        let dirty = false;
+        const byId = new Map();
+        for (let i = 0; i < items.length; i++) {
+          if (items[i] && items[i].id) byId.set(items[i].id, items[i]);
+        }
+        for (let i = 0; i < keys.length; i++) {
+          const cid = keys[i];
+          const rec = dismissedPriorityMap[cid];
+          const item = byId.get(cid);
+          if (!item) {
+            if (storeReady && knownIds && knownIds.size > 0 && !knownIds.has(cid)) {
+              removedIds.push(cid);
+              dirty = true;
+            } else {
+              activeDismissed.add(cid);
+            }
+            continue;
+          }
+          const result = evaluatePriorityDismissal(item, rec);
+          if (result.status === 'resurface') {
+            removedIds.push(cid);
+            sessionDismissedHeldIds.delete(cid);
+            dirty = true;
+          } else if (result.status === 'clear') {
+            removedIds.push(cid);
+            heldPriorityIds.delete(cid);
+            clearedReadIds.add(cid);
+            sessionDismissedHeldIds.delete(cid);
+            dirty = true;
+          } else if (result.status === 'update' && result.record) {
+            updatedRecs[cid] = result.record;
+            dirty = true;
+            activeDismissed.add(cid);
+          } else {
+            activeDismissed.add(cid);
+          }
+        }
+        if (dirty) {
+          saveDismissedPriorityMap(null, { remove: removedIds, set: updatedRecs });
+        }
+        return activeDismissed;
+      }
+
+      function dismissFromPriority(cid, ev = null) {
+        if (disposed || !cid) return;
+        const panel = document.getElementById('ag-activity-view');
+        const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+        const hadFocusInPanel = Boolean(
+          panel &&
+          activeEl &&
+          typeof panel.contains === 'function' &&
+          panel.contains(activeEl)
+        );
+        const hasPointerDetail = Boolean(ev && typeof ev.detail === 'number' && ev.detail > 0);
+        let activeFocusVisible = false;
+        if (activeEl && typeof activeEl.matches === 'function') {
+          try {
+            activeFocusVisible = Boolean(activeEl.matches(':focus-visible'));
+          } catch {}
+        }
+        const shouldMoveFocus =
+          !hasPointerDetail &&
+          Boolean((ev && ev.detail === 0) || (hadFocusInPanel && activeFocusVisible));
+        const prevPriorityIds =
+          (lastGroupedState &&
+            lastGroupedState.fullSectionIdsByKey &&
+            lastGroupedState.fullSectionIdsByKey.priority) ||
+          [];
+        const prevIdx = prevPriorityIds.indexOf(cid);
+        const { items } = collectConversations();
+        const item =
+          items.find((it) => it && it.id === cid) || { id: cid, previewLoaded: previewsUnavailable || previewCache.has(cid) };
+        const attentionState = classifyConversationAttention(item);
+        if (attentionState === 'idle') {
+          // Held-read cards exist only for the current open Activity View session; keep dismissal session-only.
+          if (heldPriorityIds.has(cid) && !clearedReadIds.has(cid)) {
+            sessionDismissedHeldIds.add(cid);
+          }
+        } else {
+          const rec = createPriorityDismissalRecord(item, Date.now());
+          saveDismissedPriorityMap(null, { set: { [cid]: rec } });
+          sessionDismissedHeldIds.delete(cid);
+        }
+        heldPriorityIds.delete(cid);
+        clearedReadIds.add(cid);
+        lastRenderSig = '';
+        renderNow();
+        if (shouldMoveFocus) {
+          try {
+            const nextPanel = document.getElementById('ag-activity-view');
+            const nextPriorityIds =
+              (lastGroupedState &&
+                lastGroupedState.fullSectionIdsByKey &&
+                lastGroupedState.fullSectionIdsByKey.priority) ||
+              [];
+            const nextCid = nextPriorityIds[prevIdx] || nextPriorityIds[prevIdx - 1] || '';
+            const nextCard = nextPanel && nextCid ? findActivityCard(nextPanel, nextCid) : null;
+            if (nextCard && typeof nextCard.focus === 'function') {
+              try {
+                nextCard.focus({ preventScroll: true });
+              } catch {
+                nextCard.focus();
+              }
+            }
+          } catch {}
+        }
+      }
+
+      function restoreDismissedPriority() {
+        if (disposed) return;
+        if (
+          Object.keys(dismissedPriorityMap || {}).length > 0 ||
+          Object.keys(readLatestDismissedPriorityMap()).length > 0
+        ) {
+          saveDismissedPriorityMap({}, { clearAll: true });
+        }
+        clearedReadIds.clear();
+        for (const heldCid of sessionDismissedHeldIds) {
+          heldPriorityIds.add(heldCid);
+        }
+        sessionDismissedHeldIds.clear();
+        const { items } = collectConversations();
+        for (let i = 0; i < items.length; i++) {
+          const st = classifyConversationAttention(items[i]);
+          if (st !== 'idle') heldPriorityIds.add(items[i].id);
+        }
+        lastRenderSig = '';
+        renderNow();
       }
 
       function pruneMapToMax(obj, maxEntries) {
@@ -711,6 +1186,7 @@
           manualUnreadMap[cid] = Date.now();
           manualUnreadMap = pruneMapToMax(manualUnreadMap, 120);
           writeJsonStorage(MANUAL_UNREAD_STORAGE_KEY, manualUnreadMap);
+          clearDismissedPriorityForId(cid);
           clearedReadIds.delete(cid);
           heldPriorityIds.add(cid);
         }
@@ -734,7 +1210,9 @@
             showScheduled: '定时任务',
             markAllRead: '全部标为已读',
             resetOrder: '重置自定义排序',
+            restoreDismissedPriority: '恢复已移出的优先对话',
             clearReadChats: '清除已读对话',
+            removeFromPriority: '移出优先',
             emptyPriority: '暂无需要关注的对话',
             emptyAll: '暂无符合条件的对话',
             showMore: '显示更多',
@@ -762,7 +1240,9 @@
           showScheduled: 'Scheduled',
           markAllRead: 'Mark all as read',
           resetOrder: 'Reset custom order',
+          restoreDismissedPriority: 'Restore dismissed priority',
           clearReadChats: 'Clear read chats',
+          removeFromPriority: 'Remove from Priority',
           emptyPriority: 'Nothing needs attention',
           emptyAll: 'No matching chats',
           showMore: 'Show more',
@@ -929,41 +1409,16 @@
             const projectNameMap = buildProjectNameMap(st);
 
             const list = [];
+            const knownIds = new Set();
+            const storeLoading = ts.hasLoadedInitialSummaries === false;
             let readTimesDirty = false;
             let manualUnreadDirty = false;
+            const dismissedRemovedIds = [];
             for (let i = 0; i < topLevelKeys.length; i++) {
               const id = topLevelKeys[i];
               const s = summaries[id];
               if (!s || typeof s !== 'object') continue;
-              const curSrvUnread = Boolean(serverUnreadMap[id]);
-              if (prevServerUnread.has(id)) {
-                const wasSrvUnread = prevServerUnread.get(id);
-                if (!wasSrvUnread && curSrvUnread && Object.prototype.hasOwnProperty.call(localReadTimes, id)) {
-                  // User explicitly triggered native "Mark Unread" -> clear local read suppression
-                  delete localReadTimes[id];
-                  readTimesDirty = true;
-                } else if (wasSrvUnread && !curSrvUnread && Object.prototype.hasOwnProperty.call(manualUnreadMap, id)) {
-                  // User explicitly triggered native "Mark Read" -> clear local manual unread
-                  delete manualUnreadMap[id];
-                  manualUnreadDirty = true;
-                }
-              }
-              prevServerUnread.set(id, curSrvUnread);
-              const modMs = parseActivityTimestampMs(s.lastModifiedTime) || parseActivityTimestampMs(s.createdTime);
-              const modSec = modMs / 1000;
-              const serverViewSec = parseActivityTimestampMs(s.annotations && s.annotations.lastUserViewTime) / 1000;
-              const appLocalViewSec = parseActivityTimestampMs(localViews[id]) / 1000;
-              const pluginReadSec = Number(localReadTimes[id] || 0);
-              const effectiveViewSec = Math.max(serverViewSec, appLocalViewSec, pluginReadSec);
-              const isSelected = id === selectedCid;
-              const manualUnread = Boolean(manualUnreadMap[id]);
-              const locallyMarkedRead =
-                pluginReadSec > 0 && (modSec <= 0 || pluginReadSec >= modSec + 0.5);
-              const serverUnreadActive = curSrvUnread && !locallyMarkedRead;
-              const timestampUnread = modSec > 0 && effectiveViewSec > 0 && modSec > effectiveViewSec + 1;
-              const computedUnread =
-                manualUnread || (!isSelected && (serverUnreadActive || timestampUnread));
-
+              knownIds.add(id);
               const backgroundTaskCount = Number(s.backgroundTaskCount || 0);
               const isAgentRunning = Boolean(
                 Number(s.status) === 2 || s.hasActiveChildren || s.hasRunningSubagents
@@ -975,6 +1430,46 @@
                   backgroundTaskCount > 0 ||
                   activeMap[id]
               );
+              const curSrvUnread = Boolean(serverUnreadMap[id]);
+              if (!storeLoading && prevServerUnread.has(id)) {
+                const wasSrvUnread = prevServerUnread.get(id);
+                if (!wasSrvUnread && curSrvUnread) {
+                  // User explicitly triggered native "Mark Unread" (or host marked unread).
+                  // While a dismissed conversation is still actively running, let evaluatePriorityDismissal
+                  // handle resurfacing on completion instead of bouncing mid-run.
+                  if (Object.prototype.hasOwnProperty.call(localReadTimes, id)) {
+                    delete localReadTimes[id];
+                    readTimesDirty = true;
+                  }
+                  if (!isActive) {
+                    if (Object.prototype.hasOwnProperty.call(dismissedPriorityMap, id)) {
+                      dismissedRemovedIds.push(id);
+                    }
+                    sessionDismissedHeldIds.delete(id);
+                  }
+                } else if (wasSrvUnread && !curSrvUnread && Object.prototype.hasOwnProperty.call(manualUnreadMap, id)) {
+                  // User explicitly triggered native "Mark Read" -> clear local manual unread
+                  delete manualUnreadMap[id];
+                  manualUnreadDirty = true;
+                }
+              }
+              if (!storeLoading) prevServerUnread.set(id, curSrvUnread);
+              const modMs = parseActivityTimestampMs(s.lastModifiedTime) || parseActivityTimestampMs(s.createdTime);
+              const modSec = modMs / 1000;
+              const serverViewSec = parseActivityTimestampMs(s.annotations && s.annotations.lastUserViewTime) / 1000;
+              const appLocalViewSec = parseActivityTimestampMs(localViews[id]) / 1000;
+              const pluginReadSec = Number(localReadTimes[id] || 0);
+              const effectiveViewSec = Math.max(serverViewSec, appLocalViewSec, pluginReadSec);
+              const isSelected = id === selectedCid;
+              const manualUnreadAt = Number(manualUnreadMap[id] || 0);
+              const manualUnread = manualUnreadAt > 0;
+              const locallyMarkedRead =
+                pluginReadSec > 0 && (modSec <= 0 || pluginReadSec >= modSec + 0.5);
+              const serverUnreadActive = curSrvUnread && !locallyMarkedRead;
+              const timestampUnread = modSec > 0 && effectiveViewSec > 0 && modSec > effectiveViewSec + 1;
+              const computedUnread =
+                manualUnread || (!isSelected && (serverUnreadActive || timestampUnread));
+
               const activeKind = isActive
                 ? !isAgentRunning && backgroundTaskCount > 0
                   ? 'task'
@@ -982,7 +1477,8 @@
                 : '';
               const waitingCount = Array.isArray(s.waitingSteps) ? s.waitingSteps.length : 0;
               const openCardCount = Number(s.openCardCount || 0);
-              const previewRec = previewCache.get(id) || null;
+              const previewLoaded = previewsUnavailable || previewCache.has(id);
+              const previewRec = previewCache.has(id) ? previewCache.get(id) : null;
               const hasError = Boolean(s.interrupted || (previewRec && previewRec.hasError));
               const isPinned = Boolean(pinnedMap[id] || (s.annotations && s.annotations.pinned));
               const isArchived = Boolean(archivedMap[id]);
@@ -998,12 +1494,14 @@
                 title: rawTitle || strings.untitled,
                 workspaceLabel,
                 previewText: previewRec ? previewRec.text : '',
+                previewLoaded,
                 hasWaiting: Boolean(waitingMap[id] || waitingCount > 0 || openCardCount > 0),
                 waitingCount,
                 openCardCount,
                 hasError,
                 interrupted: Boolean(s.interrupted),
                 isUnread: computedUnread,
+                manualUnreadAt,
                 isActive,
                 activeKind,
                 backgroundTaskCount,
@@ -1017,7 +1515,15 @@
             }
             if (readTimesDirty) writeJsonStorage(READ_TIMES_STORAGE_KEY, localReadTimes);
             if (manualUnreadDirty) writeJsonStorage(MANUAL_UNREAD_STORAGE_KEY, manualUnreadMap);
-            return { items: list, selectedCid };
+            if (dismissedRemovedIds.length > 0) {
+              saveDismissedPriorityMap(null, { remove: dismissedRemovedIds });
+            }
+            const storeReady = Boolean(
+              !storeLoading &&
+              topLevelKeys.length > 0 &&
+              knownIds.size > 0
+            );
+            return { items: list, selectedCid, knownIds, fromStore: true, storeReady, storeLoading };
           } catch {}
         }
 
@@ -1039,12 +1545,14 @@
             .trim()
             .split('\n')[0]
             .trim();
-          const previewRec = previewCache.get(cid) || null;
+          const previewLoaded = previewsUnavailable || previewCache.has(cid);
+          const previewRec = previewCache.has(cid) ? previewCache.get(cid) : null;
           fallbackList.push({
             id: cid,
             title: title || strings.untitled,
             workspaceLabel: isZh ? '项目外' : 'Outside of Project',
             previewText: previewRec ? previewRec.text : '',
+            previewLoaded,
             hasWaiting: false,
             waitingCount: 0,
             openCardCount: 0,
@@ -1060,7 +1568,7 @@
             modSec: Math.floor((Date.now() - i * 60000) / 1000)
           });
         }
-        return { items: fallbackList, selectedCid };
+        return { items: fallbackList, selectedCid, knownIds: null, fromStore: false, storeReady: false, storeLoading: false };
       }
 
       /* ---------------- Daemon SQLite Preview Bridge ---------------- */
@@ -1199,13 +1707,14 @@
       }
 
       /* ---------------- Native Context Menu Delegation ---------------- */
-      function clearRenameWatch() {
+      function clearRenameWatch(preserveNative = false) {
         if (typeof renameWatchCleanup === 'function') {
           try {
-            renameWatchCleanup();
+            renameWatchCleanup(false, preserveNative);
           } catch {}
           renameWatchCleanup = null;
         }
+        activeRenameHandoff = null;
       }
 
       function findActivityCard(panel, cid) {
@@ -1221,11 +1730,15 @@
         return null;
       }
 
-      function watchNativeRenameForRow(nativeRow, cid = '') {
+      function watchNativeRenameForRow(nativeRow, cid = '', opts = null) {
         clearRenameWatch();
         if (disposed || !nativeRow || typeof MutationObserver !== 'function') return;
+        const initialValue = opts && typeof opts.initialValue === 'string' ? opts.initialValue : null;
+        const initialSelectionStart = opts && typeof opts.selectionStart === 'number' ? opts.selectionStart : null;
+        const initialSelectionEnd = opts && typeof opts.selectionEnd === 'number' ? opts.selectionEnd : null;
+        const inheritedRestoreActivity = Boolean(opts && opts.restoreActivityAfterRename);
         let inRenameMode = false;
-        let restoreActivityAfterRename = false;
+        let restoreActivityAfterRename = inheritedRestoreActivity;
         let idleExpireTimer = null;
         let verifyNativeTimer = null;
         let inlineCleanup = null;
@@ -1233,12 +1746,13 @@
         let nativeInpCleanup = null;
         let parentMo = null;
 
-        const stop = (fromFinish = false) => {
-          const wasInterrupted = !fromFinish && inRenameMode;
+        const stop = (fromFinish = false, preserveNative = false) => {
+          const wasInterrupted = !fromFinish && !preserveNative && inRenameMode;
           const hadPending = pendingRenderAfterRename;
           inRenameMode = false;
           isNativeRenameInProgress = false;
           activeInlineRename = false;
+          activeRenameHandoff = null;
           pendingRenderAfterRename = false;
           if (idleExpireTimer) {
             clearTimeout(idleExpireTimer);
@@ -1305,7 +1819,12 @@
           const proxyInput = document.createElement('input');
           proxyInput.type = 'text';
           proxyInput.className = 'ag-av-rename-input';
-          proxyInput.value = typeof inp.value === 'string' && inp.value ? inp.value : String(titleEl.textContent || '').trim();
+          proxyInput.value =
+            initialValue !== null
+              ? initialValue
+              : typeof inp.value === 'string' && inp.value
+              ? inp.value
+              : String(titleEl.textContent || '').trim();
           proxyInput.setAttribute('aria-label', isZhUi() ? '重命名对话' : 'Rename conversation');
 
           const prevDraggable = activityCard.getAttribute ? activityCard.getAttribute('draggable') : null;
@@ -1462,11 +1981,24 @@
             }
           };
 
+          let focusApplied = false;
           const focusProxy = () => {
             if (disposed || settled) return;
+            focusApplied = true;
             try {
               if (typeof proxyInput.focus === 'function') proxyInput.focus();
-              if (typeof proxyInput.select === 'function') proxyInput.select();
+              if (initialValue !== null) {
+                const start = initialSelectionStart !== null ? initialSelectionStart : proxyInput.value.length;
+                const end = initialSelectionEnd !== null ? initialSelectionEnd : start;
+                if (typeof proxyInput.setSelectionRange === 'function') {
+                  proxyInput.setSelectionRange(start, end);
+                } else {
+                  proxyInput.selectionStart = start;
+                  proxyInput.selectionEnd = end;
+                }
+              } else if (typeof proxyInput.select === 'function') {
+                proxyInput.select();
+              }
             } catch {}
           };
           if (typeof requestAnimationFrame === 'function') {
@@ -1474,6 +2006,27 @@
           } else {
             focusProxy();
           }
+          if (initialValue !== null && inp.value !== initialValue) {
+            syncToNative(initialValue);
+          }
+          activeRenameHandoff = {
+            cid: cid || (nativeRow.getAttribute ? nativeRow.getAttribute('data-cascade-id') : ''),
+            nativeRow,
+            getValue: () => proxyInput.value,
+            getSelection: () => {
+              if (!focusApplied && initialValue !== null && initialSelectionStart !== null) {
+                return {
+                  start: initialSelectionStart,
+                  end: initialSelectionEnd !== null ? initialSelectionEnd : initialSelectionStart
+                };
+              }
+              const len = String(proxyInput.value || '').length;
+              const start = typeof proxyInput.selectionStart === 'number' ? proxyInput.selectionStart : len;
+              const end = typeof proxyInput.selectionEnd === 'number' ? proxyInput.selectionEnd : start;
+              return { start, end };
+            },
+            restoreActivityAfterRename: false
+          };
           return true;
         };
 
@@ -1501,7 +2054,26 @@
             }
 
             // Fallback when Activity View card is not mounted: temporarily reveal native sidebar and watch robustly for completion
-            restoreActivityAfterRename = isOpen;
+            restoreActivityAfterRename = inheritedRestoreActivity || isOpen;
+            let nativeFocusApplied = false;
+            activeRenameHandoff = {
+              cid: targetCid,
+              nativeRow,
+              getValue: () => (inp && typeof inp.value === 'string' ? inp.value : ''),
+              getSelection: () => {
+                if (!nativeFocusApplied && initialValue !== null && initialSelectionStart !== null) {
+                  return {
+                    start: initialSelectionStart,
+                    end: initialSelectionEnd !== null ? initialSelectionEnd : initialSelectionStart
+                  };
+                }
+                const val = inp && typeof inp.value === 'string' ? inp.value : '';
+                const start = typeof inp.selectionStart === 'number' ? inp.selectionStart : val.length;
+                const end = typeof inp.selectionEnd === 'number' ? inp.selectionEnd : start;
+                return { start, end };
+              },
+              restoreActivityAfterRename
+            };
             if (isOpen) {
               setActivityOpen(false, { preserveSessionState: true });
             }
@@ -1536,12 +2108,25 @@
             }
             const focusRename = () => {
               if (disposed) return;
+              nativeFocusApplied = true;
               try {
                 if (typeof nativeRow.scrollIntoView === 'function') {
                   nativeRow.scrollIntoView({ block: 'nearest' });
                 }
                 if (typeof inp.focus === 'function') inp.focus();
-                if (typeof inp.select === 'function') inp.select();
+                if (initialValue !== null) {
+                  const val = typeof inp.value === 'string' ? inp.value : '';
+                  const start = initialSelectionStart !== null ? initialSelectionStart : val.length;
+                  const end = initialSelectionEnd !== null ? initialSelectionEnd : start;
+                  if (typeof inp.setSelectionRange === 'function') {
+                    inp.setSelectionRange(start, end);
+                  } else {
+                    inp.selectionStart = start;
+                    inp.selectionEnd = end;
+                  }
+                } else if (typeof inp.select === 'function') {
+                  inp.select();
+                }
               } catch {}
             };
             if (typeof requestAnimationFrame === 'function') {
@@ -1571,6 +2156,9 @@
         };
         idleExpireTimer = setTimeout(expireIdleWatch, 20000);
         renameWatchCleanup = stop;
+        if (opts && opts.immediate) {
+          checkRenameInput();
+        }
       }
 
       function findNativeConversationRow(cid) {
@@ -1609,27 +2197,132 @@
         return null;
       }
 
+      function hasDirectFiberChild(parent, target) {
+        if (!parent || !target || !parent.child) return false;
+        for (let ch = parent.child, guard = 0; ch && guard < 5000; ch = ch.sibling, guard++) {
+          if (ch === target) return true;
+        }
+        return false;
+      }
+
+      function resolveCurrentFiber(fiber) {
+        if (!fiber || !fiber.alternate) return fiber;
+        // Walk paired ancestor chains (inspired by React's findCurrentFiberUsingSlowPath)
+        // so bailed-out/shared-child subtrees and crossed `.return` pointers always resolve
+        // to the live committed fiber rather than a stale alternate.
+        let a = fiber;
+        let b = fiber.alternate;
+        for (let steps = 0; a && b && steps < 300; steps++) {
+          if (a === b) break;
+          const parentA = a.return;
+          const parentB = b.return;
+          if (!parentA && !parentB) {
+            const aRoot = Boolean(a.stateNode && 'current' in a.stateNode && a.stateNode.current === a);
+            const bRoot = Boolean(b.stateNode && 'current' in b.stateNode && b.stateNode.current === b);
+            if (aRoot && !bRoot) return fiber;
+            if (bRoot && !aRoot) return fiber.alternate;
+            break;
+          }
+          if (parentA && parentA === parentB) {
+            const altParent = parentA.alternate;
+            if (altParent && parentA.child && parentA.child === altParent.child) {
+              if (hasDirectFiberChild(parentA, a)) return fiber;
+              if (hasDirectFiberChild(parentA, b)) return fiber.alternate;
+              break;
+            }
+            const aInP = hasDirectFiberChild(parentA, a);
+            const bInP = hasDirectFiberChild(parentA, b);
+            if (aInP && !bInP) {
+              if (!altParent) return fiber;
+              a = parentA;
+              b = altParent;
+              continue;
+            }
+            if (bInP && !aInP) {
+              if (!altParent) return fiber.alternate;
+              a = altParent;
+              b = parentA;
+              continue;
+            }
+            if (altParent) {
+              const aInAlt = hasDirectFiberChild(altParent, a);
+              const bInAlt = hasDirectFiberChild(altParent, b);
+              if (aInAlt && !bInAlt) {
+                a = altParent;
+                b = parentA;
+                continue;
+              }
+              if (bInAlt && !aInAlt) {
+                a = parentA;
+                b = altParent;
+                continue;
+              }
+            }
+            break;
+          }
+          if (parentA && parentB && (parentA.alternate === parentB || parentB.alternate === parentA)) {
+            if (parentA.child && parentA.child === parentB.child) {
+              // Shared bailout child list (P.child === oldP.child === W): the node present in the list is live.
+              if (hasDirectFiberChild(parentA, a)) return fiber;
+              if (hasDirectFiberChild(parentA, b)) return fiber.alternate;
+              break;
+            }
+            const aInA = hasDirectFiberChild(parentA, a);
+            const bInB = hasDirectFiberChild(parentB, b);
+            const aInB = !aInA && hasDirectFiberChild(parentB, a);
+            const bInA = !bInB && hasDirectFiberChild(parentA, b);
+            if (aInB && bInA) {
+              a = parentB;
+              b = parentA;
+              continue;
+            }
+            if (aInA && !bInA && bInB && !aInB) {
+              a = parentA;
+              b = parentB;
+              continue;
+            }
+            if ((aInA || aInB) && !bInA && !bInB) return fiber;
+            if ((bInA || bInB) && !aInA && !aInB) return fiber.alternate;
+            a = parentA;
+            b = parentB;
+            continue;
+          }
+          if (parentA && parentA.alternate && !parentB) {
+            a = parentA;
+            b = parentA.alternate;
+            continue;
+          }
+          if (parentB && parentB.alternate && !parentA) {
+            a = parentB.alternate;
+            b = parentB;
+            continue;
+          }
+          if (parentA && !parentA.alternate && parentB && !parentB.alternate) {
+            a = parentA;
+            b = parentB;
+            continue;
+          }
+          break;
+        }
+        return fiber;
+      }
+
       function findNativeSidebarListFiber() {
         const listEl = document.querySelector('[data-testid="conversation-list-sidebar"]');
         if (!listEl) return null;
         const key = Object.keys(listEl).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
-        let fiber = listEl[key];
-        for (let i = 0; fiber && i <= 35; i++, fiber = fiber.return) {
-          if (!Array.isArray(fiber.memoizedProps?.items)) continue;
-          // React can leave the host node pointing at the previous commit.
-          let current = fiber;
-          if (fiber.alternate) {
-            let root = fiber;
-            while (root.return) root = root.return;
-            if (root.alternate && root.stateNode?.current === root.alternate) current = fiber.alternate;
+        let fiber = key ? resolveCurrentFiber(listEl[key]) : null;
+        for (let i = 0; fiber && i <= 35; i++) {
+          const current = resolveCurrentFiber(fiber);
+          const props = current && current.memoizedProps;
+          if (Array.isArray(props?.items)) {
+            const virtualizer = findSidebarVirtualizer(current);
+            if (virtualizer || typeof props.onToggleCollapseSection === 'function' ||
+                typeof props.onToggleSectionHeader === 'function' || typeof props.onTogglePagination === 'function') {
+              return { listEl, fiber: current, props, virtualizer };
+            }
           }
-          const props = current.memoizedProps;
-          if (!Array.isArray(props?.items)) continue;
-          const virtualizer = findSidebarVirtualizer(current);
-          if (virtualizer || typeof props.onToggleCollapseSection === 'function' ||
-              typeof props.onToggleSectionHeader === 'function' || typeof props.onTogglePagination === 'function') {
-            return { listEl, fiber: current, props, virtualizer };
-          }
+          fiber = current ? current.return : fiber.return;
         }
         return null;
       }
@@ -1639,6 +2332,33 @@
         let normalized = uri.trim();
         try { normalized = decodeURIComponent(normalized); } catch {}
         return normalized.replace(/\/+$/, '');
+      }
+
+      function collectSummaryWorkspaceUris(summary) {
+        const uris = new Set();
+        const addUri = (raw) => {
+          const norm = normalizeSidebarUri(raw);
+          if (norm) uris.add(norm);
+        };
+        const addList = (arr) => {
+          if (!Array.isArray(arr)) return;
+          for (let i = 0; i < arr.length; i++) {
+            const ws = arr[i];
+            if (!ws) continue;
+            if (typeof ws === 'string') {
+              addUri(ws);
+            } else if (typeof ws === 'object') {
+              addUri(ws.workspaceFolderAbsoluteUri);
+              addUri(ws.gitRootAbsoluteUri);
+              addUri(ws.uri);
+              addUri(ws.path);
+            }
+          }
+        };
+        addList(summary?.workspaces);
+        addList(summary?.trajectoryMetadata?.workspaces);
+        addList(summary?.trajectoryMetadata?.workspaceUris);
+        return uris;
       }
 
       function resolveConversationProjectHints(cid, card) {
@@ -1659,11 +2379,12 @@
             }
           }
         } catch {}
-        if (!projectId && Array.isArray(summary?.workspaces)) {
-          const uris = new Set(summary.workspaces.flatMap(ws => [ws?.workspaceFolderAbsoluteUri, ws?.gitRootAbsoluteUri])
-            .map(normalizeSidebarUri).filter(Boolean));
-          projectId = projects.find(p => p?.id && p.id !== 'outside-of-project' && Array.isArray(p.folderUris) &&
-            p.folderUris.some(uri => uris.has(normalizeSidebarUri(uri))))?.id;
+        if (!projectId) {
+          const uris = collectSummaryWorkspaceUris(summary);
+          if (uris.size > 0) {
+            projectId = projects.find(p => p?.id && p.id !== 'outside-of-project' && Array.isArray(p.folderUris) &&
+              p.folderUris.some(uri => uris.has(normalizeSidebarUri(uri))))?.id;
+          }
         }
         const projectName = projects.find(p => p?.id && p.id === projectId && p.name)?.name || '';
         const label = card.querySelector?.('.ag-av-workspace')?.textContent?.trim();
@@ -1674,6 +2395,7 @@
       function ensureRevealRestoreState(listEl) {
         if (!revealRestoreState) {
           revealRestoreState = {
+            startedAt: Date.now(),
             savedScrollTop: Number(listEl?.scrollTop) || 0,
             expandedSections: new Set(),
             expandedHeaders: new Set(),
@@ -1681,6 +2403,35 @@
           };
         }
         return revealRestoreState;
+      }
+
+      function centerRowIfNearVirtualizerEdge(cid, edgeMargin = 2) {
+        if (!cid) return false;
+        const info = findNativeSidebarListFiber();
+        if (!info || !info.virtualizer || !Array.isArray(info.props?.items)) return false;
+        const { listEl, props, virtualizer } = info;
+        let vItems = null;
+        try {
+          vItems = virtualizer.getVirtualItems();
+        } catch {}
+        if (!Array.isArray(vItems) || vItems.length === 0) return false;
+        const items = props.items;
+        if (items.length <= vItems.length) return false;
+        const rowIdx = items.findIndex(it => it?.type === 'row' && it.cascadeId === cid);
+        if (rowIdx < 0) return false;
+        const firstIdx = Number(vItems[0]?.index);
+        const lastIdx = Number(vItems[vItems.length - 1]?.index);
+        if (!Number.isFinite(firstIdx) || !Number.isFinite(lastIdx)) return false;
+        const nearTop = firstIdx > 0 && rowIdx <= firstIdx + edgeMargin;
+        const nearBottom = lastIdx < items.length - 1 && rowIdx >= lastIdx - edgeMargin;
+        if (!nearTop && !nearBottom) return false;
+        ensureRevealRestoreState(listEl);
+        try {
+          virtualizer.scrollToIndex(rowIdx, { align: 'center' });
+          return true;
+        } catch {
+          return false;
+        }
       }
 
       function clearRevealRestoreTimer() {
@@ -1721,57 +2472,216 @@
         if (listEl) listEl.scrollTop = st.savedScrollTop;
       }
 
+      function safeRestoreRevealedNativeSidebar() {
+        if (!revealRestoreState) return;
+        if (isHardNativeInteractionActive()) {
+          armRevealRestore();
+          return;
+        }
+        restoreRevealedNativeSidebar();
+      }
+
+      function hasElectronMenuSessionChild(fiber, depth = 0) {
+        if (!fiber || depth > 4) return false;
+        for (let ch = fiber.child, guard = 0; ch && guard < 64; ch = ch.sibling, guard++) {
+          const props = ch.memoizedProps;
+          if (props && (typeof props.endMenuSession === 'function' ||
+              typeof props.resolveOpenItems === 'function')) {
+            return true;
+          }
+          if (ch.tag === 7 && hasElectronMenuSessionChild(ch, depth + 1)) {
+            return true;
+          }
+        }
+        return false;
+      }
+
       function isElectronNativeMenuOpenForRow(cid) {
         if (!cid) return false;
         const row = findNativeConversationRow(cid);
         if (!row) return false;
         try {
           const fk = Object.keys(row).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
-          let cur = fk ? row[fk] : null;
-          for (let i = 0; cur && i < 10; i++, cur = cur.return) {
-            let current = cur;
-            if (cur.alternate) {
-              let root = cur;
-              while (root.return) root = root.return;
-              if (root.alternate && root.stateNode?.current === root.alternate) current = cur.alternate;
+          let cur = fk ? resolveCurrentFiber(row[fk]) : null;
+          for (let i = 0; cur && i < 24; i++) {
+            const current = resolveCurrentFiber(cur);
+            if (current && current.memoizedProps && 'items' in current.memoizedProps) {
+              if (hasElectronMenuSessionChild(current)) return true;
             }
-            if (current.memoizedProps && 'items' in current.memoizedProps) {
-              let ch = current.child;
-              while (ch) {
-                if (ch.memoizedProps && (typeof ch.memoizedProps.endMenuSession === 'function' ||
-                    typeof ch.memoizedProps.resolveOpenItems === 'function')) {
-                  return true;
-                }
-                ch = ch.sibling;
-              }
-              break;
+            cur = current ? current.return : cur.return;
+          }
+        } catch {}
+        return false;
+      }
+
+      function hasActiveNativeDeletion(cid = '') {
+        try {
+          const counts = cachedStore?.getState?.()?.conversation?.deletingCascadeCounts;
+          if (counts && typeof counts === 'object') {
+            if (cid) {
+              return Number(counts[cid]) > 0;
+            }
+            for (const k in counts) {
+              if (Number(counts[k]) > 0) return true;
             }
           }
         } catch {}
         return false;
       }
 
-      function isNativeContextInteractionBusy() {
-        return Boolean(activeInlineRename || isNativeRenameInProgress ||
+      const HARD_NATIVE_OVERLAY_SELECTOR =
+        '[role="dialog"], [role="alertdialog"], [data-modal-shell]:not([data-closed]), [data-testid="confirm-delete-conversation"], [data-testid="confirm-archive-conversation"]';
+      const SOFT_NATIVE_OVERLAY_SELECTOR = '[role="menu"], [data-child-overlay-open]';
+      const PLUGIN_SETTINGS_MENU_SELECTOR =
+        '#ag-settings-model-menu, #ag-settings-effort-menu, #ag-settings-font-menu';
+
+      function isOverlayElementVisible(el) {
+        if (!el || typeof el !== 'object') return false;
+        if (el.hidden === true) return false;
+        if (typeof el.getAttribute === 'function') {
+          if (
+            el.getAttribute('hidden') !== null ||
+            el.getAttribute('aria-hidden') === 'true' ||
+            el.getAttribute('data-closed') !== null
+          ) {
+            return false;
+          }
+        }
+        if (typeof el.closest === 'function') {
+          try {
+            if (el.closest(PLUGIN_SETTINGS_MENU_SELECTOR)) {
+              return false;
+            }
+            if (el.closest('[hidden], [aria-hidden="true"], [data-closed]')) {
+              return false;
+            }
+            let pop = el.closest('[popover]');
+            while (pop) {
+              let isPopoverOpen = null;
+              if (typeof pop.matches === 'function') {
+                try {
+                  isPopoverOpen = Boolean(pop.matches(':popover-open'));
+                } catch {}
+              }
+              if (isPopoverOpen === false) return false;
+              if (isPopoverOpen === null) {
+                if (pop.hidden === true) return false;
+                try {
+                  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function' && pop.nodeType === 1) {
+                    const pcs = window.getComputedStyle(pop);
+                    if (pcs && (pcs.display === 'none' || pcs.visibility === 'hidden')) return false;
+                  }
+                } catch {}
+              }
+              pop =
+                pop.parentElement && typeof pop.parentElement.closest === 'function'
+                  ? pop.parentElement.closest('[popover]')
+                  : null;
+            }
+          } catch {}
+        }
+        if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) return false;
+        try {
+          if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function' && el.nodeType === 1) {
+            const cs = window.getComputedStyle(el);
+            if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+          }
+        } catch {}
+        return true;
+      }
+
+      function hasVisibleOverlay(selector) {
+        if (typeof document === 'undefined' || !selector) return false;
+        let all = null;
+        if (typeof document.querySelectorAll === 'function') {
+          try {
+            all = document.querySelectorAll(selector);
+          } catch {}
+        }
+        if (all && all.length > 0) {
+          for (let i = 0; i < all.length; i++) {
+            if (isOverlayElementVisible(all[i])) return true;
+          }
+          return false;
+        }
+        if (typeof document.querySelector === 'function') {
+          try {
+            return isOverlayElementVisible(document.querySelector(selector));
+          } catch {}
+        }
+        return false;
+      }
+
+      function isHardNativeInteractionActive() {
+        return Boolean(
+          activeInlineRename ||
+          isNativeRenameInProgress ||
+          hasActiveNativeDeletion(revealedContextCid) ||
           isElectronNativeMenuOpenForRow(revealedContextCid) ||
-          document.querySelector('[role="menu"], [data-child-overlay-open], [role="dialog"], [role="alertdialog"]'));
+          hasVisibleOverlay(HARD_NATIVE_OVERLAY_SELECTOR)
+        );
+      }
+
+      function isNativeContextInteractionBusy() {
+        return Boolean(
+          isHardNativeInteractionActive() ||
+          hasVisibleOverlay(SOFT_NATIVE_OVERLAY_SELECTOR)
+        );
       }
 
       function armRevealRestore() {
         if (!revealRestoreState) return;
         clearRevealRestoreTimer();
         const now = Date.now();
+        const startedAt = Number(revealRestoreState.startedAt) > 0 ? Number(revealRestoreState.startedAt) : now;
         const minRestoreAt = now + 500;
-        const deadlineAt = now + 120000;
+        const initialSoftDeadlineAt = startedAt + 120000;
+        let softDeadlineAt = Math.max(now + 120000, initialSoftDeadlineAt);
+        let lastHardWasElectronMenu = false;
+        let menuClosedSince = 0;
         let idleSince = 0;
         revealRestoreTimer = setInterval(() => {
           const time = Date.now();
-          if (disposed) clearRevealRestoreTimer();
-          else if (time >= deadlineAt) restoreRevealedNativeSidebar();
-          else if (isNativeContextInteractionBusy()) idleSince = 0;
-          else if (time >= minRestoreAt) {
+          if (disposed) {
+            clearRevealRestoreTimer();
+            return;
+          }
+          const electronMenuOpen = isElectronNativeMenuOpenForRow(revealedContextCid);
+          const hardActive = Boolean(
+            electronMenuOpen ||
+            activeInlineRename ||
+            isNativeRenameInProgress ||
+            hasActiveNativeDeletion(revealedContextCid) ||
+            hasVisibleOverlay(HARD_NATIVE_OVERLAY_SELECTOR)
+          );
+          if (hardActive) {
+            idleSince = 0;
+            menuClosedSince = 0;
+            lastHardWasElectronMenu = electronMenuOpen;
+            // Never tear down an active Delete confirmation modal, OS context menu, or Rename at 120s.
+            // Extend softDeadlineAt past the post-hard handoff window so closing after 120s never snaps early.
+            if (time + 3000 > softDeadlineAt) softDeadlineAt = time + 3000;
+            centerRowIfNearVirtualizerEdge(revealedContextCid, 2);
+            return;
+          }
+          if (time >= softDeadlineAt) {
+            restoreRevealedNativeSidebar();
+            return;
+          }
+          if (hasVisibleOverlay(SOFT_NATIVE_OVERLAY_SELECTOR)) {
+            idleSince = 0;
+            return;
+          }
+          if (time >= minRestoreAt) {
             if (!idleSince) idleSince = time;
-            else if (time - idleSince >= 450) restoreRevealedNativeSidebar();
+            if (lastHardWasElectronMenu) {
+              if (!menuClosedSince) menuClosedSince = time;
+              // Hold from the first observed closed poll: 700ms normally (restoring at 1000ms per existing contract),
+              // and 1500ms after long-lived (>=120s) OS menus so non-aligned closes & delayed Delete modals survive.
+              const handoffGraceMs = time >= initialSoftDeadlineAt ? 1500 : 700;
+              if (time - menuClosedSince < handoffGraceMs) return;
+            }
+            if (time - idleSince >= 450) restoreRevealedNativeSidebar();
           }
         }, 250);
       }
@@ -1782,6 +2692,7 @@
         const modSec = Number(card.getAttribute('data-mod-sec') || 0);
         const isUnr = card.getAttribute('data-unread') === 'true';
         const isActiveCard = card.getAttribute('data-attention') === 'active';
+        const isPriorityCard = card.getAttribute('data-section-key') === 'priority';
         const titleEl = card.querySelector ? card.querySelector('.ag-av-title') : null;
         const titleText = String((titleEl && titleEl.textContent) || '').trim();
         const s = getStrings();
@@ -1800,6 +2711,13 @@
           '"><span>' +
           escHtml(isZhUi() ? '打开对话' : 'Open') +
           '</span></button>' +
+          (isPriorityCard
+            ? '<button type="button" class="ag-av-menu-item" role="menuitem" data-av-act="ctx-dismiss-priority" data-av-cid="' +
+              escHtml(cid) +
+              '"><span>' +
+              escHtml(s.removeFromPriority) +
+              '</span></button>'
+            : '') +
           (!isActiveCard
             ? '<button type="button" class="ag-av-menu-item" role="menuitem" data-av-act="ctx-toggle-unread" data-av-cid="' +
               escHtml(cid) +
@@ -1884,12 +2802,14 @@
 
         const fallback = () => {
           openFallbackCardContextMenu(card, evMeta);
-          restoreRevealedNativeSidebar();
+          safeRestoreRevealedNativeSidebar();
         };
         const forwardIfMounted = () => {
           const row = findNativeConversationRow(cid);
           if (!row) return false;
-          if (!dispatchCardContextMenu(row, cid, evMeta)) fallback();
+          centerRowIfNearVirtualizerEdge(cid, 2);
+          const activeRow = findNativeConversationRow(cid) || row;
+          if (!dispatchCardContextMenu(activeRow, cid, evMeta)) fallback();
           return true;
         };
         const waitForMount = (remaining) => afterFrames(1, token, () => {
@@ -1944,9 +2864,12 @@
           }
 
           const more = items.filter(it => it?.type === 'show-more' && it.groupId && !triedPaginations.has(it.groupId));
-          const page = more.find(it => it.groupId === hints.projectId) ||
+          const page =
+            (hints.isPinned && more.find(it => it.groupId === 'pinned')) ||
+            more.find(it => it.groupId === hints.projectId) ||
             (hints.isStandalone && more.find(it => ['standalone', 'outside-of-project'].includes(it.groupId))) ||
-            more.find(it => revealRestoreState?.expandedHeaders.has(it.groupId)) || more[0];
+            more.find(it => revealRestoreState?.expandedHeaders.has(it.groupId)) ||
+            more[0];
           if (page && typeof props.onTogglePagination === 'function') {
             return expand(page.groupId, triedPaginations, 'expandedPaginations', props.onTogglePagination);
           }
@@ -1971,14 +2894,16 @@
         hideTooltip();
         const row = findNativeConversationRow(cid);
         if (row) {
-          if (dispatchCardContextMenu(row, cid, evMeta)) return true;
+          centerRowIfNearVirtualizerEdge(cid, 2);
+          const activeRow = findNativeConversationRow(cid) || row;
+          if (dispatchCardContextMenu(activeRow, cid, evMeta)) return true;
         } else if (findNativeSidebarListFiber()) {
           clearRevealRestoreTimer();
           revealAndForwardCardContextMenu(card, cid, evMeta, token);
           return true;
         }
         openFallbackCardContextMenu(card, evMeta);
-        restoreRevealedNativeSidebar();
+        safeRestoreRevealedNativeSidebar();
         return false;
       }
 
@@ -2019,6 +2944,9 @@
 
       const SVG_MARK_READ =
         '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="3.4" stroke="currentColor" stroke-width="1.5"/></svg>';
+
+      const SVG_DISMISS_PRIORITY =
+        '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/></svg>';
 
       // Neutral gray rotating arc spinner for active/working sessions (distinct from the blue unread dot)
       const SVG_WORKING_SPINNER =
@@ -2080,6 +3008,7 @@
       function closeOptionsMenu() {
         optionsOpen = false;
         menuMode = '';
+        lastOptionsMenuSig = '';
         const menu = document.getElementById('ag-activity-options-menu');
         if (menu) {
           menu.hidden = true;
@@ -2112,10 +3041,16 @@
             } else if (act === 'restore-defaults') {
               savePrefs(AG_ACTIVITY_DEFAULT_PREFS);
               saveSectionOrderMap({});
+              saveDismissedPriorityMap({}, { clearAll: true });
+              sessionDismissedHeldIds.clear();
               clearReadChatsInPriority();
             } else if (act === 'reset-order') {
               saveSectionOrderMap({});
               closeOptionsMenu();
+            } else if (act === 'restore-dismissed-priority') {
+              restoreDismissedPriority();
+              closeOptionsMenu();
+              return;
             } else if (act === 'mark-all-read') {
               markAllPriorityRead();
               closeOptionsMenu();
@@ -2124,6 +3059,11 @@
               const modSec = Number(target.getAttribute('data-av-mod-sec') || 0);
               closeOptionsMenu();
               navigateToConversation(cid, modSec);
+              return;
+            } else if (act === 'ctx-dismiss-priority') {
+              const cid = target.getAttribute('data-av-cid');
+              closeOptionsMenu();
+              dismissFromPriority(cid, ev);
               return;
             } else if (act === 'ctx-toggle-unread') {
               const cid = target.getAttribute('data-av-cid');
@@ -2158,7 +3098,8 @@
         if (!menu) return;
         const s = getStrings();
         const hasOrder = hasCustomSectionOrder();
-        const showReset = !isDefaultActivityPrefs(prefs) || hasOrder;
+        const hasDismissed = hasDismissedPriority();
+        const showReset = !isDefaultActivityPrefs(prefs) || hasOrder || hasDismissed;
         const unreadCnt = lastGroupedState ? lastGroupedState.eligibleUnreadCount : 0;
 
         const mkCheckRow = (act, label, checked) =>
@@ -2206,6 +3147,13 @@
             ? '<button type="button" class="ag-av-menu-item" role="menuitem" data-av-act="reset-order">' +
               '<span>' +
               escHtml(s.resetOrder) +
+              '</span>' +
+              '</button>'
+            : '') +
+          (hasDismissed
+            ? '<button type="button" class="ag-av-menu-item" role="menuitem" data-av-act="restore-dismissed-priority">' +
+              '<span>' +
+              escHtml(s.restoreDismissedPriority) +
               '</span>' +
               '</button>'
             : '');
@@ -2257,20 +3205,22 @@
           }
         }
         heldPriorityIds = nextHeld;
+        sessionDismissedHeldIds.clear();
         lastRenderSig = '';
         renderNow();
       }
 
       function markAllPriorityRead() {
         if (disposed) return;
-        const { items } = collectConversations();
+        const { items, knownIds, fromStore, storeReady, storeLoading } = collectConversations();
+        const activeDismissedIds = reconcileDismissedPriority(items, knownIds, { fromStore, storeReady, storeLoading });
         for (let i = 0; i < items.length; i++) {
           const it = items[i];
           if (!it || !it.id || it.isArchived) continue;
           if (it.isScheduled && !prefs.showScheduled) continue;
           if (it.isUnread && !it.isActive) {
             markConversationRead(it.id, it.modSec);
-            if (prefs.showPriority && !(prefs.showPinned && it.isPinned)) {
+            if (prefs.showPriority && !(prefs.showPinned && it.isPinned) && !activeDismissedIds.has(it.id)) {
               heldPriorityIds.add(it.id);
               clearedReadIds.delete(it.id);
             }
@@ -2331,9 +3281,12 @@
             visibleLimit = PAGE_STEP;
             clearedReadIds = new Set();
             heldPriorityIds = new Set();
+            sessionDismissedHeldIds = new Set();
           }
-          const { items } = collectConversations();
+          const { items, knownIds, fromStore, storeReady, storeLoading } = collectConversations();
+          const activeDismissedIds = reconcileDismissedPriority(items, knownIds, { fromStore, storeReady, storeLoading });
           for (let i = 0; i < items.length; i++) {
+            if (activeDismissedIds.has(items[i].id)) continue;
             const st = classifyConversationAttention(items[i]);
             if (st !== 'idle') heldPriorityIds.add(items[i].id);
           }
@@ -2365,7 +3318,9 @@
             pendingRenderAfterRename = false;
             heldPriorityIds = new Set();
             clearedReadIds = new Set();
+            sessionDismissedHeldIds = new Set();
           }
+          lastCollectedSnapshot = null;
         }
 
         if (document.documentElement) {
@@ -2403,7 +3358,8 @@
         prefs: Object.assign({}, prefs),
         visibleLimit,
         previewCount: previewCache.size,
-        sectionOrder: Object.assign({}, sectionOrderMap)
+        sectionOrder: Object.assign({}, sectionOrderMap),
+        dismissedPriority: Object.assign({}, dismissedPriorityMap)
       });
       const ownedGlobals = {
         __ag_toggle_activity_view: toggleActivityView,
@@ -2501,6 +3457,16 @@
               visibleLimit += PAGE_STEP;
               lastRenderSig = '';
               renderNow();
+              return;
+            }
+            const dismissPriorityBtn =
+              ev.target && ev.target.closest ? ev.target.closest('[data-av-dismiss-priority]') : null;
+            if (dismissPriorityBtn) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              hideTooltip();
+              const cid = dismissPriorityBtn.getAttribute('data-av-dismiss-priority');
+              dismissFromPriority(cid, ev);
               return;
             }
             const toggleUnreadBtn =
@@ -2719,44 +3685,17 @@
             const localViews = (st.conversation && st.conversation.localLastViewedTimes) || {};
             const selectedCid = getCurrentSelectedCascadeId(st);
 
+            const storeLoading = ts.hasLoadedInitialSummaries === false;
             let foundAttention = false;
             let readTimesDirty = false;
             let manualUnreadDirty = false;
+            const dismissedRemovedIds = [];
+            const dismissedUpdatedRecs = {};
+            let dismissedDirty = false;
             for (let i = 0; i < topLevelKeys.length; i++) {
               const id = topLevelKeys[i];
               const s = summaries[id];
               if (!s || typeof s !== 'object') continue;
-              const curSrvUnread = Boolean(serverUnreadMap[id]);
-              if (prevServerUnread.has(id)) {
-                const wasSrvUnread = prevServerUnread.get(id);
-                if (!wasSrvUnread && curSrvUnread && Object.prototype.hasOwnProperty.call(localReadTimes, id)) {
-                  delete localReadTimes[id];
-                  readTimesDirty = true;
-                } else if (wasSrvUnread && !curSrvUnread && Object.prototype.hasOwnProperty.call(manualUnreadMap, id)) {
-                  delete manualUnreadMap[id];
-                  manualUnreadDirty = true;
-                }
-              }
-              prevServerUnread.set(id, curSrvUnread);
-              if (foundAttention) continue;
-              if (archivedMap[id]) continue;
-              const isScheduled = Boolean(
-                Number(s.source) === 2 ||
-                  (s.annotations && Array.isArray(s.annotations.tags) && s.annotations.tags.includes('scheduled'))
-              );
-              if (isScheduled && !prefs.showScheduled) continue;
-
-              const waitingCount = Array.isArray(s.waitingSteps) ? s.waitingSteps.length : 0;
-              const openCardCount = Number(s.openCardCount || 0);
-              if (waitingMap[id] || waitingCount > 0 || openCardCount > 0) {
-                foundAttention = true;
-                continue;
-              }
-              const previewRec = previewCache.get(id) || null;
-              if (s.interrupted || (previewRec && previewRec.hasError)) {
-                foundAttention = true;
-                continue;
-              }
               const isActive = Boolean(
                 Number(s.status) === 2 ||
                   s.hasActiveChildren ||
@@ -2766,33 +3705,112 @@
                   Number(s.backgroundTaskCount || 0) > 0 ||
                   activeMap[id]
               );
-              if (isActive) continue;
-              if (manualUnreadMap[id]) {
-                foundAttention = true;
-                continue;
+              const curSrvUnread = Boolean(serverUnreadMap[id]);
+              if (!storeLoading && prevServerUnread.has(id)) {
+                const wasSrvUnread = prevServerUnread.get(id);
+                if (!wasSrvUnread && curSrvUnread) {
+                  if (Object.prototype.hasOwnProperty.call(localReadTimes, id)) {
+                    delete localReadTimes[id];
+                    readTimesDirty = true;
+                  }
+                  if (!isActive) {
+                    if (Object.prototype.hasOwnProperty.call(dismissedPriorityMap, id)) {
+                      dismissedRemovedIds.push(id);
+                      dismissedDirty = true;
+                    }
+                    sessionDismissedHeldIds.delete(id);
+                  }
+                } else if (wasSrvUnread && !curSrvUnread && Object.prototype.hasOwnProperty.call(manualUnreadMap, id)) {
+                  delete manualUnreadMap[id];
+                  manualUnreadDirty = true;
+                }
               }
-              if (id === selectedCid) continue;
+              if (!storeLoading) prevServerUnread.set(id, curSrvUnread);
+              const isDismissed =
+                Object.prototype.hasOwnProperty.call(dismissedPriorityMap, id) &&
+                !dismissedRemovedIds.includes(id);
+              // Freeze dismissed baselines while the store is still hydrating initial summaries.
+              if (isDismissed && storeLoading) continue;
+              // Keep reconciling dismissed conversations even after foundAttention is true so
+              // state drops (e.g. active->idle->active or waiting 1->0->1) update baselines while closed.
+              if (foundAttention && !isDismissed) continue;
+              if (archivedMap[id]) continue;
+              const isScheduled = Boolean(
+                Number(s.source) === 2 ||
+                  (s.annotations && Array.isArray(s.annotations.tags) && s.annotations.tags.includes('scheduled'))
+              );
+              if (isScheduled && !prefs.showScheduled) continue;
+
+              const waitingCount = Array.isArray(s.waitingSteps) ? s.waitingSteps.length : 0;
+              const openCardCount = Number(s.openCardCount || 0);
+              const hasWaiting = Boolean(waitingMap[id] || waitingCount > 0 || openCardCount > 0);
+              const previewLoaded = previewsUnavailable || previewCache.has(id);
+              const previewRec = previewCache.has(id) ? previewCache.get(id) : null;
+              const hasError = Boolean(s.interrupted || (previewRec && previewRec.hasError));
+              const manualUnreadAt = Number(manualUnreadMap[id] || 0);
               const modMs = parseActivityTimestampMs(s.lastModifiedTime) || parseActivityTimestampMs(s.createdTime);
               const modSec = modMs / 1000;
               const pluginReadSec = Number(localReadTimes[id] || 0);
               const locallyMarkedRead = pluginReadSec > 0 && (modSec <= 0 || pluginReadSec >= modSec + 0.5);
-              if (curSrvUnread && !locallyMarkedRead) {
-                foundAttention = true;
-                continue;
-              }
               const serverViewSec = parseActivityTimestampMs(s.annotations && s.annotations.lastUserViewTime) / 1000;
               const appLocalViewSec = parseActivityTimestampMs(localViews[id]) / 1000;
               const effectiveViewSec = Math.max(serverViewSec, appLocalViewSec, pluginReadSec);
-              if (modSec > 0 && effectiveViewSec > 0 && modSec > effectiveViewSec + 1) {
+              const computedUnread =
+                manualUnreadAt > 0 ||
+                (id !== selectedCid &&
+                  ((curSrvUnread && !locallyMarkedRead) ||
+                    (modSec > 0 && effectiveViewSec > 0 && modSec > effectiveViewSec + 1)));
+
+              if (isDismissed) {
+                const fastItem = {
+                  id,
+                  hasWaiting,
+                  waitingCount,
+                  openCardCount,
+                  hasError,
+                  interrupted: Boolean(s.interrupted),
+                  previewLoaded,
+                  isActive,
+                  isUnread: computedUnread,
+                  manualUnreadAt,
+                  modSec
+                };
+                const result = evaluatePriorityDismissal(fastItem, dismissedPriorityMap[id]);
+                if (result.status === 'dismissed') continue;
+                if (result.status === 'update' && result.record) {
+                  dismissedUpdatedRecs[id] = result.record;
+                  dismissedDirty = true;
+                  continue;
+                }
+                dismissedRemovedIds.push(id);
+                sessionDismissedHeldIds.delete(id);
+                dismissedDirty = true;
+                if (result.status === 'clear') continue;
+              }
+
+              if (foundAttention) continue;
+              if (hasWaiting || hasError) {
+                foundAttention = true;
+                continue;
+              }
+              if (isActive) continue;
+              if (computedUnread) {
                 foundAttention = true;
               }
             }
             if (readTimesDirty) writeJsonStorage(READ_TIMES_STORAGE_KEY, localReadTimes);
             if (manualUnreadDirty) writeJsonStorage(MANUAL_UNREAD_STORAGE_KEY, manualUnreadMap);
+            if (dismissedDirty) {
+              saveDismissedPriorityMap(null, { remove: dismissedRemovedIds, set: dismissedUpdatedRecs });
+            }
             return foundAttention;
           } catch {}
         }
-        return Object.keys(manualUnreadMap || {}).length > 0;
+        return Object.keys(manualUnreadMap || {}).some((id) => {
+          if (!Object.prototype.hasOwnProperty.call(dismissedPriorityMap, id)) return true;
+          const rec = dismissedPriorityMap[id];
+          return Number(manualUnreadMap[id] || 0) > Number((rec && rec.dismissedAt) || 0);
+        });
       }
 
       function updateToggleButton(hasAnyAttention, s, isZh) {
@@ -2832,14 +3850,21 @@
           return;
         }
 
-        const { items } = collectConversations();
+        const { items, knownIds, fromStore, storeReady, storeLoading } = collectConversations();
+        lastCollectedSnapshot = { items, knownIds, fromStore, storeReady, storeLoading };
+        const activeDismissedIds = reconcileDismissedPriority(items, knownIds, { fromStore, storeReady, storeLoading });
 
         // Merge newly arriving non-idle items into heldPriorityIds while open
         for (let i = 0; i < items.length; i++) {
+          if (activeDismissedIds.has(items[i].id)) {
+            heldPriorityIds.delete(items[i].id);
+            continue;
+          }
           const st = classifyConversationAttention(items[i]);
           if (st !== 'idle') {
             heldPriorityIds.add(items[i].id);
             clearedReadIds.delete(items[i].id);
+            sessionDismissedHeldIds.delete(items[i].id);
           }
         }
 
@@ -2847,6 +3872,7 @@
           items,
           heldPriorityIds,
           clearedReadIds,
+          dismissedPriorityIds: activeDismissedIds,
           sectionOrderMap,
           prefs,
           nowMs: Date.now(),
@@ -2875,10 +3901,19 @@
         }
 
         const optionsMenuOpen = Boolean(optionsOpen && menuMode === 'options');
+        const hasDismissed = hasDismissedPriority(lastCollectedSnapshot);
+        if (optionsMenuOpen) {
+          const nextOptSig = `${isZh}|${JSON.stringify(prefs)}|${hasCustomSectionOrder()}|${hasDismissed}|${grouped.eligibleUnreadCount}`;
+          if (nextOptSig !== lastOptionsMenuSig) {
+            lastOptionsMenuSig = nextOptSig;
+            renderOptionsMenuContent();
+          }
+        }
         const renderSig = JSON.stringify({
           isZh,
           prefs,
           optionsMenuOpen,
+          hasDismissed,
           hasHeldRead: grouped.hasHeldReadInPriority,
           hasMore: grouped.hasMore,
           sections: grouped.sections.map((sec) => ({
@@ -2976,6 +4011,7 @@
 
         const renderCardHtml = (it, sectionKey, canDrag) => {
           const isCardUnread = it.attentionState === 'unread';
+          const isPriorityCard = sectionKey === 'priority';
           const unreadTip = isCardUnread ? s.markAsRead : s.markAsUnread;
           const secondaryHtml = it.previewText
             ? '<div class="ag-av-preview">' + escHtml(it.previewText) + '</div>'
@@ -2984,6 +4020,36 @@
               '<span class="ag-av-fallback-label">' +
               escHtml(it.workspaceLabel || (isZh ? '项目外' : 'Outside of Project')) +
               '</span></div>';
+
+          let cardActionButtons = '';
+          if (it.attentionState !== 'active') {
+            cardActionButtons +=
+              '<button type="button" class="ag-av-card-action-btn" data-av-toggle-unread="' +
+              escHtml(it.id) +
+              '" data-av-is-unread="' +
+              (isCardUnread ? 'true' : 'false') +
+              '" data-av-mod-sec="' +
+              Math.floor(it.modSec || 0) +
+              '" title="' +
+              escHtml(unreadTip) +
+              '" aria-label="' +
+              escHtml(unreadTip) +
+              '">' +
+              (isCardUnread ? SVG_MARK_READ : SVG_MARK_UNREAD) +
+              '</button>';
+          }
+          if (isPriorityCard) {
+            cardActionButtons +=
+              '<button type="button" class="ag-av-card-action-btn ag-av-dismiss-priority-btn" data-av-dismiss-priority="' +
+              escHtml(it.id) +
+              '" title="' +
+              escHtml(s.removeFromPriority) +
+              '" aria-label="' +
+              escHtml(s.removeFromPriority) +
+              '">' +
+              SVG_DISMISS_PRIORITY +
+              '</button>';
+          }
 
           return (
             '<div class="ag-av-card" role="listitem" tabindex="0"' +
@@ -3009,23 +4075,7 @@
             (it.workspaceLabel
               ? '<span class="ag-av-workspace">' + escHtml(it.workspaceLabel) + '</span>'
               : '') +
-            (it.attentionState !== 'active'
-              ? '<span class="ag-av-card-actions">' +
-                '<button type="button" class="ag-av-card-action-btn" data-av-toggle-unread="' +
-                escHtml(it.id) +
-                '" data-av-is-unread="' +
-                (isCardUnread ? 'true' : 'false') +
-                '" data-av-mod-sec="' +
-                Math.floor(it.modSec || 0) +
-                '" title="' +
-                escHtml(unreadTip) +
-                '" aria-label="' +
-                escHtml(unreadTip) +
-                '">' +
-                (isCardUnread ? SVG_MARK_READ : SVG_MARK_UNREAD) +
-                '</button>' +
-                '</span>'
-              : '') +
+            (cardActionButtons ? '<span class="ag-av-card-actions">' + cardActionButtons + '</span>' : '') +
             '</div>' +
             '<div class="ag-av-secondary">' +
             secondaryHtml +
@@ -3164,9 +4214,20 @@
         hideTooltip();
       }
 
+      function onStorageSync(ev) {
+        if (disposed || !ev || ev.key !== DISMISSED_PRIORITY_STORAGE_KEY) {
+          return;
+        }
+        dismissedPriorityMap = readLatestDismissedPriorityMap();
+        lastRenderSig = '';
+        lastToggleSig = '';
+        scheduleRender();
+      }
+
       window.addEventListener('keydown', onKeyDown, true);
       document.addEventListener('mousedown', onDocMouseDown, true);
       window.addEventListener('resize', onWindowResize, { passive: true });
+      window.addEventListener('storage', onStorageSync);
 
       let observedRoot = null;
 
@@ -3263,8 +4324,34 @@
         }
       }
 
+      if (pendingRenameHandoff && Number(pendingRenameHandoff.visibleLimit) > visibleLimit) {
+        visibleLimit = Number(pendingRenameHandoff.visibleLimit);
+      }
+      if (revealRestoreState) {
+        armRevealRestore();
+      }
       ensureObserverTarget();
       renderNow();
+      if (pendingRenameHandoff && pendingRenameHandoff.nativeRow) {
+        const hRow = pendingRenameHandoff.nativeRow;
+        const hCid = String(pendingRenameHandoff.cid || '');
+        const hVal = pendingRenameHandoff.value;
+        const hSelStart = pendingRenameHandoff.selectionStart;
+        const hSelEnd = pendingRenameHandoff.selectionEnd;
+        const hRestore = Boolean(pendingRenameHandoff.restoreActivityAfterRename);
+        pendingRenameHandoff = null;
+        try {
+          if (hRow.isConnected !== false && hRow.querySelector && hRow.querySelector('input')) {
+            watchNativeRenameForRow(hRow, hCid, {
+              initialValue: hVal,
+              selectionStart: hSelStart,
+              selectionEnd: hSelEnd,
+              restoreActivityAfterRename: hRestore,
+              immediate: true
+            });
+          }
+        } catch {}
+      }
       ensureObserverTarget();
       syncPollTimer();
 
@@ -3273,7 +4360,51 @@
           disposed = true;
           revealSeq++;
           cancelRevealFrames();
-          restoreRevealedNativeSidebar();
+          const handoffMeta = {
+            bootSeq: currentBootSeq,
+            savedAt: Date.now()
+          };
+          let savedRenameHandoff = null;
+          if (isNativeRenameInProgress && activeRenameHandoff) {
+            try {
+              const sel =
+                typeof activeRenameHandoff.getSelection === 'function'
+                  ? activeRenameHandoff.getSelection()
+                  : null;
+              savedRenameHandoff = {
+                bootSeq: handoffMeta.bootSeq,
+                savedAt: handoffMeta.savedAt,
+                cid: activeRenameHandoff.cid || revealedContextCid || '',
+                nativeRow: activeRenameHandoff.nativeRow || null,
+                value: typeof activeRenameHandoff.getValue === 'function' ? activeRenameHandoff.getValue() : '',
+                selectionStart: sel && typeof sel.start === 'number' ? sel.start : null,
+                selectionEnd: sel && typeof sel.end === 'number' ? sel.end : null,
+                visibleLimit,
+                restoreActivityAfterRename: Boolean(activeRenameHandoff.restoreActivityAfterRename)
+              };
+            } catch {}
+          }
+          if (savedRenameHandoff) {
+            try {
+              window.__ag_pending_rename_handoff = savedRenameHandoff;
+            } catch {}
+          }
+          if (revealRestoreState && isHardNativeInteractionActive()) {
+            // Preserve an active Delete modal, OS context menu, or Rename across runtime hot re-injection.
+            clearRevealRestoreTimer();
+            try {
+              window.__ag_pending_reveal_restore = {
+                bootSeq: handoffMeta.bootSeq,
+                savedAt: handoffMeta.savedAt,
+                revealRestoreState,
+                revealedContextCid
+              };
+            } catch {}
+            revealRestoreState = null;
+            revealedContextCid = '';
+          } else {
+            restoreRevealedNativeSidebar();
+          }
           try {
             window.removeEventListener('keydown', onKeyDown, true);
           } catch {}
@@ -3282,6 +4413,9 @@
           } catch {}
           try {
             window.removeEventListener('resize', onWindowResize);
+          } catch {}
+          try {
+            window.removeEventListener('storage', onStorageSync);
           } catch {}
           if (mo) {
             try {
@@ -3321,7 +4455,7 @@
           pendingRenderAfterDrag = false;
           activeInlineRename = false;
           pendingRenderAfterRename = false;
-          clearRenameWatch();
+          clearRenameWatch(Boolean(savedRenameHandoff));
           for (const rec of pendingPreviewReqs.values()) {
             if (rec && rec.timer) clearTimeout(rec.timer);
           }

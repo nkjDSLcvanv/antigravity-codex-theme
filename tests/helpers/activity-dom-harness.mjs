@@ -27,6 +27,9 @@ const PURE_HELPER_EXPORTS = [
   'getActivitySectionKey',
   'applyActivitySectionOrder',
   'reorderActivitySectionIds',
+  'createPriorityDismissalRecord',
+  'normalizeDismissedPriorityMap',
+  'evaluatePriorityDismissal',
   'groupActivitySections',
   'formatActivityDayLabel'
 ].join(', ');
@@ -115,9 +118,11 @@ export function createActivityViewHarness(opts = {}) {
       parentNode: null,
       children,
       focused: false,
+      focusOptions: null,
       selected: false,
-      focus() {
+      focus(focusOpts) {
         this.focused = true;
+        this.focusOptions = focusOpts || null;
       },
       select() {
         this.selected = true;
@@ -199,15 +204,25 @@ export function createActivityViewHarness(opts = {}) {
       querySelector: () => null,
       querySelectorAll: () => [],
       closest(sel) {
-        if (this.id && sel === `#${this.id}`) return this;
-        if (this.tagName === 'INPUT' && sel.includes('input')) return this;
-        if (
-          (sel.includes('aside') || sel.includes('.bg-sidebar')) &&
-          (this.tagName === 'ASIDE' ||
-            String(this.className || '').includes('bg-sidebar') ||
-            String(attrs.get('class') || '').includes('bg-sidebar'))
-        ) {
-          return this;
+        const parts = String(sel || '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        for (const part of parts) {
+          if (this.id && part === `#${this.id}`) return this;
+          if (part === '[popover]' && this.hasAttribute('popover')) return this;
+          if (part === '[hidden]' && (this.hidden === true || this.hasAttribute('hidden'))) return this;
+          if (part === '[aria-hidden="true"]' && this.getAttribute('aria-hidden') === 'true') return this;
+          if (part === '[data-closed]' && this.hasAttribute('data-closed')) return this;
+          if (this.tagName === 'INPUT' && part.includes('input')) return this;
+          if (
+            (part.includes('aside') || part.includes('.bg-sidebar')) &&
+            (this.tagName === 'ASIDE' ||
+              String(this.className || '').includes('bg-sidebar') ||
+              String(attrs.get('class') || '').includes('bg-sidebar'))
+          ) {
+            return this;
+          }
         }
         if (this.parentElement && typeof this.parentElement.closest === 'function') {
           return this.parentElement.closest(sel);
