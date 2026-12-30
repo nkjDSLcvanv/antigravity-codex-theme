@@ -11,7 +11,7 @@ body:
     id: problem
     attributes:
       label: 使用场景或漏翻位置 / Use Case or Untranslated UI
-      description: 反馈漏翻时请尽量附上 Antigravity 与插件版本、界面位置及英文原文（或截图）。 / For untranslated text, please include Antigravity & plugin versions, UI location, and the original English text (or screenshots).
+      description: 反馈漏翻时请尽量附上 Antigravity 与插件版本、界面位置及英文原文（或截图）。注：Antigravity 2.43.0+ 启用官方简体中文后，主界面由官方译文接管，插件仅负责 Swarm 看板与英文宿主。 / For untranslated text, please include Antigravity & plugin versions, UI location, and the original English text (or screenshots). Note: on Antigravity 2.43.0+ with native Chinese enabled, official translations cover the main window while the plugin handles Swarm Board and English hosts.
       placeholder: 描述遇到的问题、痛点，或未汉化的英文文案与所在页面 / Describe the use case, pain point, or untranslated English text and where it appears
     validations:
       required: true

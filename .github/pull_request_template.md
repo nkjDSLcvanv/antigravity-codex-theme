@@ -21,4 +21,4 @@ PR 约定 / Guidelines:
 - [ ] 若改动 `core/`，已运行 `node install.mjs build-manifest` 同步 `core/manifest.json`，且改动文件保持 LF 换行（无 CRLF） / Ran `node install.mjs build-manifest` for `core/` changes with LF line endings
 - [ ] 已通过 `npm run check` 与 `npm test` / Passed `npm run check` and `npm test`
 - [ ] 若改动 `core/runtime/*.js`，已考虑 Swarm iframe 隔离（`IS_SWARM_PLUGIN_FRAME`）与 `window.__ag_cleanup_fns` 清理（如适用） / Handled Swarm iframe guard and `__ag_cleanup_fns` cleanup if applicable
-- [ ] 若改动汉化词典，保持英文模型名与思考强度挡位不翻，高风险短词限定在容器内（如适用） / Kept model names and effort labels in English and scoped high-risk short words if applicable
+- [ ] 若改动汉化词典，保持英文模型名与套餐品牌不翻，不在全局 `core/i18n.json` 加入思考力度英文裸词或其他高风险短词（按容器限定，如适用） / Kept model names and plan brands in English, and avoided adding bare effort labels or high-risk short words to global `core/i18n.json` (scope by container if applicable)
